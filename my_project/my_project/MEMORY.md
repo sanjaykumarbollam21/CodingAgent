@@ -1,0 +1,3 @@
+- Always add a comment above every function.
+- Always add a comment above every function.
+- Always add a comment above every function.
