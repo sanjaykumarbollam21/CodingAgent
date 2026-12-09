@@ -3,4 +3,6 @@
 .vscode/
 __pycache__/
 *.pyc
+*.wav
 .ipynb_checkpoints/
+my_project/
