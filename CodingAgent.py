@@ -1,6 +1,9 @@
+import ctypes
 import os
+import tempfile
 from pathlib import Path
 import assemblyai as aai
+from gtts import gTTS
 import numpy as np
 import pyttsx3
 import sounddevice as sd
@@ -111,17 +114,47 @@ def save_memory(note: str) -> str:
 
 TOOLS.append(save_memory)
 
+SUPPORTED_LANGUAGES: dict[str, dict[str, str]] = {
+    "en": {"name": "English", "native": "English", "aai_code": "en", "tts_code": "en"},
+    "te": {"name": "Telugu", "native": "తెలుగు", "aai_code": "te", "tts_code": "te"},
+    "hi": {"name": "Hindi", "native": "हिन्दी", "aai_code": "hi", "tts_code": "hi"},
+}
+
+LANGUAGE_ALIASES: dict[str, str] = {
+    "1": "en", "en": "en", "english": "en",
+    "2": "te", "te": "te", "telugu": "te", "తెలుగు": "te",
+    "3": "hi", "hi": "hi", "hindi": "hi", "हिन्दी": "hi", "हिंदी": "hi",
+}
+
+CURRENT_LANGUAGE = "en"
+
+
+def resolve_language(value: str) -> str | None:
+    """Resolve a language name, code, or menu number to a supported language key."""
+    return LANGUAGE_ALIASES.get(value.strip().lower())
+
+
 def system_prompt() -> SystemMessage:
     """Our rules, plus CLAUDE.md and MEMORY.md.
     Read again before every LLM call."""
     rules = CLAUDE_MD.read_text(encoding="utf-8") if CLAUDE_MD.exists() else "No rules yet."
     notes = MEMORY_MD.read_text(encoding="utf-8") if MEMORY_MD.exists() else "No notes yet."
+    lang_info = SUPPORTED_LANGUAGES[CURRENT_LANGUAGE]
+    if CURRENT_LANGUAGE == "en":
+        lang_rule = "- Always respond to the user in English, even if earlier messages used another language."
+    else:
+        lang_rule = (
+            f"- IMPORTANT: Always respond to the user in {lang_info['name']} ({lang_info['native']}) "
+            f"using natural {lang_info['name']} script, even if earlier messages in the conversation "
+            "used a different language. Keep file paths, code, symbol names, and terminal commands unchanged."
+        )
     return SystemMessage(content=f"""You are a coding agent like Claude Code. You work in {WORKDIR}.
 
 Rules:
 - glob_search and grep_search give paths that start with "/". Remove that "/" before you use the path with another file tool.
 - When the user tells you a preference or corrects you, save it with save_memory.
 - Don't save what is already in the code or in CLAUDE.md.
+{lang_rule}
 
 Project rules from CLAUDE.md:
 {rules}
@@ -238,39 +271,100 @@ def record_voice():
 
 aai.settings.api_key = os.getenv("ASSEMBLYAI_API_KEY") or ""
 
-def speech_to_text(audio_path):
-    """Transcribe an audio file to text using AssemblyAI."""
+def speech_to_text(audio_path: str | None, language_code: str = "en") -> str:
+    """Transcribe an audio file to text in the selected language using AssemblyAI."""
     if not audio_path:
         return ""
     if not aai.settings.api_key:
         raise ValueError("ASSEMBLYAI_API_KEY is missing from .env.")
-    transcript = aai.Transcriber().transcribe(audio_path)
+    lang_info = SUPPORTED_LANGUAGES.get(language_code, SUPPORTED_LANGUAGES["en"])
+    config = aai.TranscriptionConfig(
+        language_code=lang_info["aai_code"],
+        speech_models=["universal-2"],
+    )
+    transcript = aai.Transcriber().transcribe(audio_path, config=config)
     if transcript.status == aai.TranscriptStatus.error:
         raise RuntimeError(transcript.error or "Transcription failed.")
     return (transcript.text or "").strip()
 
-def speak(text: str):
-    """Read the agent's final response out loud using local TTS."""
-    cleaned = text.replace("`", "").strip()
+
+def _play_mp3_windows(path: str):
+    """Play an MP3 file synchronously using the built-in Windows MCI API."""
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        raise RuntimeError("Windows MCI playback is only supported on Windows.")
+    mci = windll.winmm
+    buf = ctypes.create_unicode_buffer(256)
+    try:
+        for cmd in (
+            f'open "{path}" type mpegvideo alias tts_audio',
+            "play tts_audio wait",
+        ):
+            err = mci.mciSendStringW(cmd, buf, 256, 0)
+            if err != 0:
+                mci.mciGetErrorStringW(err, buf, 256)
+                raise RuntimeError(f"Audio playback error {err}: {buf.value}")
+    finally:
+        mci.mciSendStringW("close tts_audio", None, 0, 0)
+
+
+def speak(text: str, language_code: str = "en"):
+    """Read the agent's final response out loud in the active language."""
+    cleaned = text.replace("`", "").replace("*", "").replace("#", "").strip()
     if not cleaned:
         return
     try:
-        engine = pyttsx3.init()
-        engine.say(cleaned)
-        engine.runAndWait()
-        engine.stop()
+        if language_code == "en":
+            engine = pyttsx3.init()
+            engine.say(cleaned)
+            engine.runAndWait()
+            engine.stop()
+            return
+        tts_code = SUPPORTED_LANGUAGES.get(language_code, SUPPORTED_LANGUAGES["en"])["tts_code"]
+        with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
+            tmp_path = tmp.name
+        try:
+            gTTS(text=cleaned, lang=tts_code).save(tmp_path)
+            _play_mp3_windows(tmp_path)
+        finally:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
     except Exception as exc:
         console.print(f"[yellow]TTS unavailable:[/] {escape(str(exc))}")
 
+
+def select_language(arg: str = "") -> str | None:
+    """Switch the active language interactively or from a /lang argument."""
+    if arg:
+        resolved = resolve_language(arg)
+        if resolved is None:
+            console.print("[red]Unsupported language.[/] Choose English (`en`), Telugu (`te`), or Hindi (`hi`).")
+        return resolved
+    console.print(Panel(
+        "1. English (en)\n"
+        "2. Telugu / తెలుగు (te)\n"
+        "3. Hindi / हिन्दी (hi)",
+        title="Select Language",
+    ))
+    choice = console.input("Choose 1, 2, or 3 (or en/te/hi): ")
+    resolved = resolve_language(choice)
+    if resolved is None:
+        console.print("[red]Invalid choice.[/] Keeping current language.")
+    return resolved
+
+
 def chat():
+    global CURRENT_LANGUAGE
     console.print(Panel.fit(
         "Welcome to our Claude Code!\n"
-        "Commands: /voice to speak, /tts to toggle speech, /exit to quit."))
+        "Languages: English (en), Telugu (te), Hindi (hi)\n"
+        "Commands: /voice to speak, /lang to switch language, /tts to toggle speech, /exit to quit."))
     config: RunnableConfig = {"configurable": {"thread_id": "1"}}
     shown = 0
     tts_enabled = True
     while True:
-        task = console.input("\n[bold]>[/] ").strip()
+        lang_name = SUPPORTED_LANGUAGES[CURRENT_LANGUAGE]["name"]
+        task = console.input(f"\n[bold][{lang_name}] >[/] ").strip()
         if not task:
             continue
         if task == "/exit":
@@ -280,10 +374,18 @@ def chat():
             state_label = "enabled" if tts_enabled else "muted"
             console.print(f"[cyan]Text-to-speech {state_label}.[/]")
             continue
+        if task == "/lang" or task.startswith("/lang "):
+            arg = task[5:].strip()
+            selected = select_language(arg)
+            if selected:
+                CURRENT_LANGUAGE = selected
+                info = SUPPORTED_LANGUAGES[CURRENT_LANGUAGE]
+                console.print(f"[cyan]Language set to {info['name']} ({info['native']}).[/]")
+            continue
         if task == "/voice":
             try:
                 audio_path = record_voice()
-                task = speech_to_text(audio_path)
+                task = speech_to_text(audio_path, CURRENT_LANGUAGE)
             except Exception as exc:
                 console.print(f"[red]Voice input failed:[/] {escape(str(exc))}")
                 continue
@@ -291,8 +393,9 @@ def chat():
                 console.print("[yellow]No speech detected.[/]")
                 continue
             console.print(f"[bold]You said:[/] {escape(task)}")
+        prompt_text = task if CURRENT_LANGUAGE == "en" else f"[Respond in {lang_name}] {task}"
         result = claude_code.invoke(
-            {"messages": [HumanMessage(content=task)]}, config)
+            {"messages": [HumanMessage(content=prompt_text)]}, config)
         shown = show_messages(result["messages"], shown)
         while "__interrupt__" in result:
             answer = ask_permission(result["__interrupt__"][0].value)
@@ -300,7 +403,7 @@ def chat():
             shown = show_messages(result["messages"], shown)
         final_msg = result["messages"][-1]
         if tts_enabled and isinstance(final_msg, AIMessage) and final_msg.text and not final_msg.tool_calls:
-            speak(final_msg.text)
+            speak(final_msg.text, CURRENT_LANGUAGE)
 
 if __name__ == "__main__":
     chat()

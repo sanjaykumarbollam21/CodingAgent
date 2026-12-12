@@ -1,10 +1,10 @@
 # CodingAgent
 
-An interactive AI coding agent built with **LangGraph**, **LangChain**, and **Google Gemini** (`google_genai:gemini-3.5-flash-lite`). It combines workspace-scoped file tools, shell execution, optional Tavily web search, human-in-the-loop (HITL) approval, persistent rules/memory, local microphone voice dictation (`/voice`), and offline text-to-speech (`/tts`).
+An interactive AI coding agent built with **LangGraph**, **LangChain**, and **Google Gemini** (`google_genai:gemini-3.5-flash-lite`). It combines workspace-scoped file tools, shell execution, optional Tavily web search, human-in-the-loop (HITL) approval, persistent rules/memory, multi-language support (**English**, **Telugu**, **Hindi**), local microphone voice dictation (`/voice`), and text-to-speech (`/tts`).
 
 ## Repository Structure
 
-- [`CodingAgent.py`](CodingAgent.py) — **Complete standalone CLI agent** with Rich UI, workspace-scoped tools, HITL permissions, persistent memory, local voice dictation (`/voice` via `sounddevice` + `soundfile` + AssemblyAI), and spoken final responses (`pyttsx3` + `/tts` toggle).
+- [`CodingAgent.py`](CodingAgent.py) — **Complete standalone CLI agent** with Rich UI, workspace-scoped tools, HITL permissions, persistent memory, multi-language support (`English`, `Telugu`, `Hindi` via `/lang`), local voice dictation (`/voice` via `sounddevice` + `soundfile` + AssemblyAI), and spoken final responses (`pyttsx3` for English, `gTTS` for Telugu/Hindi, with `/tts` toggle).
 - [`requirements.txt`](requirements.txt) — Python dependencies for the CLI agent, voice dictation, and TTS.
 - `my_project/` — Sandboxed agent workspace (`WORKDIR`, gitignored and auto-seeded locally by `CodingAgent.py` with `hello.py`, an intentionally buggy `add.py` (`a - b`) for debugging demos, `utils/calculator.py`, and `CLAUDE.md`).
 - [`.vscode/settings.json`](.vscode/settings.json) — Configures VS Code to load `.env` and use `.venv\Scripts\python.exe`.
@@ -37,9 +37,10 @@ START ─▶ llm ─▶ route ─┬─ (no tool calls) ────────
 3. **Part 3 — Rich Terminal UI**:
    - `show_messages()` streams AI text (`⚪`), tool invocations (`🟢`), and the first line of each tool output.
    - `ask_permission()` renders a Rich `Panel` to collect `1`, `2`, or `3`.
-4. **Part 4 — Voice Dictation & Text-to-Speech (`CodingAgent.py`)**:
-   - **Speech-to-Text (`/voice`)**: `record_voice()` captures mono 16 kHz microphone audio via `sounddevice` until `Enter` is pressed and writes `my_project/voice.wav` via `soundfile`. `speech_to_text()` transcribes it via AssemblyAI (`aai.Transcriber().transcribe(...)`) and submits the text as a normal task.
-   - **Text-to-Speech (`/tts`)**: When a task finishes, `speak()` reads the agent's final response out loud locally using `pyttsx3` (toggle on/off at runtime with `/tts`).
+4. **Part 4 — Voice Dictation, Text-to-Speech & Multi-Language (`CodingAgent.py`)**:
+   - **Language Selection (`/lang`)**: Switch at runtime between **English (`en`)**, **Telugu (`te` / తెలుగు)**, and **Hindi (`hi` / हिन्दी)** using `/lang` (interactive menu) or `/lang te` / `/lang hi` / `/lang en`. `system_prompt()` instructs the LLM to reply in the active language while preserving file paths, code, and commands.
+   - **Speech-to-Text (`/voice`)**: `record_voice()` captures mono 16 kHz microphone audio via `sounddevice` until `Enter` is pressed and writes `my_project/voice.wav` via `soundfile`. `speech_to_text()` transcribes it in the active language via AssemblyAI (`universal-2`) and submits the text as a normal task.
+   - **Text-to-Speech (`/tts`)**: When a task finishes, `speak()` reads the agent's final response out loud using `pyttsx3` (English) or `gTTS` + Windows MCI playback (Telugu and Hindi) — toggle on/off at runtime with `/tts`.
 
 ## Setup
 
@@ -76,6 +77,7 @@ Run [CodingAgent.py](CodingAgent.py) in a local VS Code or PowerShell terminal (
 
 Available commands at `>`:
 - Type any coding task directly
+- `/lang` — switch language (`en` English, `te` Telugu, `hi` Hindi; or e.g. `/lang te`)
 - `/voice` — record from microphone (press `Enter` to stop) and transcribe via AssemblyAI
 - `/tts` — toggle spoken responses on/off
 - `/exit` — quit the agent
