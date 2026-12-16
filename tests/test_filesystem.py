@@ -1,0 +1,408 @@
+from __future__ import annotations
+
+import importlib
+import os
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+from tools.filesystem import PathSecurityError, create_filesystem_tools, resolve_workspace_path
+
+
+def _tool_map(workdir: Path, **kwargs):
+    tools = create_filesystem_tools(workdir, **kwargs)
+    return {t.name: t for t in tools}
+
+
+def test_read_file_valid(tmp_path: Path) -> None:
+    workdir = tmp_path / "ws"
+    workdir.mkdir()
+    (workdir / "hello.py").write_text('print("Hello")\n', encoding="utf-8")
+    tools = _tool_map(workdir)
+
+    result = tools["read_file"].invoke({"file_path": "hello.py"})
+    assert result == 'print("Hello")\n'
+
+
+def test_read_file_missing(tmp_path: Path) -> None:
+    workdir = tmp_path / "ws"
+    workdir.mkdir()
+    tools = _tool_map(workdir)
+
+    result = tools["read_file"].invoke({"file_path": "missing.py"})
+    assert result.startswith("Error:")
+    assert "does not exist" in result
+
+
+def test_directory_as_file_rejected(tmp_path: Path) -> None:
+    workdir = tmp_path / "ws"
+    (workdir / "subdir").mkdir(parents=True)
+    tools = _tool_map(workdir)
+
+    read_res = tools["read_file"].invoke({"file_path": "subdir"})
+    write_res = tools["write_file"].invoke({"file_path": "subdir", "text": "x"})
+    edit_res = tools["edit_file"].invoke(
+        {"file_path": "subdir", "old_text": "a", "new_text": "b"}
+    )
+
+    assert read_res.startswith("Error:") and "directory" in read_res
+    assert write_res.startswith("Error:") and "directory" in write_res
+    assert edit_res.startswith("Error:") and "directory" in edit_res
+
+
+def test_binary_file_rejected(tmp_path: Path) -> None:
+    workdir = tmp_path / "ws"
+    workdir.mkdir()
+    (workdir / "data.bin").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+    tools = _tool_map(workdir)
+
+    read_res = tools["read_file"].invoke({"file_path": "data.bin"})
+    edit_res = tools["edit_file"].invoke(
+        {"file_path": "data.bin", "old_text": "PNG", "new_text": "JPG"}
+    )
+
+    assert read_res.startswith("Error:") and "binary" in read_res.lower()
+    assert edit_res.startswith("Error:") and "binary" in edit_res.lower()
+
+
+def test_oversized_file_rejected(tmp_path: Path) -> None:
+    workdir = tmp_path / "ws"
+    workdir.mkdir()
+    (workdir / "big.txt").write_text("x" * 200, encoding="utf-8")
+    tools = _tool_map(workdir, max_file_bytes=64)
+
+    read_res = tools["read_file"].invoke({"file_path": "big.txt"})
+    write_res = tools["write_file"].invoke({"file_path": "new_big.txt", "text": "y" * 200})
+    edit_res = tools["edit_file"].invoke(
+        {"file_path": "big.txt", "old_text": "x", "new_text": "y"}
+    )
+
+    assert read_res.startswith("Error:") and "large" in read_res.lower()
+    assert write_res.startswith("Error:") and "size" in write_res.lower()
+    assert edit_res.startswith("Error:") and "large" in edit_res.lower()
+
+
+def test_write_file_create_and_replace_and_append(tmp_path: Path) -> None:
+    workdir = tmp_path / "ws"
+    workdir.mkdir()
+    tools = _tool_map(workdir)
+
+    created = tools["write_file"].invoke(
+        {"file_path": "nested/app.py", "text": "v = 1\n"}
+    )
+    assert created.startswith("Created nested/app.py")
+    assert (workdir / "nested" / "app.py").read_text(encoding="utf-8") == "v = 1\n"
+
+    replaced = tools["write_file"].invoke(
+        {"file_path": "nested/app.py", "text": "v = 2\n"}
+    )
+    assert replaced.startswith("Replaced nested/app.py")
+    assert (workdir / "nested" / "app.py").read_text(encoding="utf-8") == "v = 2\n"
+
+    appended = tools["write_file"].invoke(
+        {"file_path": "nested/app.py", "text": "w = 3\n", "append": True}
+    )
+    assert appended.startswith("Appended to nested/app.py")
+    assert (workdir / "nested" / "app.py").read_text(encoding="utf-8") == "v = 2\nw = 3\n"
+
+
+def test_edit_file_unique_match_preserves_unrelated_content(tmp_path: Path) -> None:
+    workdir = tmp_path / "ws"
+    workdir.mkdir()
+    target = workdir / "add.py"
+    target.write_text("a = 2\nb = 3\nprint('Sum:', a - b)\n", encoding="utf-8")
+    tools = _tool_map(workdir)
+
+    res = tools["edit_file"].invoke(
+        {
+            "file_path": "add.py",
+            "old_text": "print('Sum:', a - b)",
+            "new_text": "print('Sum:', a + b)",
+        }
+    )
+    assert res == "Updated add.py (1 replacement)."
+    assert target.read_text(encoding="utf-8") == "a = 2\nb = 3\nprint('Sum:', a + b)\n"
+
+
+def test_edit_file_missing_match_preserves_file(tmp_path: Path) -> None:
+    workdir = tmp_path / "ws"
+    workdir.mkdir()
+    target = workdir / "sample.py"
+    original = "x = 1\n"
+    target.write_text(original, encoding="utf-8")
+    tools = _tool_map(workdir)
+
+    res = tools["edit_file"].invoke(
+        {"file_path": "sample.py", "old_text": "y = 2", "new_text": "y = 3"}
+    )
+    assert res.startswith("Error:") and "not found" in res
+    assert target.read_text(encoding="utf-8") == original
+
+
+def test_edit_file_multiple_matches_rejected_unless_replace_all(tmp_path: Path) -> None:
+    workdir = tmp_path / "ws"
+    workdir.mkdir()
+    target = workdir / "dup.py"
+    original = "x = 1\nx = 1\ny = 2\n"
+    target.write_text(original, encoding="utf-8")
+    tools = _tool_map(workdir)
+
+    rejected = tools["edit_file"].invoke(
+        {"file_path": "dup.py", "old_text": "x = 1", "new_text": "x = 2"}
+    )
+    assert rejected.startswith("Error:") and "found 2 times" in rejected
+    assert target.read_text(encoding="utf-8") == original
+
+    replaced_all = tools["edit_file"].invoke(
+        {
+            "file_path": "dup.py",
+            "old_text": "x = 1",
+            "new_text": "x = 2",
+            "replace_all": True,
+        }
+    )
+    assert replaced_all == "Updated dup.py (2 replacements)."
+    assert target.read_text(encoding="utf-8") == "x = 2\nx = 2\ny = 2\n"
+
+
+def test_edit_file_empty_old_text_rejected(tmp_path: Path) -> None:
+    workdir = tmp_path / "ws"
+    workdir.mkdir()
+    (workdir / "empty.py").write_text("", encoding="utf-8")
+    tools = _tool_map(workdir)
+
+    res = tools["edit_file"].invoke(
+        {"file_path": "empty.py", "old_text": "", "new_text": "x = 1"}
+    )
+    assert res == "Error: old_text must not be empty."
+    assert (workdir / "empty.py").read_text(encoding="utf-8") == ""
+
+
+def test_parent_directory_traversal_rejected(tmp_path: Path) -> None:
+    workdir = tmp_path / "ws"
+    workdir.mkdir()
+    (tmp_path / "secret.txt").write_text("top-secret", encoding="utf-8")
+    tools = _tool_map(workdir)
+
+    for bad_path in ("../secret.txt", "..\\secret.txt", "sub/../../secret.txt"):
+        assert "outside" in tools["read_file"].invoke({"file_path": bad_path}).lower() or "traversal" in tools["read_file"].invoke({"file_path": bad_path}).lower()
+        assert tools["write_file"].invoke({"file_path": bad_path, "text": "x"}).startswith("Error:")
+        assert tools["edit_file"].invoke(
+            {"file_path": bad_path, "old_text": "a", "new_text": "b"}
+        ).startswith("Error:")
+    assert tools["glob_search"].invoke({"pattern": "*.txt", "path": ".."}).startswith("Error:")
+    assert tools["grep_search"].invoke({"pattern": "secret", "path": ".."}).startswith("Error:")
+
+
+def test_absolute_windows_and_unc_paths_rejected(tmp_path: Path) -> None:
+    workdir = tmp_path / "ws"
+    workdir.mkdir()
+    outside = (tmp_path / "outside.txt").resolve()
+    outside.write_text("secret", encoding="utf-8")
+    tools = _tool_map(workdir)
+
+    for bad in (
+        str(outside),
+        "C:\\Windows\\win.ini",
+        "D:\\secret.txt",
+        "\\\\server\\share\\file.txt",
+        "/etc/passwd",
+    ):
+        res = tools["read_file"].invoke({"file_path": bad})
+        assert res.startswith("Error:")
+        assert "outside" in res.lower()
+        w_res = tools["write_file"].invoke({"file_path": bad, "text": "x"})
+        assert w_res.startswith("Error:")
+
+
+def test_external_symlink_rejected(tmp_path: Path, monkeypatch) -> None:
+    workdir = tmp_path / "ws"
+    workdir.mkdir()
+    outside = (tmp_path / "outside_secret.txt").resolve()
+    outside.write_text("outside", encoding="utf-8")
+    link = workdir / "escape.txt"
+
+    symlink_created = False
+    try:
+        os.symlink(outside, link)
+        symlink_created = True
+    except OSError:
+        # Windows without Developer Mode raises WinError 1314; create regular placeholder
+        # and simulate symlink metadata so symlink-escape guards are still verified.
+        link.write_text("placeholder", encoding="utf-8")
+        orig_is_symlink = Path.is_symlink
+        orig_resolve = Path.resolve
+        orig_readlink = os.readlink
+
+        monkeypatch.setattr(
+            Path,
+            "is_symlink",
+            lambda self: True if self.name == "escape.txt" else orig_is_symlink(self),
+        )
+        monkeypatch.setattr(
+            Path,
+            "resolve",
+            lambda self, strict=False: outside if self.name == "escape.txt" else orig_resolve(self, strict=strict),
+        )
+        monkeypatch.setattr(
+            os,
+            "readlink",
+            lambda p, *a, **kw: str(outside) if Path(p).name == "escape.txt" else orig_readlink(p, *a, **kw),
+        )
+
+    tools = _tool_map(workdir)
+    read_res = tools["read_file"].invoke({"file_path": "escape.txt"})
+    write_res = tools["write_file"].invoke({"file_path": "escape.txt", "text": "x"})
+    edit_res = tools["edit_file"].invoke(
+        {"file_path": "escape.txt", "old_text": "outside", "new_text": "pwned"}
+    )
+    glob_res = tools["glob_search"].invoke({"pattern": "*.txt"})
+    grep_res = tools["grep_search"].invoke({"pattern": "outside"})
+
+    assert read_res.startswith("Error:") and "outside" in read_res.lower()
+    assert write_res.startswith("Error:") and "outside" in write_res.lower()
+    assert edit_res.startswith("Error:") and "outside" in edit_res.lower()
+    assert "escape.txt" not in glob_res
+    assert "escape.txt" not in grep_res
+    assert outside.read_text(encoding="utf-8") == "outside"
+    if symlink_created:
+        assert link.is_symlink()
+
+
+def test_internal_symlink_allowed(tmp_path: Path, monkeypatch) -> None:
+    workdir = (tmp_path / "ws").resolve()
+    workdir.mkdir()
+    real_file = workdir / "hello.py"
+    real_file.write_text('print("internal")\n', encoding="utf-8")
+    alias = workdir / "alias.py"
+
+    try:
+        os.symlink(real_file, alias)
+    except OSError:
+        alias.write_text('print("internal")\n', encoding="utf-8")
+        orig_is_symlink = Path.is_symlink
+        orig_resolve = Path.resolve
+        orig_readlink = os.readlink
+
+        monkeypatch.setattr(
+            Path,
+            "is_symlink",
+            lambda self: True if self.name == "alias.py" else orig_is_symlink(self),
+        )
+        monkeypatch.setattr(
+            Path,
+            "resolve",
+            lambda self, strict=False: real_file if self.name == "alias.py" else orig_resolve(self, strict=strict),
+        )
+        monkeypatch.setattr(
+            os,
+            "readlink",
+            lambda p, *a, **kw: str(real_file) if Path(p).name == "alias.py" else orig_readlink(p, *a, **kw),
+        )
+
+    resolved = resolve_workspace_path(workdir, "alias.py")
+    assert resolved == real_file
+    tools = _tool_map(workdir)
+    assert tools["read_file"].invoke({"file_path": "alias.py"}) == 'print("internal")\n'
+
+
+def test_glob_search_results_and_empty(tmp_path: Path) -> None:
+    workdir = tmp_path / "ws"
+    (workdir / "utils").mkdir(parents=True)
+    (workdir / "hello.py").write_text("print(1)\n", encoding="utf-8")
+    (workdir / "utils" / "calculator.py").write_text("def add(a, b): return a + b\n", encoding="utf-8")
+    (workdir / "README.md").write_text("# hi\n", encoding="utf-8")
+    tools = _tool_map(workdir)
+
+    all_py = tools["glob_search"].invoke({"pattern": "**/*.py"})
+    assert all_py.splitlines() == ["hello.py", "utils/calculator.py"]
+
+    dirs = tools["glob_search"].invoke({"pattern": "utils"})
+    assert dirs == "utils"
+
+    none = tools["glob_search"].invoke({"pattern": "**/*.rs"})
+    assert none == "No files found."
+
+
+def test_grep_search_results_line_numbers_and_modes(tmp_path: Path) -> None:
+    workdir = tmp_path / "ws"
+    (workdir / "utils").mkdir(parents=True)
+    (workdir / "hello.py").write_text('print("Hello")\n', encoding="utf-8")
+    (workdir / "utils" / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    (workdir / "notes.txt").write_text("return nothing\n", encoding="utf-8")
+    (workdir / "img.bin").write_bytes(b"\x00return\x00")
+    tools = _tool_map(workdir)
+
+    content_res = tools["grep_search"].invoke({"pattern": "return", "include": "*.py"})
+    assert content_res == "utils/calc.py:2:    return a + b"
+
+    files_res = tools["grep_search"].invoke(
+        {"pattern": "return|print", "output_mode": "files_with_matches"}
+    )
+    assert files_res.splitlines() == ["hello.py", "notes.txt", "utils/calc.py"]
+
+    count_res = tools["grep_search"].invoke(
+        {"pattern": "return", "output_mode": "count"}
+    )
+    assert count_res.splitlines() == ["notes.txt:1", "utils/calc.py:1"]
+
+
+def test_search_exclusions_and_normalized_relative_paths(tmp_path: Path) -> None:
+    workdir = tmp_path / "ws"
+    for ignored in (".venv/Lib", "__pycache__", ".git/objects", ".pytest_cache"):
+        p = workdir / ignored
+        p.mkdir(parents=True)
+        (p / "ignored.py").write_text("needle = 1\n", encoding="utf-8")
+
+    (workdir / "pkg" / "sub").mkdir(parents=True)
+    (workdir / "pkg" / "sub" / "mod.py").write_text("needle = 2\n", encoding="utf-8")
+    tools = _tool_map(workdir)
+
+    glob_res = tools["glob_search"].invoke({"pattern": "**/*.py"})
+    grep_res = tools["grep_search"].invoke({"pattern": "needle"})
+
+    assert glob_res == "pkg/sub/mod.py"
+    assert grep_res == "pkg/sub/mod.py:1:needle = 2"
+    assert "\\" not in glob_res
+    assert not glob_res.startswith("/")
+    assert "\\" not in grep_res
+    assert not grep_res.startswith("/")
+
+
+def test_coding_agent_registers_and_invokes_new_filesystem_tools(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import config as cfg_mod
+    import langchain.chat_models as lcm
+
+    workdir = tmp_path / "my_project"
+    fake_cfg = cfg_mod.AppConfig(
+        base_dir=tmp_path,
+        workdir=workdir,
+        google_api_key="test-google-key",
+        tavily_api_key="",
+        assemblyai_api_key="",
+    )
+    monkeypatch.setattr(cfg_mod, "load_config", lambda *_a, **_kw: fake_cfg)
+    monkeypatch.setattr(lcm, "init_chat_model", lambda *_a, **_kw: MagicMock())
+
+    orig_cwd = Path.cwd()
+    try:
+        import CodingAgent
+
+        importlib.reload(CodingAgent)
+        tool_names = [t.name for t in CodingAgent.TOOLS]
+        for expected in ("read_file", "write_file", "glob_search", "grep_search", "edit_file"):
+            assert expected in tool_names
+
+        assert CodingAgent.glob_search.invoke({"pattern": "**/*.py"}).splitlines() == [
+            "add.py",
+            "hello.py",
+            "utils/calculator.py",
+        ]
+        assert "a - b" in CodingAgent.read_file.invoke({"file_path": "add.py"})
+        assert "PathSecurityError" not in CodingAgent.read_file.invoke({"file_path": "../secret.txt"})
+        assert CodingAgent.read_file.invoke({"file_path": "../secret.txt"}).startswith("Error:")
+    finally:
+        os.chdir(orig_cwd)

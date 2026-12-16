@@ -9,10 +9,8 @@ import pyttsx3
 import sounddevice as sd
 import soundfile as sf
 
-from langchain.agents.middleware import FilesystemFileSearchMiddleware
 from langchain.chat_models import init_chat_model
 from langchain.tools import tool
-from langchain_community.agent_toolkits import FileManagementToolkit
 from langchain_community.tools import ShellTool
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
@@ -27,6 +25,7 @@ from rich.panel import Panel
 
 from config import load_config
 from setup_workspace import initialize_workspace
+from tools.filesystem import create_filesystem_tools
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG = load_config(BASE_DIR)
@@ -39,30 +38,9 @@ model = init_chat_model(
 WORKDIR = CONFIG.workdir
 initialize_workspace(WORKDIR)
 
-toolkit = FileManagementToolkit(
-    root_dir=str(WORKDIR),
-    selected_tools=["read_file", "write_file"],
+read_file, write_file, glob_search, grep_search, edit_file = create_filesystem_tools(
+    WORKDIR
 )
-read_file, write_file = toolkit.get_tools()
-
-search = FilesystemFileSearchMiddleware(root_path=str(WORKDIR))
-glob_search, grep_search = search.tools
-
-@tool
-def edit_file(file_path: str, old_text: str, new_text: str) -> str:
-    """Replace old_text with new_text in a file.
-    old_text must appear exactly once."""
-    p = (WORKDIR / file_path).resolve()
-    if not p.is_relative_to(WORKDIR):
-        return f"Error: {file_path} is outside the workspace."
-    if not p.is_file():
-        return f"Error: {file_path} does not exist."
-    content = p.read_text(encoding="utf-8")
-    count = content.count(old_text)
-    if count != 1:
-        return f"Error: old_text found {count} times in {file_path}; it must appear exactly once."
-    p.write_text(content.replace(old_text, new_text), encoding="utf-8")
-    return f"Updated {file_path}."
 
 os.chdir(WORKDIR)
 shell = ShellTool()
@@ -144,7 +122,7 @@ def system_prompt() -> SystemMessage:
     return SystemMessage(content=f"""You are a coding agent like Claude Code. You work in {WORKDIR}.
 
 Rules:
-- glob_search and grep_search give paths that start with "/". Remove that "/" before you use the path with another file tool.
+- glob_search and grep_search return workspace-relative paths without a leading "/". Use those relative paths directly with file tools.
 - When the user tells you a preference or corrects you, save it with save_memory.
 - Don't save what is already in the code or in CLAUDE.md.
 {lang_rule}
