@@ -11,7 +11,6 @@ import soundfile as sf
 
 from langchain.chat_models import init_chat_model
 from langchain.tools import tool
-from langchain_community.tools import ShellTool
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_tavily import TavilySearch
@@ -26,6 +25,7 @@ from rich.panel import Panel
 from config import load_config
 from setup_workspace import initialize_workspace
 from tools.filesystem import create_filesystem_tools
+from tools.terminal import create_terminal_tool
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG = load_config(BASE_DIR)
@@ -43,7 +43,7 @@ read_file, write_file, glob_search, grep_search, edit_file = create_filesystem_t
 )
 
 os.chdir(WORKDIR)
-shell = ShellTool()
+shell = create_terminal_tool(WORKDIR)
 tavily_api_key = CONFIG.tavily_api_key
 web_search = (
     TavilySearch(max_results=5, tavily_api_key=tavily_api_key)
