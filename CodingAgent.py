@@ -9,7 +9,6 @@ import pyttsx3
 import sounddevice as sd
 import soundfile as sf
 
-from dotenv import load_dotenv
 from langchain.agents.middleware import FilesystemFileSearchMiddleware
 from langchain.chat_models import init_chat_model
 from langchain.tools import tool
@@ -26,25 +25,19 @@ from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
 
-BASE_DIR = Path(__file__).resolve().parent
-load_dotenv(BASE_DIR / ".env")
+from config import load_config
+from setup_workspace import initialize_workspace
 
-google_api_key = os.getenv("GOOGLE_API_KEY")
-if not google_api_key:
-    raise ValueError("GOOGLE_API_KEY is missing from .env.")
+BASE_DIR = Path(__file__).resolve().parent
+CONFIG = load_config(BASE_DIR)
 
 model = init_chat_model(
-    "google_genai:gemini-3.5-flash-lite",
-    api_key=google_api_key,
+    CONFIG.model_name,
+    api_key=CONFIG.google_api_key,
 )
 
-WORKDIR = (BASE_DIR / "my_project").resolve()
-WORKDIR.mkdir(exist_ok=True)
-(WORKDIR / "hello.py").write_text('print("Hello, World!")\n', encoding="utf-8")
-(WORKDIR / "add.py").write_text("a = 2\nb = 3\nprint('Sum:', a - b)\n", encoding="utf-8")
-(WORKDIR / "utils").mkdir(exist_ok=True)
-(WORKDIR / "utils" / "calculator.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
-(WORKDIR / "CLAUDE.md").write_text("# Project rules\n- Use Python 3.\n- Keep functions short.\n", encoding="utf-8")
+WORKDIR = CONFIG.workdir
+initialize_workspace(WORKDIR)
 
 toolkit = FileManagementToolkit(
     root_dir=str(WORKDIR),
@@ -73,7 +66,7 @@ def edit_file(file_path: str, old_text: str, new_text: str) -> str:
 
 os.chdir(WORKDIR)
 shell = ShellTool()
-tavily_api_key = os.getenv("TAVILY_API_KEY") or os.getenv("tavilyAPI")
+tavily_api_key = CONFIG.tavily_api_key
 web_search = (
     TavilySearch(max_results=5, tavily_api_key=tavily_api_key)
     if tavily_api_key
@@ -269,7 +262,7 @@ def record_voice():
     sf.write(voice_path, np.concatenate(chunks), 16000)
     return str(voice_path)
 
-aai.settings.api_key = os.getenv("ASSEMBLYAI_API_KEY") or ""
+aai.settings.api_key = CONFIG.assemblyai_api_key
 
 def speech_to_text(audio_path: str | None, language_code: str = "en") -> str:
     """Transcribe an audio file to text in the selected language using AssemblyAI."""
