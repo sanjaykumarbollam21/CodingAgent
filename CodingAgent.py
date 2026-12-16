@@ -9,6 +9,9 @@ import pyttsx3
 import sounddevice as sd
 import soundfile as sf
 
+from collections.abc import Mapping
+from typing import Any, NotRequired
+
 from langchain.chat_models import init_chat_model
 from langchain.tools import tool
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
@@ -22,6 +25,15 @@ from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
 
+from agent.permissions import (
+    NEEDS_PERMISSION,
+    ThreadPermissionStore,
+    always_scope_description,
+    get_thread_id,
+    needs_asking as check_needs_asking,
+    parse_resume_decisions,
+    permission_key,
+)
 from config import load_config
 from setup_workspace import initialize_workspace
 from tools.filesystem import create_filesystem_tools
@@ -56,21 +68,12 @@ TOOLS = [read_file, write_file, glob_search,
 if web_search is not None:
     TOOLS.append(web_search)
 
-NEEDS_PERMISSION = {"write_file", "edit_file",
-    "terminal", "tavily_search"}
+PERMISSION_STORE = ThreadPermissionStore()
+ALLOWED_THIS_SESSION = PERMISSION_STORE
 
-ALLOWED_THIS_SESSION = set()
 
-def permission_key(call):
-    """A 'don't ask again' for terminal covers
-    that exact command, not every command."""
-    if call["name"] == "terminal":
-        return ("terminal", str(call["args"].get("commands")))
-    return (call["name"], None)
-
-def needs_asking(call) -> bool:
-    return (call["name"] in NEEDS_PERMISSION
-            and permission_key(call) not in ALLOWED_THIS_SESSION)
+def needs_asking(call: Mapping[str, Any], *, thread_id: str | None = None) -> bool:
+    return check_needs_asking(call, thread_id=thread_id, store=PERMISSION_STORE)
 
 CLAUDE_MD = WORKDIR / "CLAUDE.md"
 MEMORY_MD = WORKDIR / "MEMORY.md"
@@ -133,50 +136,114 @@ Project rules from CLAUDE.md:
 Your notes from MEMORY.md:
 {notes}""")
 
-def llm(state: MessagesState):
+class AgentState(MessagesState):
+    denied_call_ids: NotRequired[list[str]]
+
+
+TOOL_NODE = ToolNode(TOOLS, handle_tool_errors=True)
+
+
+def llm(state: AgentState):
     """The LLM reads the system prompt and the conversation,
     and asks for a tool or replies."""
     model_with_tools = model.bind_tools(TOOLS)
     return {"messages": [model_with_tools.invoke(
         [system_prompt()] + state["messages"])]}
 
-def tools(state: MessagesState):
-    """Run the tools the LLM asked for."""
-    return ToolNode(TOOLS, handle_tool_errors=True).invoke(state)
 
-def route(state: MessagesState):
+def tools(state: AgentState):
+    """Run approved and safe tool calls, preserving original order with any denials."""
+    last_msg = state["messages"][-1]
+    if not isinstance(last_msg, AIMessage):
+        return {"messages": [], "denied_call_ids": []}
+
+    denied_ids = set(state.get("denied_call_ids") or [])
+    if not denied_ids:
+        result = TOOL_NODE.invoke({"messages": [last_msg]})
+        return {"messages": result["messages"], "denied_call_ids": []}
+
+    allowed_calls = [c for c in last_msg.tool_calls if str(c["id"]) not in denied_ids]
+    executed_by_id: dict[str, ToolMessage] = {}
+    if allowed_calls:
+        filtered_ai = AIMessage(content=last_msg.content, tool_calls=allowed_calls)
+        exec_result = TOOL_NODE.invoke({"messages": [filtered_ai]})
+        for msg in exec_result["messages"]:
+            if isinstance(msg, ToolMessage):
+                executed_by_id[str(msg.tool_call_id)] = msg
+
+    ordered_messages: list[ToolMessage] = []
+    for call in last_msg.tool_calls:
+        cid = str(call["id"])
+        if cid in denied_ids:
+            ordered_messages.append(
+                ToolMessage(
+                    content=(
+                        "The user said no, so this tool call "
+                        "was not run. Ask what to do instead."
+                    ),
+                    tool_call_id=cid,
+                )
+            )
+        elif cid in executed_by_id:
+            ordered_messages.append(executed_by_id[cid])
+
+    return {"messages": ordered_messages, "denied_call_ids": []}
+
+
+def route(state: AgentState, config: RunnableConfig):
     """No tool call means the task is done.
     Risky tool calls go to review first."""
     last_msg = state["messages"][-1]
     calls = last_msg.tool_calls if isinstance(last_msg, AIMessage) else []
     if not calls:
         return END
-    if any(needs_asking(c) for c in calls):
+    thread_id = get_thread_id(config)
+    if any(needs_asking(c, thread_id=thread_id) for c in calls):
         return "human_review"
     return "tools"
 
 
-def human_review(state: MessagesState):
-    """Pause the graph, and ask us about the risky tool calls."""
+def human_review(state: AgentState, config: RunnableConfig):
+    """Pause the graph and collect independent approval for each sensitive tool call."""
     last_msg = state["messages"][-1]
     calls = last_msg.tool_calls if isinstance(last_msg, AIMessage) else []
-    answer = interrupt([{"tool": c["name"], "args": c["args"]}
-                        for c in calls if needs_asking(c)])
-    if answer == "no":
-        denied = [ToolMessage(
-            content="The user said no, so this tool call "
-                    "was not run. Ask what to do instead.",
-            tool_call_id=c["id"]) for c in calls]
-        return {"messages": denied}
-    if answer == "always":
-        for c in calls:
-            if c["name"] in NEEDS_PERMISSION:
-                ALLOWED_THIS_SESSION.add(permission_key(c))
-    return {}
+    thread_id = get_thread_id(config)
+    pending_calls = [c for c in calls if needs_asking(c, thread_id=thread_id)]
+    if not pending_calls:
+        return {"denied_call_ids": []}
 
-def after_review(state: MessagesState):
-    """After a 'no', the LLM reads the denial.
-    Otherwise, the tools run."""
+    resume_value = interrupt(
+        [{"tool": c["name"], "args": c["args"]} for c in pending_calls]
+    )
+    decisions = parse_resume_decisions(resume_value, pending_calls)
+
+    denied_ids: list[str] = []
+    for call in pending_calls:
+        cid = str(call["id"])
+        decision = decisions[cid]
+        if decision == "always" and thread_id is not None:
+            PERMISSION_STORE.allow(thread_id, permission_key(call))
+        elif decision == "no":
+            denied_ids.append(cid)
+
+    if len(denied_ids) == len(calls):
+        denied_messages = [
+            ToolMessage(
+                content=(
+                    "The user said no, so this tool call "
+                    "was not run. Ask what to do instead."
+                ),
+                tool_call_id=c["id"],
+            )
+            for c in calls
+        ]
+        return {"messages": denied_messages, "denied_call_ids": []}
+
+    return {"denied_call_ids": denied_ids}
+
+
+def after_review(state: AgentState):
+    """If all calls were denied, return denials to the LLM; otherwise run approved/safe tools."""
     if state["messages"][-1].type == "tool":
         return "llm"
     return "tools"
@@ -184,7 +251,7 @@ def after_review(state: MessagesState):
 
 checkpointer = InMemorySaver()
 
-builder = StateGraph(MessagesState)
+builder = StateGraph(AgentState)
 builder.add_node("llm", llm)
 builder.add_node("human_review", human_review)
 builder.add_node("tools", tools)
@@ -212,18 +279,83 @@ def show_messages(messages, already_shown):
             console.print(f"   [grey50]{escape(first_line)}[/]")
     return len(messages)
 
-def ask_permission(calls):
-    text = "\n".join(f"{c['tool']} {escape(str(c['args']))}"
-                     for c in calls)
-    console.print(Panel(f"{text}\n\nDo you want to proceed?\n"
-                        "1. Yes\n2. Yes, and don't ask again\n3. No",
-                        title="Permission"))
-    choice = console.input("Choose 1, 2, or 3: ")
-    if choice == "1":
-        return "yes"
-    if choice == "2":
-        return "always"
-    return "no"
+_SENSITIVE_ARG_KEYS = ("api_key", "apikey", "secret", "token", "password")
+
+
+def _redact_secret_text(text: str) -> str:
+    """Mask configured credential values if they appear inside display text."""
+    redacted = text
+    for secret in (CONFIG.google_api_key, CONFIG.tavily_api_key, CONFIG.assemblyai_api_key):
+        if secret and secret in redacted:
+            redacted = redacted.replace(secret, "[REDACTED]")
+    return redacted
+
+
+def _format_call_details(call: dict[str, Any]) -> str:
+    """Format a sensitive tool call clearly for user confirmation without secrets."""
+    tool_name = str(call.get("tool", ""))
+    args = call.get("args") or {}
+    lines = [f"[bold cyan]{escape(tool_name)}[/]"]
+    if isinstance(args, dict):
+        for k, v in args.items():
+            key_lower = str(k).lower()
+            if any(marker in key_lower for marker in _SENSITIVE_ARG_KEYS):
+                val_str = "'[REDACTED]'"
+            else:
+                val_str = _redact_secret_text(repr(v))
+                if len(val_str) > 300:
+                    val_str = val_str[:297] + "..."
+            lines.append(f"  [bold]{escape(str(k))}:[/] {escape(val_str)}")
+    else:
+        lines.append(f"  {escape(_redact_secret_text(str(args)))}")
+    return "\n".join(lines)
+
+
+def ask_permission(calls: list[dict[str, Any]]) -> list[str]:
+    """Prompt independently for each sensitive tool call and validate user input."""
+    decisions: list[str] = []
+    batch_always_keys: set[tuple[Any, ...]] = set()
+    total = len(calls)
+
+    for idx, call in enumerate(calls, start=1):
+        call_obj = {"name": call["tool"], "args": call.get("args") or {}}
+        key = permission_key(call_obj)
+        if key in batch_always_keys:
+            console.print(
+                f"[cyan]Auto-approved ({idx}/{total}) {escape(str(call['tool']))} "
+                "via 'Always' selected earlier in this batch.[/]"
+            )
+            decisions.append("always")
+            continue
+
+        scope_desc = always_scope_description(call_obj)
+        title = "Permission" if total == 1 else f"Permission ({idx}/{total})"
+        details = _format_call_details(call)
+        console.print(
+            Panel(
+                f"{details}\n\n"
+                "Do you want to proceed?\n"
+                "1. Yes (once)\n"
+                f"2. Always (allow {escape(scope_desc)})\n"
+                "3. No (deny this action)",
+                title=title,
+            )
+        )
+        while True:
+            choice = console.input("Choose 1, 2, or 3: ").strip()
+            if choice == "1":
+                decisions.append("yes")
+                break
+            if choice == "2":
+                decisions.append("always")
+                batch_always_keys.add(key)
+                break
+            if choice == "3":
+                decisions.append("no")
+                break
+            console.print("[yellow]Invalid choice. Please enter 1, 2, or 3.[/]")
+
+    return decisions
 
 def record_voice():
     """Record microphone audio until the user presses Enter and save voice.wav."""
