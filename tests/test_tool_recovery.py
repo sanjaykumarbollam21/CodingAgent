@@ -78,6 +78,8 @@ def test_error_category_and_recoverability_classification() -> None:
         ("Error: ../outside.txt resolves outside the workspace.", "read_file", None, "path_security", False),
         ("The user said no, so this tool call was not run. Ask what to do instead.", "terminal", None, "permission_denied", False),
         ("Error: conflicting mutations target 'a.py' in the same batch.", "write_file", None, "batch_conflict", False),
+        ("Error [dependency_failed]: Skipped 'terminal' because earlier edit failed.", "terminal", "error", "dependency_failed", False),
+        ("Error [retry_exhausted]: Identical call already failed 2 times.", "read_file", "error", "retry_exhausted", False),
         ("Error: ConnectionError unreachable", "tavily_search", "error", "network_or_api", False),
         ("Error: 429 ResourceExhausted quota exceeded", "tavily_search", "error", "rate_limit", False),
         ("Error: memory note appears to contain a secret and was not saved.", "save_memory", None, "memory_policy", False),

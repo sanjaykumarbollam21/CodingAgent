@@ -26,6 +26,7 @@ from agent.approval_preview import (
     normalize_conflict_path,
 )
 from agent.errors import (
+    ClassifiedToolError,
     ToolCallValidationResult,
     build_tool_error_handler,
     classify_tool_output,
@@ -49,6 +50,20 @@ from agent.planning import (
     format_task_plan,
 )
 from agent.prompts import build_system_prompt
+from agent.recovery import (
+    BatchStepOutcome,
+    MAX_INVALID_TOOL_CALL_REPAIRS,
+    check_call_blocked,
+    clear_pending_repair_feedback,
+    evaluate_batch_dependency,
+    extract_target_path,
+    mark_blocked_notified,
+    record_denial,
+    record_execution_outcome,
+    record_invalid_tool_calls,
+    should_stop_on_blocked_repeat,
+    sync_turn_failure_state,
+)
 from config import load_config
 from memory.store import create_save_memory_tool
 from setup_workspace import initialize_workspace
@@ -159,7 +174,11 @@ def _redact_secret_text(text: str) -> str:
     return redacted
 
 
-def system_prompt(task_plan: Mapping[str, Any] | None = None) -> SystemMessage:
+def system_prompt(
+    task_plan: Mapping[str, Any] | None = None,
+    *,
+    repair_feedback: str | None = None,
+) -> SystemMessage:
     """Our rules, plus CLAUDE.md, MEMORY.md, and the active thread's task plan.
     Read again before every LLM call."""
     return build_system_prompt(
@@ -167,6 +186,7 @@ def system_prompt(task_plan: Mapping[str, Any] | None = None) -> SystemMessage:
         current_language=CURRENT_LANGUAGE,
         supported_languages=SUPPORTED_LANGUAGES,
         task_plan=task_plan,
+        repair_feedback=repair_feedback,
     )
 
 class AgentState(MessagesState):
@@ -174,6 +194,7 @@ class AgentState(MessagesState):
     task_plan: NotRequired[dict[str, Any] | None]
     pending_approvals: NotRequired[dict[str, dict[str, Any]]]
     expected_file_states: NotRequired[dict[str, dict[str, Any]]]
+    failure_state: NotRequired[dict[str, Any]]
 
 
 TOOL_NODE = ToolNode(
@@ -186,13 +207,22 @@ def llm(state: AgentState):
     """The LLM reads the system prompt and a deterministic bounded conversation
     projection (without mutating checkpointed state['messages'])."""
     model_with_tools = model.bind_tools(TOOLS)
-    sys_msg = system_prompt(task_plan=state.get("task_plan"))
+    fs = sync_turn_failure_state(state.get("failure_state"), state["messages"])
+    sys_msg = system_prompt(
+        task_plan=state.get("task_plan"),
+        repair_feedback=fs.pending_repair_feedback,
+    )
     projected_messages = build_model_messages(
         sys_msg,
         state["messages"],
         redact_fn=_redact_secret_text,
     )
-    return {"messages": [model_with_tools.invoke(projected_messages)]}
+    response = model_with_tools.invoke(projected_messages)
+    next_fs = clear_pending_repair_feedback(fs)
+    return {
+        "messages": [response],
+        "failure_state": next_fs.to_dict(),
+    }
 
 
 def _collect_tool_node_outputs(
@@ -241,12 +271,48 @@ def _validate_batch_calls(
     return all_usable, results, valid_calls
 
 
+def _extract_raw_args_by_id(calls: Sequence[Any]) -> dict[str, Any]:
+    """Map usable tool_call IDs to their raw unvalidated args in original order."""
+    raw_args_by_id: dict[str, Any] = {}
+    for raw_c in calls:
+        if isinstance(raw_c, Mapping):
+            raw_cid = str(raw_c.get("id") or "").strip()
+            if raw_cid and raw_cid not in raw_args_by_id:
+                raw_args_by_id[raw_cid] = raw_c.get("args")
+    return raw_args_by_id
+
+
+def _build_guard_calls(
+    last_msg: AIMessage,
+    validations: Sequence[ToolCallValidationResult],
+    valid_calls: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Build normalized call dicts (including usable-ID schema-invalid calls) for loop guards."""
+    valid_by_id = {str(c["id"]): dict(c) for c in valid_calls}
+    raw_args_by_id = _extract_raw_args_by_id(last_msg.tool_calls or [])
+    guard_calls: list[dict[str, Any]] = []
+    for v in validations:
+        if v.call_id is None:
+            continue
+        if v.is_valid and v.call_id in valid_by_id:
+            guard_calls.append(valid_by_id[v.call_id])
+        else:
+            guard_calls.append(
+                {
+                    "id": v.call_id,
+                    "name": v.tool_name or "<invalid_tool_name>",
+                    "args": raw_args_by_id.get(v.call_id),
+                }
+            )
+    return guard_calls
+
+
 def _normalize_executed_tool_message(
     msg: ToolMessage,
     *,
     tool_name: str,
-) -> tuple[ToolMessage, bool]:
-    """Normalize ToolMessage error status, redact leaked secrets, and detect uncertain mutations."""
+) -> tuple[ToolMessage, ClassifiedToolError | None]:
+    """Normalize ToolMessage error status, redact leaked secrets, and return structured classification."""
     raw_content = msg.content
     raw_status = getattr(msg, "status", None)
 
@@ -260,7 +326,7 @@ def _normalize_executed_tool_message(
                 msg.model_copy(
                     update={"content": tavily_err.message, "status": "error"}
                 ),
-                tavily_err.uncertain_mutation,
+                tavily_err,
             )
 
     classified = classify_tool_output(
@@ -270,7 +336,7 @@ def _normalize_executed_tool_message(
         redact_fn=_redact_secret_text,
     )
     if classified is None:
-        return msg, False
+        return msg, None
 
     updates: dict[str, Any] = {}
     if raw_status != "error":
@@ -280,160 +346,364 @@ def _normalize_executed_tool_message(
         if safe_text != raw_content:
             updates["content"] = safe_text
     updated_msg = msg.model_copy(update=updates) if updates else msg
-    return updated_msg, classified.uncertain_mutation
+    return updated_msg, classified
 
 
 def tools(state: AgentState, config: RunnableConfig):
     """Run approved and safe tool calls sequentially where needed, preserving order and state."""
     last_msg = state["messages"][-1]
+    fs = sync_turn_failure_state(state.get("failure_state"), state["messages"])
     if not isinstance(last_msg, AIMessage):
         return {
             "messages": [],
             "denied_call_ids": [],
             "pending_approvals": {},
             "expected_file_states": {},
+            "failure_state": fs.to_dict(),
         }
 
     all_usable, validations, valid_calls = _validate_batch_calls(last_msg.tool_calls)
+    invalid_provider_calls = list(getattr(last_msg, "invalid_tool_calls", None) or [])
     if not all_usable:
         return {
             "messages": [],
             "denied_call_ids": [],
             "pending_approvals": {},
             "expected_file_states": {},
+            "failure_state": fs.to_dict(),
         }
 
     denied_ids = set(state.get("denied_call_ids") or [])
     expected_map = dict(state.get("expected_file_states") or {})
 
     executed_by_id: dict[str, ToolMessage] = {}
-    for v in validations:
-        if not v.is_valid and v.call_id is not None and v.call_id not in denied_ids:
-            err_msg = v.error.message if v.error is not None else "Error [invalid_arguments]: Invalid tool call."
-            executed_by_id[v.call_id] = ToolMessage(
-                content=err_msg,
-                name=v.tool_name or None,
-                tool_call_id=v.call_id,
-                status="error",
-            )
-
-    allowed_calls = [c for c in valid_calls if str(c["id"]) not in denied_ids]
+    newly_notified_sigs: list[str] = []
+    valid_by_id = {str(c["id"]): c for c in valid_calls}
+    raw_args_by_id = _extract_raw_args_by_id(last_msg.tool_calls)
 
     state_updates: dict[str, Any] = {}
     working_state: dict[str, Any] = dict(state)
     aborted_by_uncertain_failure: str | None = None
 
-    if allowed_calls:
-        fs_calls = [c for c in allowed_calls if c["name"] in FILESYSTEM_MUTATION_TOOLS]
-        conflict_keys = detect_same_file_conflicts(WORKDIR, fs_calls)
-        for fcall in fs_calls:
-            cid = str(fcall["id"])
-            raw_fp = str((fcall.get("args") or {}).get("file_path", ""))
-            if normalize_conflict_path(WORKDIR, raw_fp) in conflict_keys:
+    pre_unblocked_fs_calls = [
+        c
+        for c in valid_calls
+        if str(c["id"]) not in denied_ids
+        and c["name"] in FILESYSTEM_MUTATION_TOOLS
+        and not check_call_blocked(
+            fs,
+            str(c["name"]),
+            c.get("args"),
+            task_plan=working_state.get("task_plan"),
+        )[0]
+    ]
+    conflict_keys = detect_same_file_conflicts(WORKDIR, pre_unblocked_fs_calls)
+    conflicted_ids: set[str] = {
+        str(fcall["id"])
+        for fcall in pre_unblocked_fs_calls
+        if normalize_conflict_path(WORKDIR, str((fcall.get("args") or {}).get("file_path", "")))
+        in conflict_keys
+    }
+
+    prior_outcomes: list[BatchStepOutcome] = []
+    for v in validations:
+        cid = v.call_id
+        if cid is None:
+            continue
+        if cid in denied_ids:
+            dcall = valid_by_id.get(cid)
+            dname = str(dcall["name"]) if dcall is not None else (v.tool_name or "")
+            dargs = dcall.get("args") if dcall is not None else raw_args_by_id.get(cid)
+            prior_outcomes.append(
+                BatchStepOutcome(
+                    tool_name=dname,
+                    target_path=extract_target_path(WORKDIR, dname, dargs),
+                    succeeded=False,
+                    denied=True,
+                )
+            )
+            continue
+
+        if not v.is_valid:
+            sig_name = v.tool_name or "<invalid_tool_name>"
+            raw_args = raw_args_by_id.get(cid)
+            is_blocked, bcat, bmsg, notice_sig = check_call_blocked(
+                fs,
+                sig_name,
+                raw_args,
+                task_plan=working_state.get("task_plan"),
+            )
+            if is_blocked:
                 executed_by_id[cid] = ToolMessage(
-                    content=(
-                        f"Error: conflicting mutations target '{raw_fp}' in the same batch; "
-                        "no conflicting change was executed. Re-inspect the file and submit one operation per turn."
-                    ),
-                    name=str(fcall["name"]),
+                    content=bmsg,
+                    name=v.tool_name or None,
                     tool_call_id=cid,
                     status="error",
                 )
-
-        runnable_calls = [c for c in allowed_calls if str(c["id"]) not in executed_by_id]
-
-        # Execute runnable calls in their original assistant-message order,
-        # binding per-call expected snapshots sequentially for filesystem
-        # mutations and propagating state updates (e.g. task_plan).
-        # If an earlier call fails with an uncertain partial mutation (e.g.
-        # terminal timeout or mid-execution internal error), halt remaining
-        # runnable calls rather than continuing blindly.
-        for call in runnable_calls:
-            cid = str(call["id"])
-            name = str(call["name"])
-            if aborted_by_uncertain_failure is not None:
-                executed_by_id[cid] = ToolMessage(
-                    content=(
-                        f"Error [batch_aborted]: Skipped '{name}' because an earlier call "
-                        f"('{aborted_by_uncertain_failure}') failed with an uncertain partial "
-                        "mutation. Re-inspect workspace state before continuing."
-                    ),
-                    name=name,
-                    tool_call_id=cid,
-                    status="error",
+                if notice_sig:
+                    newly_notified_sigs.append(notice_sig)
+                prior_outcomes.append(
+                    BatchStepOutcome(
+                        tool_name=sig_name,
+                        target_path="",
+                        succeeded=False,
+                        category=bcat,
+                    )
                 )
                 continue
 
-            single_ai = AIMessage(content=last_msg.content, tool_calls=[call])
-            step_messages: dict[str, ToolMessage] = {}
-            step_updates: dict[str, Any] = {}
-            try:
-                if name in FILESYSTEM_MUTATION_TOOLS:
-                    raw_fp = str((call.get("args") or {}).get("file_path", ""))
-                    if cid in expected_map:
-                        try:
-                            snapshot = FileSnapshot.from_dict(expected_map[cid])
-                        except Exception as snap_exc:
-                            classified_snap = sanitize_tool_exception(
-                                snap_exc,
-                                tool_name=name,
-                                redact_fn=_redact_secret_text,
-                            )
-                            executed_by_id[cid] = ToolMessage(
-                                content=classified_snap.message,
-                                name=name,
-                                tool_call_id=cid,
-                                status="error",
-                            )
-                            continue
-                    else:
-                        snapshot, _ = capture_file_snapshot_and_text(WORKDIR, raw_fp, read_text=False)
-                    with bind_expected_file_snapshot(snapshot):
-                        exec_result = TOOL_NODE.invoke({**working_state, "messages": [single_ai]}, config)
-                else:
-                    exec_result = TOOL_NODE.invoke({**working_state, "messages": [single_ai]}, config)
-                _collect_tool_node_outputs(exec_result, step_messages, step_updates)
-            except GraphBubbleUp:
-                raise
-            except (KeyboardInterrupt, SystemExit):
-                raise
-            except Exception as exc:
-                classified_exc = sanitize_tool_exception(
-                    exc,
+            err_msg = (
+                v.error.message
+                if v.error is not None
+                else "Error [invalid_arguments]: Invalid tool call."
+            )
+            executed_by_id[cid] = ToolMessage(
+                content=err_msg,
+                name=v.tool_name or None,
+                tool_call_id=cid,
+                status="error",
+            )
+            err_obj = v.error or classify_tool_output(
+                err_msg,
+                tool_name=sig_name,
+                status="error",
+                redact_fn=_redact_secret_text,
+            )
+            fs = record_execution_outcome(fs, sig_name, raw_args, err_obj)
+            prior_outcomes.append(
+                BatchStepOutcome(
+                    tool_name=sig_name,
+                    target_path="",
+                    succeeded=False,
+                    category=err_obj.category if err_obj is not None else "invalid_arguments",
+                )
+            )
+            continue
+
+        call = valid_by_id.get(cid)
+        if call is None:
+            continue
+        name = str(call["name"])
+        call_args = call.get("args")
+        target_path = extract_target_path(WORKDIR, name, call_args)
+
+        if aborted_by_uncertain_failure is not None:
+            executed_by_id[cid] = ToolMessage(
+                content=(
+                    f"Error [batch_aborted]: Skipped '{name}' because an earlier call "
+                    f"('{aborted_by_uncertain_failure}') failed with an uncertain partial "
+                    "mutation. Re-inspect workspace state before continuing."
+                ),
+                name=name,
+                tool_call_id=cid,
+                status="error",
+            )
+            prior_outcomes.append(
+                BatchStepOutcome(
                     tool_name=name,
-                    redact_fn=_redact_secret_text,
+                    target_path=target_path,
+                    succeeded=False,
+                    category=None,
                 )
-                executed_by_id[cid] = ToolMessage(
-                    content=classified_exc.message,
-                    name=name,
-                    tool_call_id=cid,
-                    status="error",
-                )
-                if classified_exc.uncertain_mutation:
-                    aborted_by_uncertain_failure = name
-                continue
+            )
+            continue
 
-            raw_msg = step_messages.get(cid)
-            if raw_msg is None:
-                executed_by_id[cid] = ToolMessage(
-                    content=f"Error [internal_error]: Tool '{name}' produced no result message.",
-                    name=name,
-                    tool_call_id=cid,
-                    status="error",
+        is_blocked, bcat, bmsg, notice_sig = check_call_blocked(
+            fs,
+            name,
+            call_args,
+            task_plan=working_state.get("task_plan"),
+        )
+        if is_blocked:
+            executed_by_id[cid] = ToolMessage(
+                content=bmsg,
+                name=name,
+                tool_call_id=cid,
+                status="error",
+            )
+            if notice_sig:
+                newly_notified_sigs.append(notice_sig)
+            prior_outcomes.append(
+                BatchStepOutcome(
+                    tool_name=name,
+                    target_path=target_path,
+                    succeeded=False,
+                    category=bcat,
                 )
+            )
+            continue
+
+        if cid in conflicted_ids:
+            raw_fp = str((call_args or {}).get("file_path", "")) if isinstance(call_args, Mapping) else ""
+            conflict_msg = (
+                f"Error: conflicting mutations target '{raw_fp}' in the same batch; "
+                "no conflicting change was executed. Re-inspect the file and submit one operation per turn."
+            )
+            executed_by_id[cid] = ToolMessage(
+                content=conflict_msg,
+                name=name,
+                tool_call_id=cid,
+                status="error",
+            )
+            conflict_err = classify_tool_output(
+                conflict_msg,
+                tool_name=name,
+                status="error",
+                redact_fn=_redact_secret_text,
+            )
+            fs = record_execution_outcome(fs, name, call_args, conflict_err)
+            prior_outcomes.append(
+                BatchStepOutcome(
+                    tool_name=name,
+                    target_path=target_path,
+                    succeeded=False,
+                    category=conflict_err.category if conflict_err is not None else "batch_conflict",
+                )
+            )
+            continue
+
+        dep_skip, dep_msg = evaluate_batch_dependency(prior_outcomes, call, workdir=WORKDIR)
+        if dep_skip:
+            executed_by_id[cid] = ToolMessage(
+                content=dep_msg,
+                name=name,
+                tool_call_id=cid,
+                status="error",
+            )
+            prior_outcomes.append(
+                BatchStepOutcome(
+                    tool_name=name,
+                    target_path=target_path,
+                    succeeded=False,
+                    category="dependency_failed",
+                )
+            )
+            continue
+
+        single_ai = AIMessage(content=last_msg.content, tool_calls=[call])
+        step_messages: dict[str, ToolMessage] = {}
+        step_updates: dict[str, Any] = {}
+        try:
+            if name in FILESYSTEM_MUTATION_TOOLS:
+                raw_fp = str((call_args or {}).get("file_path", "")) if isinstance(call_args, Mapping) else ""
+                if cid in expected_map:
+                    try:
+                        snapshot = FileSnapshot.from_dict(expected_map[cid])
+                    except Exception as snap_exc:
+                        classified_snap = sanitize_tool_exception(
+                            snap_exc,
+                            tool_name=name,
+                            redact_fn=_redact_secret_text,
+                        )
+                        executed_by_id[cid] = ToolMessage(
+                            content=classified_snap.message,
+                            name=name,
+                            tool_call_id=cid,
+                            status="error",
+                        )
+                        fs = record_execution_outcome(fs, name, call_args, classified_snap)
+                        prior_outcomes.append(
+                            BatchStepOutcome(
+                                tool_name=name,
+                                target_path=target_path,
+                                succeeded=False,
+                                category=classified_snap.category,
+                            )
+                        )
+                        continue
+                else:
+                    snapshot, _ = capture_file_snapshot_and_text(WORKDIR, raw_fp, read_text=False)
+                with bind_expected_file_snapshot(snapshot):
+                    exec_result = TOOL_NODE.invoke({**working_state, "messages": [single_ai]}, config)
             else:
-                norm_msg, uncertain = _normalize_executed_tool_message(raw_msg, tool_name=name)
-                executed_by_id[cid] = norm_msg
-                if uncertain:
-                    aborted_by_uncertain_failure = name
+                exec_result = TOOL_NODE.invoke({**working_state, "messages": [single_ai]}, config)
+            _collect_tool_node_outputs(exec_result, step_messages, step_updates)
+        except GraphBubbleUp:
+            raise
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as exc:
+            classified_exc = sanitize_tool_exception(
+                exc,
+                tool_name=name,
+                redact_fn=_redact_secret_text,
+            )
+            executed_by_id[cid] = ToolMessage(
+                content=classified_exc.message,
+                name=name,
+                tool_call_id=cid,
+                status="error",
+            )
+            fs = record_execution_outcome(fs, name, call_args, classified_exc)
+            prior_outcomes.append(
+                BatchStepOutcome(
+                    tool_name=name,
+                    target_path=target_path,
+                    succeeded=False,
+                    category=classified_exc.category,
+                )
+            )
+            if classified_exc.uncertain_mutation:
+                aborted_by_uncertain_failure = name
+            continue
 
-            for extra_id, extra_msg in step_messages.items():
-                if extra_id != cid:
-                    executed_by_id[extra_id] = extra_msg
+        raw_msg = step_messages.get(cid)
+        if raw_msg is None:
+            no_msg_text = f"Error [internal_error]: Tool '{name}' produced no result message."
+            executed_by_id[cid] = ToolMessage(
+                content=no_msg_text,
+                name=name,
+                tool_call_id=cid,
+                status="error",
+            )
+            no_msg_err = classify_tool_output(
+                no_msg_text,
+                tool_name=name,
+                status="error",
+                redact_fn=_redact_secret_text,
+            )
+            fs = record_execution_outcome(fs, name, call_args, no_msg_err)
+            prior_outcomes.append(
+                BatchStepOutcome(
+                    tool_name=name,
+                    target_path=target_path,
+                    succeeded=False,
+                    category=no_msg_err.category if no_msg_err is not None else "internal_error",
+                )
+            )
+        else:
+            norm_msg, classified_err = _normalize_executed_tool_message(raw_msg, tool_name=name)
+            executed_by_id[cid] = norm_msg
+            fs = record_execution_outcome(fs, name, call_args, classified_err)
+            prior_outcomes.append(
+                BatchStepOutcome(
+                    tool_name=name,
+                    target_path=target_path,
+                    succeeded=(classified_err is None),
+                    category=classified_err.category if classified_err is not None else None,
+                )
+            )
+            if classified_err is not None and classified_err.uncertain_mutation:
+                aborted_by_uncertain_failure = name
 
-            if step_updates:
-                state_updates.update(step_updates)
-                working_state.update(step_updates)
+        for extra_id, extra_msg in step_messages.items():
+            if extra_id != cid:
+                executed_by_id[extra_id] = extra_msg
+
+        if step_updates:
+            state_updates.update(step_updates)
+            working_state.update(step_updates)
+
+    if newly_notified_sigs:
+        fs = mark_blocked_notified(fs, newly_notified_sigs)
+
+    if invalid_provider_calls:
+        fs = record_invalid_tool_calls(
+            fs,
+            invalid_provider_calls,
+            redact_fn=_redact_secret_text,
+            has_valid_calls=True,
+        )
 
     ordered_messages: list[ToolMessage] = []
     for v in validations:
@@ -459,41 +729,113 @@ def tools(state: AgentState, config: RunnableConfig):
         "denied_call_ids": [],
         "pending_approvals": {},
         "expected_file_states": {},
+        "failure_state": fs.to_dict(),
         **state_updates,
     }
 
 
 def route(state: AgentState, config: RunnableConfig):
-    """No tool call means the task is done.
-    Malformed calls without valid IDs fail safely; risky tool calls go to prepare_review."""
+    """Route model output safely with bounded self-correction and loop guards."""
     last_msg = state["messages"][-1]
-    calls = last_msg.tool_calls if isinstance(last_msg, AIMessage) else []
-    if not calls:
+    if not isinstance(last_msg, AIMessage):
         return END
-    all_usable, _validations, valid_calls = _validate_batch_calls(calls)
+    calls = last_msg.tool_calls or []
+    invalid_calls = list(getattr(last_msg, "invalid_tool_calls", None) or [])
+    fs = sync_turn_failure_state(state.get("failure_state"), state["messages"])
+
+    if not calls:
+        if invalid_calls:
+            if fs.invalid_tool_call_attempts >= MAX_INVALID_TOOL_CALL_REPAIRS:
+                return "tool_call_error"
+            return "repair_invalid_calls"
+        return END
+
+    all_usable, validations, valid_calls = _validate_batch_calls(calls)
     if not all_usable:
         return "tool_call_error"
+
+    active_plan = state.get("task_plan")
+    guard_calls = _build_guard_calls(last_msg, validations, valid_calls)
+    should_stop, _stop_msg = should_stop_on_blocked_repeat(
+        fs,
+        guard_calls,
+        task_plan=active_plan,
+    )
+    if should_stop:
+        return "tool_call_error"
+
     thread_id = get_thread_id(config)
-    if any(needs_asking(c, thread_id=thread_id) for c in valid_calls):
+    if any(
+        not check_call_blocked(
+            fs,
+            str(c["name"]),
+            c.get("args"),
+            task_plan=active_plan,
+        )[0]
+        and needs_asking(c, thread_id=thread_id)
+        for c in valid_calls
+    ):
         return "prepare_review"
     return "tools"
 
 
-def tool_call_error(state: AgentState):
-    """Fail safely at graph level when model tool calls lack valid unique IDs."""
-    _ = state
+def repair_invalid_calls(state: AgentState):
+    """Record sanitized repair feedback for invalid_tool_calls without emitting fake messages."""
+    last_msg = state["messages"][-1]
+    fs = sync_turn_failure_state(state.get("failure_state"), state["messages"])
+    invalid_calls = (
+        list(getattr(last_msg, "invalid_tool_calls", None) or [])
+        if isinstance(last_msg, AIMessage)
+        else []
+    )
+    updated_fs = record_invalid_tool_calls(
+        fs,
+        invalid_calls,
+        redact_fn=_redact_secret_text,
+        has_valid_calls=False,
+    )
     return {
-        "messages": [
-            AIMessage(
-                content=(
-                    "Error [invalid_arguments]: The model produced a malformed tool call "
-                    "without a valid unique call ID, so no tools were executed."
-                )
-            )
-        ],
+        "failure_state": updated_fs.to_dict(),
         "denied_call_ids": [],
         "pending_approvals": {},
         "expected_file_states": {},
+    }
+
+
+def tool_call_error(state: AgentState):
+    """Fail safely at graph level when calls lack valid IDs or exhaust bounded self-correction."""
+    last_msg = state["messages"][-1]
+    fs = sync_turn_failure_state(state.get("failure_state"), state["messages"])
+    err_content = (
+        "Error [invalid_arguments]: The model produced a malformed tool call "
+        "without a valid unique call ID, so no tools were executed."
+    )
+    if isinstance(last_msg, AIMessage):
+        calls = last_msg.tool_calls or []
+        invalid_calls = list(getattr(last_msg, "invalid_tool_calls", None) or [])
+        if not calls and invalid_calls and fs.invalid_tool_call_attempts >= MAX_INVALID_TOOL_CALL_REPAIRS:
+            err_content = (
+                "Error [retry_exhausted]: The model produced repeated malformed tool calls "
+                "beyond the repair limit, so execution stopped cleanly. Please rephrase or simplify your request."
+            )
+        elif calls:
+            all_usable, validations, valid_calls = _validate_batch_calls(calls)
+            if all_usable:
+                guard_calls = _build_guard_calls(last_msg, validations, valid_calls)
+                stop, stop_msg = should_stop_on_blocked_repeat(
+                    fs,
+                    guard_calls,
+                    task_plan=state.get("task_plan"),
+                )
+                if stop and stop_msg:
+                    err_content = stop_msg
+
+    return {
+        "messages": [AIMessage(content=err_content)],
+        "denied_call_ids": [],
+        "pending_approvals": {},
+        "expected_file_states": {},
+        "failure_state": fs.to_dict(),
     }
 
 
@@ -501,15 +843,37 @@ def prepare_review(state: AgentState, config: RunnableConfig):
     """Capture pre-approval snapshots and diff previews once before entering human_review."""
     last_msg = state["messages"][-1]
     calls = last_msg.tool_calls if isinstance(last_msg, AIMessage) else []
+    fs = sync_turn_failure_state(state.get("failure_state"), state["messages"])
     all_usable, _validations, valid_calls = _validate_batch_calls(calls)
     if not all_usable or not valid_calls:
         return {"pending_approvals": {}, "denied_call_ids": [], "expected_file_states": {}}
+    active_plan = state.get("task_plan")
     thread_id = get_thread_id(config)
-    pending_calls = [c for c in valid_calls if needs_asking(c, thread_id=thread_id)]
+    pending_calls = [
+        c
+        for c in valid_calls
+        if not check_call_blocked(
+            fs,
+            str(c["name"]),
+            c.get("args"),
+            task_plan=active_plan,
+        )[0]
+        and needs_asking(c, thread_id=thread_id)
+    ]
     if not pending_calls:
         return {"pending_approvals": {}, "denied_call_ids": [], "expected_file_states": {}}
 
-    conflict_keys = detect_same_file_conflicts(WORKDIR, valid_calls)
+    unblocked_valid_calls = [
+        c
+        for c in valid_calls
+        if not check_call_blocked(
+            fs,
+            str(c["name"]),
+            c.get("args"),
+            task_plan=active_plan,
+        )[0]
+    ]
+    conflict_keys = detect_same_file_conflicts(WORKDIR, unblocked_valid_calls)
     pending_approvals: dict[str, dict[str, Any]] = {}
     for call in pending_calls:
         cid = str(call["id"])
@@ -553,11 +917,22 @@ def human_review(state: AgentState, config: RunnableConfig):
     """Pause using checkpointed prepare_review metadata and collect independent decisions."""
     last_msg = state["messages"][-1]
     calls = last_msg.tool_calls if isinstance(last_msg, AIMessage) else []
+    fs = sync_turn_failure_state(state.get("failure_state"), state["messages"])
     all_usable, _validations, valid_calls = _validate_batch_calls(calls)
     if not all_usable:
         return {"denied_call_ids": [], "pending_approvals": {}, "expected_file_states": {}}
     thread_id = get_thread_id(config)
-    pending_calls = [c for c in valid_calls if needs_asking(c, thread_id=thread_id)]
+    pending_calls = [
+        c
+        for c in valid_calls
+        if not check_call_blocked(
+            fs,
+            str(c["name"]),
+            c.get("args"),
+            task_plan=state.get("task_plan"),
+        )[0]
+        and needs_asking(c, thread_id=thread_id)
+    ]
     if not pending_calls:
         return {"denied_call_ids": [], "pending_approvals": {}, "expected_file_states": {}}
 
@@ -580,6 +955,7 @@ def human_review(state: AgentState, config: RunnableConfig):
 
     denied_ids: list[str] = []
     expected_states: dict[str, dict[str, Any]] = {}
+    updated_fs = fs
     for call in pending_calls:
         cid = str(call["id"])
         decision = decisions[cid]
@@ -587,6 +963,7 @@ def human_review(state: AgentState, config: RunnableConfig):
             PERMISSION_STORE.allow(thread_id, permission_key(call))
         if decision == "no":
             denied_ids.append(cid)
+            updated_fs = record_denial(updated_fs, str(call["name"]), call.get("args"))
         elif call["name"] in FILESYSTEM_MUTATION_TOOLS:
             entry = pending_map.get(cid)
             snap = entry.get("snapshot") if isinstance(entry, Mapping) else None
@@ -600,7 +977,20 @@ def human_review(state: AgentState, config: RunnableConfig):
                     error="Error: missing pre-approval file snapshot metadata.",
                 ).to_dict()
 
+    invalid_provider_calls = (
+        list(getattr(last_msg, "invalid_tool_calls", None) or [])
+        if isinstance(last_msg, AIMessage)
+        else []
+    )
+
     if len(denied_ids) == len(calls):
+        if invalid_provider_calls:
+            updated_fs = record_invalid_tool_calls(
+                updated_fs,
+                invalid_provider_calls,
+                redact_fn=_redact_secret_text,
+                has_valid_calls=True,
+            )
         denied_messages = [
             ToolMessage(
                 content=(
@@ -617,12 +1007,14 @@ def human_review(state: AgentState, config: RunnableConfig):
             "denied_call_ids": [],
             "pending_approvals": {},
             "expected_file_states": {},
+            "failure_state": updated_fs.to_dict(),
         }
 
     return {
         "denied_call_ids": denied_ids,
         "pending_approvals": {},
         "expected_file_states": expected_states,
+        "failure_state": updated_fs.to_dict(),
     }
 
 
@@ -637,13 +1029,15 @@ checkpointer = InMemorySaver()
 
 builder = StateGraph(AgentState)
 builder.add_node("llm", llm)
+builder.add_node("repair_invalid_calls", repair_invalid_calls)
 builder.add_node("tool_call_error", tool_call_error)
 builder.add_node("prepare_review", prepare_review)
 builder.add_node("human_review", human_review)
 builder.add_node("tools", tools)
 builder.add_edge(START, "llm")
 builder.add_conditional_edges("llm", route,
-    ["prepare_review", "tools", "tool_call_error", END])
+    ["prepare_review", "tools", "repair_invalid_calls", "tool_call_error", END])
+builder.add_edge("repair_invalid_calls", "llm")
 builder.add_edge("tool_call_error", END)
 builder.add_edge("prepare_review", "human_review")
 builder.add_conditional_edges("human_review", after_review,
