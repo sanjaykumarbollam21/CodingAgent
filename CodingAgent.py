@@ -26,6 +26,13 @@ from agent.approval_preview import (
     detect_same_file_conflicts,
     normalize_conflict_path,
 )
+from agent.diagnostics import (
+    AgentDiagnosticsReport,
+    build_process_diagnostics,
+    collect_agent_diagnostics,
+    format_agent_diagnostics,
+    format_process_status,
+)
 from agent.errors import (
     ClassifiedToolError,
     ToolCallValidationResult,
@@ -1556,6 +1563,7 @@ def show_help() -> None:
             "[bold]/help[/]            Show this command list\n"
             "[bold]/plan[/]            Show the active task plan for the current thread\n"
             "[bold]/status[/]          Show current model, workspace, thread, language, and modes\n"
+            "[bold]/diagnostics[/]     Show process, thread, and current-turn diagnostics\n"
             "[bold]/clear[/]           Clear the active conversation thread and task plan (keeps workspace & MEMORY.md)\n"
             "[bold]/voice[/]           Record from microphone and transcribe via AssemblyAI\n"
             "[bold]/lang \\[en|te|hi][/] Switch language (English, Telugu, Hindi)\n"
@@ -1598,24 +1606,110 @@ def show_status(
     recursion_limit: int,
 ) -> None:
     """Display current runtime status without exposing any API keys or secrets."""
-    info = SUPPORTED_LANGUAGES[CURRENT_LANGUAGE]
-    tts_state = "enabled" if tts_enabled else "muted"
-    web_state = "enabled" if web_search is not None else "disabled (missing TAVILY_API_KEY)"
-    voice_state = "configured" if bool(aai.settings.api_key) else "not configured (missing ASSEMBLYAI_API_KEY)"
+    proc = build_process_diagnostics(
+        model_name=CONFIG.model_name,
+        workdir=WORKDIR,
+        current_language=CURRENT_LANGUAGE,
+        supported_languages=SUPPORTED_LANGUAGES,
+        tts_enabled=tts_enabled,
+        recursion_limit=recursion_limit,
+        web_search_enabled=(web_search is not None),
+        voice_configured=bool(aai.settings.api_key),
+        redact_fn=_redact_secret_text,
+    )
     console.print(
         Panel(
-            f"[bold]Model:[/] {escape(CONFIG.model_name)}\n"
-            f"[bold]Workspace:[/] {escape(str(WORKDIR))}\n"
-            f"[bold]Thread ID:[/] {escape(thread_id)}\n"
-            f"[bold]Recursion limit:[/] {recursion_limit}\n"
-            f"[bold]Language:[/] {escape(info['name'])} ({escape(info['native'])}) {escape(f'[{CURRENT_LANGUAGE}]')}\n"
-            f"[bold]TTS:[/] {tts_state}\n"
-            f"[bold]Web search:[/] {web_state}\n"
-            f"[bold]Voice STT:[/] {voice_state}\n"
-            "[bold]Terminal mode:[/] local subprocess (not a security sandbox)",
+            format_process_status(proc, workspace_path=WORKDIR, thread_id=thread_id),
             title="Status",
         )
     )
+
+
+def get_thread_diagnostics(
+    config: RunnableConfig,
+    *,
+    tts_enabled: bool = True,
+    recursion_limit: int = DEFAULT_RECURSION_LIMIT,
+) -> AgentDiagnosticsReport:
+    """Read-only aggregation of process, thread, and current-turn diagnostics without calling the LLM."""
+    proc = build_process_diagnostics(
+        model_name=CONFIG.model_name,
+        workdir=WORKDIR,
+        current_language=CURRENT_LANGUAGE,
+        supported_languages=SUPPORTED_LANGUAGES,
+        tts_enabled=tts_enabled,
+        recursion_limit=recursion_limit,
+        web_search_enabled=(web_search is not None),
+        voice_configured=bool(aai.settings.api_key),
+        redact_fn=_redact_secret_text,
+    )
+    tid = get_thread_id(config)
+    if tid is None:
+        return collect_agent_diagnostics(
+            process=proc,
+            has_checkpoint=False,
+            redact_fn=_redact_secret_text,
+        )
+
+    has_checkpoint = False
+    raw_messages: Any = None
+    raw_plan: Any = None
+    raw_failure: Any = None
+    raw_trace: Any = None
+
+    try:
+        snapshot = claude_code.get_state(config)
+        if isinstance(snapshot.values, Mapping) and snapshot.values:
+            has_checkpoint = True
+            raw_messages = snapshot.values.get("messages")
+            raw_plan = snapshot.values.get("task_plan")
+            raw_failure = snapshot.values.get("failure_state")
+            raw_trace = snapshot.values.get("trace_state")
+    except Exception:
+        pass
+
+    if not has_checkpoint:
+        try:
+            tup = checkpointer.get_tuple(config)
+            if tup and isinstance(tup.checkpoint, dict):
+                ch = tup.checkpoint.get("channel_values")
+                if isinstance(ch, Mapping):
+                    has_checkpoint = True
+                    raw_messages = ch.get("messages")
+                    raw_plan = ch.get("task_plan")
+                    raw_failure = ch.get("failure_state")
+                    raw_trace = ch.get("trace_state")
+        except Exception:
+            pass
+
+    always_count = len(PERMISSION_STORE.allowed_for(tid))
+    rt_events = RUNTIME_TRACE_STORE.get_events(tid)
+    return collect_agent_diagnostics(
+        process=proc,
+        has_checkpoint=has_checkpoint,
+        messages=raw_messages,
+        raw_task_plan=raw_plan,
+        raw_failure_state=raw_failure,
+        raw_trace_state=raw_trace,
+        runtime_events=rt_events,
+        always_approval_count=always_count,
+        redact_fn=_redact_secret_text,
+    )
+
+
+def show_diagnostics(
+    config: RunnableConfig,
+    *,
+    tts_enabled: bool = True,
+    recursion_limit: int = DEFAULT_RECURSION_LIMIT,
+) -> None:
+    """Display structured, secret-free diagnostics locally without calling the LLM."""
+    report = get_thread_diagnostics(
+        config,
+        tts_enabled=tts_enabled,
+        recursion_limit=recursion_limit,
+    )
+    console.print(Panel(escape(format_agent_diagnostics(report)), title="Diagnostics"))
 
 
 def get_thread_trace(
@@ -1850,6 +1944,13 @@ def chat(
             if cmd == "/status":
                 show_status(
                     thread_id=thread_id,
+                    tts_enabled=tts_enabled,
+                    recursion_limit=recursion_limit,
+                )
+                continue
+            if cmd == "/diagnostics":
+                show_diagnostics(
+                    config,
                     tts_enabled=tts_enabled,
                     recursion_limit=recursion_limit,
                 )
