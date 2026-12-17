@@ -25,6 +25,7 @@ from agent.approval_preview import (
     detect_same_file_conflicts,
     normalize_conflict_path,
 )
+from agent.messages import build_model_messages
 from agent.permissions import (
     NEEDS_PERMISSION,
     ThreadPermissionStore,
@@ -150,11 +151,16 @@ TOOL_NODE = ToolNode(TOOLS, handle_tool_errors=True)
 
 
 def llm(state: AgentState):
-    """The LLM reads the system prompt and the conversation,
-    and asks for a tool or replies."""
+    """The LLM reads the system prompt and a deterministic bounded conversation
+    projection (without mutating checkpointed state['messages'])."""
     model_with_tools = model.bind_tools(TOOLS)
-    return {"messages": [model_with_tools.invoke(
-        [system_prompt(task_plan=state.get("task_plan"))] + state["messages"])]}
+    sys_msg = system_prompt(task_plan=state.get("task_plan"))
+    projected_messages = build_model_messages(
+        sys_msg,
+        state["messages"],
+        redact_fn=_redact_secret_text,
+    )
+    return {"messages": [model_with_tools.invoke(projected_messages)]}
 
 
 def _collect_tool_node_outputs(
