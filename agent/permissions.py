@@ -21,6 +21,9 @@ NEEDS_PERMISSION: frozenset[str] = frozenset(
 VALID_DECISIONS: frozenset[str] = frozenset({"yes", "always", "no"})
 
 
+DEFAULT_WORKSPACE_SCOPE = "__default__"
+
+
 def get_thread_id(config: Mapping[str, Any] | None) -> str | None:
     """Extract a non-empty conversation thread_id, or None when missing."""
     if not config:
@@ -30,6 +33,18 @@ def get_thread_id(config: Mapping[str, Any] | None) -> str | None:
         tid = configurable.get("thread_id")
         if tid is not None and str(tid).strip():
             return str(tid).strip()
+    return None
+
+
+def get_workspace_id(config: Mapping[str, Any] | None) -> str | None:
+    """Extract a non-empty workspace_id from config['configurable'], or None when absent."""
+    if not config:
+        return None
+    configurable = config.get("configurable")
+    if isinstance(configurable, Mapping):
+        wid = configurable.get("workspace_id")
+        if wid is not None and str(wid).strip():
+            return str(wid).strip()
     return None
 
 
@@ -132,7 +147,7 @@ def always_scope_description(call: Mapping[str, Any]) -> str:
 
 
 class ThreadPermissionStore:
-    """Thread-safe, thread_id-isolated in-memory permission store.
+    """Thread-safe, workspace- and thread-isolated in-memory permission store.
 
     Note: Approvals are held in process memory only and do not survive
     process restarts. Missing/blank thread IDs never store or match approvals.
@@ -140,7 +155,8 @@ class ThreadPermissionStore:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
-        self._by_thread: dict[str, set[tuple[str, str]]] = {}
+        self._active_workspace: str = DEFAULT_WORKSPACE_SCOPE
+        self._by_thread: dict[tuple[str, str], set[tuple[str, str]]] = {}
 
     @staticmethod
     def _valid_thread(thread_id: str | None) -> str | None:
@@ -149,33 +165,82 @@ class ThreadPermissionStore:
         cleaned = str(thread_id).strip()
         return cleaned if cleaned else None
 
-    def is_allowed(self, thread_id: str | None, key: tuple[str, str]) -> bool:
+    @staticmethod
+    def _valid_workspace(workspace_id: str | None) -> str | None:
+        if workspace_id is None:
+            return None
+        cleaned = str(workspace_id).strip()
+        return cleaned if cleaned else None
+
+    def _scope_workspace(self, workspace_id: str | None) -> str:
+        explicit = self._valid_workspace(workspace_id)
+        return explicit if explicit is not None else self._active_workspace
+
+    def set_active_workspace(self, workspace_id: str | None) -> None:
+        with self._lock:
+            self._active_workspace = self._valid_workspace(workspace_id) or DEFAULT_WORKSPACE_SCOPE
+
+    def is_allowed(
+        self,
+        thread_id: str | None,
+        key: tuple[str, str],
+        *,
+        workspace_id: str | None = None,
+    ) -> bool:
         tid = self._valid_thread(thread_id)
         if tid is None:
             return False
         with self._lock:
-            return key in self._by_thread.get(tid, ())
+            ws = self._scope_workspace(workspace_id)
+            return key in self._by_thread.get((ws, tid), ())
 
-    def allow(self, thread_id: str | None, key: tuple[str, str]) -> None:
+    def allow(
+        self,
+        thread_id: str | None,
+        key: tuple[str, str],
+        *,
+        workspace_id: str | None = None,
+    ) -> None:
         tid = self._valid_thread(thread_id)
         if tid is None:
             return
         with self._lock:
-            self._by_thread.setdefault(tid, set()).add(key)
+            ws = self._scope_workspace(workspace_id)
+            self._by_thread.setdefault((ws, tid), set()).add(key)
 
-    def allowed_for(self, thread_id: str | None) -> set[tuple[str, str]]:
+    def allowed_for(
+        self,
+        thread_id: str | None,
+        *,
+        workspace_id: str | None = None,
+    ) -> set[tuple[str, str]]:
         tid = self._valid_thread(thread_id)
         if tid is None:
             return set()
         with self._lock:
-            return set(self._by_thread.get(tid, ()))
+            ws = self._scope_workspace(workspace_id)
+            return set(self._by_thread.get((ws, tid), ()))
 
-    def clear_thread(self, thread_id: str | None) -> None:
+    def clear_thread(
+        self,
+        thread_id: str | None,
+        *,
+        workspace_id: str | None = None,
+    ) -> None:
         tid = self._valid_thread(thread_id)
         if tid is None:
             return
         with self._lock:
-            self._by_thread.pop(tid, None)
+            ws = self._scope_workspace(workspace_id)
+            self._by_thread.pop((ws, tid), None)
+
+    def clear_workspace(self, workspace_id: str | None) -> None:
+        ws = self._valid_workspace(workspace_id)
+        if ws is None:
+            return
+        with self._lock:
+            for k in [k for k in self._by_thread if k[0] == ws]:
+                self._by_thread.pop(k, None)
 
     def clear(self) -> None:
         with self._lock:
@@ -187,6 +252,7 @@ def needs_asking(
     *,
     thread_id: str | None = None,
     store: ThreadPermissionStore | None = None,
+    workspace_id: str | None = None,
 ) -> bool:
     """Return True if the tool call requires user confirmation for thread_id."""
     name = str(call.get("name", ""))
@@ -194,7 +260,7 @@ def needs_asking(
         return False
     if store is None or thread_id is None or not str(thread_id).strip():
         return True
-    return not store.is_allowed(thread_id, permission_key(call))
+    return not store.is_allowed(thread_id, permission_key(call), workspace_id=workspace_id)
 
 
 def _normalize_decision(value: Any) -> Decision:

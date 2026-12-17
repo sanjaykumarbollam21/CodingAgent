@@ -1,16 +1,25 @@
+import argparse
 import os
 import re
+import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 import assemblyai as aai
 
-from collections.abc import Mapping, Sequence
-from typing import Any, NotRequired
+from collections.abc import Iterator, Mapping, Sequence
+from typing import Any, NotRequired, cast
 
 from langchain.chat_models import init_chat_model
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_tavily import TavilySearch
+from langgraph.checkpoint.base import (
+    ChannelVersions,
+    Checkpoint,
+    CheckpointMetadata,
+    CheckpointTuple,
+)
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.errors import GraphBubbleUp, GraphRecursionError
 from langgraph.graph import END, START, MessagesState, StateGraph
@@ -48,6 +57,7 @@ from agent.permissions import (
     ThreadPermissionStore,
     always_scope_description,
     get_thread_id,
+    get_workspace_id,
     needs_asking as check_needs_asking,
     parse_resume_decisions,
     permission_key,
@@ -85,7 +95,14 @@ from agent.tracing import (
     safe_action_digest_prefix,
     sync_turn_trace_state,
 )
-from config import load_config
+from config import (
+    AppConfig,
+    compute_workspace_id,
+    generate_default_thread_id,
+    load_config,
+    validate_thread_id,
+    validate_workspace_path,
+)
 from memory.store import create_save_memory_tool
 from setup_workspace import initialize_workspace
 from tools.analysis import create_analysis_tools
@@ -107,70 +124,66 @@ from voice.audio import (
 )
 
 BASE_DIR = Path(__file__).resolve().parent
-CONFIG = load_config(BASE_DIR)
+CONFIG: AppConfig = cast(AppConfig, None)
+WORKDIR: Path = cast(Path, None)
+WORKSPACE_ID: str = ""
+model: Any = None
 
-model = init_chat_model(
-    CONFIG.model_name,
-    api_key=CONFIG.google_api_key,
-)
+read_file: Any = None
+write_file: Any = None
+glob_search: Any = None
+grep_search: Any = None
+edit_file: Any = None
+project_overview: Any = None
+python_outline: Any = None
+create_plan: Any = None
+update_plan_step: Any = None
+get_plan: Any = None
+clear_plan: Any = None
+shell: Any = None
+web_search: Any = None
+save_memory: Any = None
 
-WORKDIR = CONFIG.workdir
-initialize_workspace(WORKDIR)
-
-read_file, write_file, glob_search, grep_search, edit_file = create_filesystem_tools(
-    WORKDIR
-)
-project_overview, python_outline = create_analysis_tools(WORKDIR)
-create_plan, update_plan_step, get_plan, clear_plan = create_planning_tools()
-
-os.chdir(WORKDIR)
-shell = create_terminal_tool(WORKDIR)
-tavily_api_key = CONFIG.tavily_api_key
-web_search = (
-    TavilySearch(max_results=5, tavily_api_key=tavily_api_key)
-    if tavily_api_key
-    else None
-)
-
-TOOLS = [
-    read_file,
-    write_file,
-    glob_search,
-    grep_search,
-    edit_file,
-    project_overview,
-    python_outline,
-    create_plan,
-    update_plan_step,
-    get_plan,
-    clear_plan,
-    shell,
-]
-if web_search is not None:
-    TOOLS.append(web_search)
+TOOLS: list[Any] = []
+KNOWN_TOOL_NAMES: frozenset[str] = frozenset()
+TOOL_NODE: ToolNode = cast(ToolNode, None)
 
 PERMISSION_STORE = ThreadPermissionStore()
 ALLOWED_THIS_SESSION = PERMISSION_STORE
 RUNTIME_TRACE_STORE = ThreadRuntimeTraceStore()
 
 
-def needs_asking(call: Mapping[str, Any], *, thread_id: str | None = None) -> bool:
-    return check_needs_asking(call, thread_id=thread_id, store=PERMISSION_STORE)
+def needs_asking(
+    call: Mapping[str, Any],
+    *,
+    thread_id: str | None = None,
+    workspace_id: str | None = None,
+) -> bool:
+    ws = workspace_id if workspace_id is not None else (WORKSPACE_ID or None)
+    return check_needs_asking(
+        call,
+        thread_id=thread_id,
+        store=PERMISSION_STORE,
+        workspace_id=ws,
+    )
 
-CLAUDE_MD = WORKDIR / "CLAUDE.md"
-MEMORY_MD = WORKDIR / "MEMORY.md"
 
-save_memory = create_save_memory_tool(
-    WORKDIR,
-    known_secrets=(
-        CONFIG.google_api_key,
-        CONFIG.tavily_api_key,
-        CONFIG.assemblyai_api_key,
-    ),
-)
+class WorkspaceIsolationError(RuntimeError):
+    """Raised when a stale graph or cross-workspace config targets a different workspace."""
 
-TOOLS.append(save_memory)
-KNOWN_TOOL_NAMES: frozenset[str] = frozenset(t.name for t in TOOLS)
+
+def _assert_active_workspace_config(config: RunnableConfig | None) -> None:
+    """Fail closed if a config carries a workspace_id different from active WORKSPACE_ID."""
+    cfg_ws = get_workspace_id(config)
+    if cfg_ws is not None and WORKSPACE_ID and cfg_ws != WORKSPACE_ID:
+        raise WorkspaceIsolationError(
+            f"Workspace isolation violation: config targets '{cfg_ws}', "
+            f"but active workspace is '{WORKSPACE_ID}'."
+        )
+
+
+CLAUDE_MD: Path = cast(Path, None)
+MEMORY_MD: Path = cast(Path, None)
 
 CURRENT_LANGUAGE = "en"
 DEFAULT_RECURSION_LIMIT = 25
@@ -220,15 +233,10 @@ class AgentState(MessagesState):
     trace_state: NotRequired[dict[str, Any]]
 
 
-TOOL_NODE = ToolNode(
-    TOOLS,
-    handle_tool_errors=build_tool_error_handler(redact_fn=_redact_secret_text),
-)
-
-
 def llm(state: AgentState, config: RunnableConfig | None = None):
     """The LLM reads the system prompt and a deterministic bounded conversation
     projection (without mutating checkpointed state['messages'])."""
+    _assert_active_workspace_config(config)
     model_with_tools = model.bind_tools(TOOLS)
     fs = sync_turn_failure_state(state.get("failure_state"), state["messages"])
     ts = sync_turn_trace_state(state.get("trace_state"), state["messages"])
@@ -404,6 +412,7 @@ def _normalize_executed_tool_message(
 
 def tools(state: AgentState, config: RunnableConfig):
     """Run approved and safe tool calls sequentially where needed, preserving order and state."""
+    _assert_active_workspace_config(config)
     last_msg = state["messages"][-1]
     fs = sync_turn_failure_state(state.get("failure_state"), state["messages"])
     ts = sync_turn_trace_state(state.get("trace_state"), state["messages"])
@@ -982,6 +991,7 @@ def tools(state: AgentState, config: RunnableConfig):
 
 def route(state: AgentState, config: RunnableConfig):
     """Route model output safely with bounded self-correction and loop guards."""
+    _assert_active_workspace_config(config)
     last_msg = state["messages"][-1]
     if not isinstance(last_msg, AIMessage):
         return END
@@ -1027,6 +1037,7 @@ def route(state: AgentState, config: RunnableConfig):
 
 def repair_invalid_calls(state: AgentState, config: RunnableConfig | None = None):
     """Record sanitized repair feedback for invalid_tool_calls without emitting fake messages."""
+    _assert_active_workspace_config(config)
     last_msg = state["messages"][-1]
     fs = sync_turn_failure_state(state.get("failure_state"), state["messages"])
     ts = sync_turn_trace_state(state.get("trace_state"), state["messages"])
@@ -1071,6 +1082,7 @@ def repair_invalid_calls(state: AgentState, config: RunnableConfig | None = None
 
 def tool_call_error(state: AgentState, config: RunnableConfig | None = None):
     """Fail safely at graph level when calls lack valid IDs or exhaust bounded self-correction."""
+    _assert_active_workspace_config(config)
     last_msg = state["messages"][-1]
     fs = sync_turn_failure_state(state.get("failure_state"), state["messages"])
     ts = sync_turn_trace_state(state.get("trace_state"), state["messages"])
@@ -1125,6 +1137,7 @@ def tool_call_error(state: AgentState, config: RunnableConfig | None = None):
 
 def prepare_review(state: AgentState, config: RunnableConfig):
     """Capture pre-approval snapshots and diff previews once before entering human_review."""
+    _assert_active_workspace_config(config)
     last_msg = state["messages"][-1]
     calls = last_msg.tool_calls if isinstance(last_msg, AIMessage) else []
     fs = sync_turn_failure_state(state.get("failure_state"), state["messages"])
@@ -1223,6 +1236,7 @@ def prepare_review(state: AgentState, config: RunnableConfig):
 
 def human_review(state: AgentState, config: RunnableConfig):
     """Pause using checkpointed prepare_review metadata and collect independent decisions."""
+    _assert_active_workspace_config(config)
     last_msg = state["messages"][-1]
     calls = last_msg.tool_calls if isinstance(last_msg, AIMessage) else []
     fs = sync_turn_failure_state(state.get("failure_state"), state["messages"])
@@ -1271,7 +1285,11 @@ def human_review(state: AgentState, config: RunnableConfig):
         cname = str(call["name"])
         decision = decisions[cid]
         if decision == "always" and thread_id is not None:
-            PERMISSION_STORE.allow(thread_id, permission_key(call))
+            PERMISSION_STORE.allow(
+                thread_id,
+                permission_key(call),
+                workspace_id=WORKSPACE_ID or None,
+            )
         if decision == "no":
             denied_ids.append(cid)
             updated_fs = record_denial(updated_fs, cname, call.get("args"))
@@ -1381,7 +1399,305 @@ builder.add_edge("prepare_review", "human_review")
 builder.add_conditional_edges("human_review", after_review,
     ["tools", "llm"])
 builder.add_edge("tools", "llm")
-claude_code = builder.compile(checkpointer=checkpointer)
+claude_code: Any = None
+
+
+class WorkspaceScopedSaver(InMemorySaver):
+    """InMemorySaver wrapper that partitions checkpoints and deletes by workspace_id."""
+
+    def __init__(self, workspace_id: str) -> None:
+        super().__init__()
+        self.workspace_id = workspace_id
+
+    @property
+    def _prefix(self) -> str:
+        return f"{self.workspace_id}:"
+
+    def _scope_tid(self, thread_id: str) -> str:
+        return thread_id if thread_id.startswith(self._prefix) else f"{self._prefix}{thread_id}"
+
+    def _unscope_tid(self, thread_id: str) -> str:
+        return thread_id[len(self._prefix):] if thread_id.startswith(self._prefix) else thread_id
+
+    def _validate_workspace_config(self, config: RunnableConfig | None) -> None:
+        if WORKSPACE_ID and self.workspace_id != WORKSPACE_ID:
+            raise WorkspaceIsolationError(
+                f"Stale checkpointer bound to workspace '{self.workspace_id}' "
+                f"cannot be used while active workspace is '{WORKSPACE_ID}'."
+            )
+        cfg_ws = get_workspace_id(config)
+        if cfg_ws is not None and cfg_ws != self.workspace_id:
+            raise WorkspaceIsolationError(
+                f"Checkpoint config targets workspace '{cfg_ws}', "
+                f"not bound workspace '{self.workspace_id}'."
+            )
+
+    def _scope_config(self, config: RunnableConfig) -> RunnableConfig:
+        cfg_map = dict(config.get("configurable") or {})
+        raw_tid = cfg_map.get("thread_id")
+        if raw_tid is not None:
+            cfg_map["thread_id"] = self._scope_tid(str(raw_tid))
+        cfg_map["workspace_id"] = self.workspace_id
+        return cast(RunnableConfig, {**config, "configurable": cfg_map})
+
+    def _unscope_config(self, config: RunnableConfig | None) -> RunnableConfig | None:
+        if config is None:
+            return None
+        cfg_map = dict(config.get("configurable") or {})
+        raw_tid = cfg_map.get("thread_id")
+        if isinstance(raw_tid, str):
+            cfg_map["thread_id"] = self._unscope_tid(raw_tid)
+        cfg_map["workspace_id"] = self.workspace_id
+        return cast(RunnableConfig, {**config, "configurable": cfg_map})
+
+    def _unscope_tuple(self, tup: CheckpointTuple) -> CheckpointTuple:
+        return CheckpointTuple(
+            config=self._unscope_config(tup.config) or tup.config,
+            checkpoint=tup.checkpoint,
+            metadata=tup.metadata,
+            parent_config=self._unscope_config(tup.parent_config),
+            pending_writes=tup.pending_writes,
+        )
+
+    def get_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
+        self._validate_workspace_config(config)
+        tup = super().get_tuple(self._scope_config(config))
+        return self._unscope_tuple(tup) if tup is not None else None
+
+    def put(
+        self,
+        config: RunnableConfig,
+        checkpoint: Checkpoint,
+        metadata: CheckpointMetadata,
+        new_versions: ChannelVersions,
+    ) -> RunnableConfig:
+        self._validate_workspace_config(config)
+        res = super().put(self._scope_config(config), checkpoint, metadata, new_versions)
+        return self._unscope_config(res) or res
+
+    def put_writes(
+        self,
+        config: RunnableConfig,
+        writes: Sequence[tuple[str, Any]],
+        task_id: str,
+        task_path: str = "",
+    ) -> None:
+        self._validate_workspace_config(config)
+        super().put_writes(self._scope_config(config), writes, task_id, task_path)
+
+    def list(
+        self,
+        config: RunnableConfig | None,
+        *,
+        filter: dict[str, Any] | None = None,
+        before: RunnableConfig | None = None,
+        limit: int | None = None,
+    ) -> Iterator[CheckpointTuple]:
+        self._validate_workspace_config(config)
+        self._validate_workspace_config(before)
+        scoped_cfg = self._scope_config(config) if config is not None else None
+        scoped_before = self._scope_config(before) if before is not None else None
+        for tup in super().list(scoped_cfg, filter=filter, before=scoped_before, limit=limit):
+            raw_tid = (tup.config.get("configurable") or {}).get("thread_id")
+            if config is None and isinstance(raw_tid, str) and not raw_tid.startswith(self._prefix):
+                continue
+            yield self._unscope_tuple(tup)
+
+    def delete_thread(self, thread_id: str) -> None:
+        if WORKSPACE_ID and self.workspace_id != WORKSPACE_ID:
+            raise WorkspaceIsolationError(
+                f"Cannot delete thread on stale checkpointer '{self.workspace_id}' "
+                f"while active workspace is '{WORKSPACE_ID}'."
+            )
+        super().delete_thread(self._scope_tid(thread_id))
+
+
+class WorkspaceBoundGraph:
+    """Compiled graph wrapper that fails closed if invoked after workspace reconfiguration."""
+
+    def __init__(self, *, workspace_id: str, workdir: Path, graph: Any) -> None:
+        self.workspace_id = workspace_id
+        self.workdir = workdir
+        self._graph = graph
+
+    def _ensure_active(self, config: RunnableConfig | None = None) -> None:
+        if not WORKSPACE_ID or self.workspace_id != WORKSPACE_ID or self.workdir != WORKDIR:
+            raise WorkspaceIsolationError(
+                f"Stale graph bound to workspace '{self.workspace_id}' cannot execute "
+                f"after workspace changed to '{WORKSPACE_ID}'."
+            )
+        cfg_ws = get_workspace_id(config)
+        if cfg_ws is not None and cfg_ws != self.workspace_id:
+            raise WorkspaceIsolationError(
+                f"Graph config targets workspace '{cfg_ws}', "
+                f"not active workspace '{self.workspace_id}'."
+            )
+
+    def invoke(self, input_data: Any, config: RunnableConfig | None = None, **kwargs: Any) -> Any:
+        self._ensure_active(config)
+        return self._graph.invoke(input_data, config, **kwargs)
+
+    async def ainvoke(self, input_data: Any, config: RunnableConfig | None = None, **kwargs: Any) -> Any:
+        self._ensure_active(config)
+        return await self._graph.ainvoke(input_data, config, **kwargs)
+
+    def stream(self, input_data: Any, config: RunnableConfig | None = None, **kwargs: Any) -> Any:
+        self._ensure_active(config)
+        return self._graph.stream(input_data, config, **kwargs)
+
+    async def astream(self, input_data: Any, config: RunnableConfig | None = None, **kwargs: Any) -> Any:
+        self._ensure_active(config)
+        return self._graph.astream(input_data, config, **kwargs)
+
+    def get_state(self, config: RunnableConfig, **kwargs: Any) -> Any:
+        self._ensure_active(config)
+        return self._graph.get_state(config, **kwargs)
+
+    async def aget_state(self, config: RunnableConfig, **kwargs: Any) -> Any:
+        self._ensure_active(config)
+        return await self._graph.aget_state(config, **kwargs)
+
+    def update_state(self, config: RunnableConfig, values: Any, **kwargs: Any) -> Any:
+        self._ensure_active(config)
+        return self._graph.update_state(config, values, **kwargs)
+
+    async def aupdate_state(self, config: RunnableConfig, values: Any, **kwargs: Any) -> Any:
+        self._ensure_active(config)
+        return await self._graph.aupdate_state(config, values, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._graph, name)
+
+
+def configure_runtime(
+    cfg: AppConfig,
+    *,
+    initialize_default_workspace: bool = False,
+    reinit_model: bool = True,
+) -> Path:
+    """Bind configuration, workspace tools, stores, and compiled graph cleanly."""
+    global CONFIG, WORKDIR, WORKSPACE_ID, model
+    global read_file, write_file, glob_search, grep_search, edit_file
+    global project_overview, python_outline
+    global create_plan, update_plan_step, get_plan, clear_plan
+    global shell, web_search, save_memory
+    global TOOLS, KNOWN_TOOL_NAMES, TOOL_NODE
+    global CLAUDE_MD, MEMORY_MD, checkpointer, claude_code
+
+    CONFIG = cfg
+    WORKDIR = cfg.workdir.resolve()
+    WORKSPACE_ID = compute_workspace_id(WORKDIR)
+    if initialize_default_workspace:
+        initialize_workspace(WORKDIR)
+
+    if reinit_model or model is None:
+        model = init_chat_model(
+            CONFIG.model_name,
+            api_key=CONFIG.google_api_key,
+        )
+
+    read_file, write_file, glob_search, grep_search, edit_file = create_filesystem_tools(
+        WORKDIR
+    )
+    project_overview, python_outline = create_analysis_tools(WORKDIR)
+    create_plan, update_plan_step, get_plan, clear_plan = create_planning_tools()
+    shell = create_terminal_tool(WORKDIR)
+
+    tavily_api_key = CONFIG.tavily_api_key
+    web_search = (
+        TavilySearch(max_results=5, tavily_api_key=tavily_api_key)
+        if tavily_api_key
+        else None
+    )
+    save_memory = create_save_memory_tool(
+        WORKDIR,
+        known_secrets=(
+            CONFIG.google_api_key,
+            CONFIG.tavily_api_key,
+            CONFIG.assemblyai_api_key,
+        ),
+    )
+
+    tools_list: list[Any] = [
+        read_file,
+        write_file,
+        glob_search,
+        grep_search,
+        edit_file,
+        project_overview,
+        python_outline,
+        create_plan,
+        update_plan_step,
+        get_plan,
+        clear_plan,
+        shell,
+    ]
+    if web_search is not None:
+        tools_list.append(web_search)
+    tools_list.append(save_memory)
+
+    TOOLS = tools_list
+    KNOWN_TOOL_NAMES = frozenset(t.name for t in TOOLS)
+    TOOL_NODE = ToolNode(
+        TOOLS,
+        handle_tool_errors=build_tool_error_handler(redact_fn=_redact_secret_text),
+    )
+    CLAUDE_MD = WORKDIR / "CLAUDE.md"
+    MEMORY_MD = WORKDIR / "MEMORY.md"
+    aai.settings.api_key = CONFIG.assemblyai_api_key
+
+    # Isolate permissions, runtime traces, checkpointer, and compiled graph by workspace identity.
+    PERMISSION_STORE.set_active_workspace(WORKSPACE_ID)
+    PERMISSION_STORE.clear_workspace(WORKSPACE_ID)
+    RUNTIME_TRACE_STORE.set_active_workspace(WORKSPACE_ID)
+    RUNTIME_TRACE_STORE.clear_workspace(WORKSPACE_ID)
+    checkpointer = WorkspaceScopedSaver(WORKSPACE_ID)
+    compiled = builder.compile(checkpointer=checkpointer)
+    claude_code = WorkspaceBoundGraph(
+        workspace_id=WORKSPACE_ID,
+        workdir=WORKDIR,
+        graph=compiled,
+    )
+    return WORKDIR
+
+
+def configure_workspace(
+    workdir: str | Path | None = None,
+    *,
+    load_env_file: bool = True,
+) -> Path:
+    """Configure or switch the active workspace safely without creating starter files in existing repos."""
+    if workdir is None:
+        if CONFIG is not None:
+            default_dir = (CONFIG.base_dir / "my_project").resolve()
+            cfg = replace(CONFIG, workdir=default_dir)
+        else:
+            cfg = load_config(BASE_DIR, load_env_file=load_env_file)
+        return configure_runtime(
+            cfg,
+            initialize_default_workspace=True,
+            reinit_model=(model is None),
+        )
+
+    validated_workdir = validate_workspace_path(workdir)
+    if CONFIG is not None:
+        cfg = replace(CONFIG, workdir=validated_workdir)
+    else:
+        cfg = load_config(
+            BASE_DIR,
+            load_env_file=load_env_file,
+            workdir=validated_workdir,
+            validate_explicit_workdir=True,
+        )
+    return configure_runtime(
+        cfg,
+        initialize_default_workspace=False,
+        reinit_model=(model is None),
+    )
+
+
+if __name__ != "__main__":
+    configure_runtime(load_config(BASE_DIR), initialize_default_workspace=True)
 
 
 console = Console()
@@ -1488,9 +1804,6 @@ def record_voice() -> str | None:
     return _record_voice_impl(console)
 
 
-aai.settings.api_key = CONFIG.assemblyai_api_key
-
-
 def speak(text: str, language_code: str = "en") -> None:
     """Read the agent's final response out loud in the active language."""
     _speak_impl(text, language_code, console=console, redact_fn=_redact_secret_text)
@@ -1524,9 +1837,13 @@ def build_run_config(
     thread_id: str = "1",
     recursion_limit: int = DEFAULT_RECURSION_LIMIT,
 ) -> RunnableConfig:
-    """Build a LangGraph RunnableConfig with thread_id and recursion_limit."""
+    """Build a validated LangGraph RunnableConfig bound to thread_id and active WORKSPACE_ID."""
+    validated_tid = validate_thread_id(thread_id)
+    configurable: dict[str, Any] = {"thread_id": validated_tid}
+    if WORKSPACE_ID:
+        configurable["workspace_id"] = WORKSPACE_ID
     return {
-        "configurable": {"thread_id": thread_id},
+        "configurable": configurable,
         "recursion_limit": recursion_limit,
     }
 
@@ -1581,11 +1898,14 @@ def show_help() -> None:
 
 def get_thread_plan(config: RunnableConfig) -> dict[str, Any] | None:
     """Read the active thread's task_plan from graph state/checkpointer without invoking the LLM."""
+    _assert_active_workspace_config(config)
     try:
         snapshot = claude_code.get_state(config)
         if isinstance(snapshot.values, Mapping):
             plan = snapshot.values.get("task_plan")
             return dict(plan) if isinstance(plan, Mapping) else None
+    except WorkspaceIsolationError:
+        raise
     except Exception:
         pass
     try:
@@ -1593,6 +1913,8 @@ def get_thread_plan(config: RunnableConfig) -> dict[str, Any] | None:
         if tup and isinstance(tup.checkpoint, dict):
             plan = tup.checkpoint.get("channel_values", {}).get("task_plan")
             return dict(plan) if isinstance(plan, Mapping) else None
+    except WorkspaceIsolationError:
+        raise
     except Exception:
         pass
     return None
@@ -1637,6 +1959,7 @@ def get_thread_diagnostics(
     recursion_limit: int = DEFAULT_RECURSION_LIMIT,
 ) -> AgentDiagnosticsReport:
     """Read-only aggregation of process, thread, and current-turn diagnostics without calling the LLM."""
+    _assert_active_workspace_config(config)
     proc = build_process_diagnostics(
         model_name=CONFIG.model_name,
         workdir=WORKDIR,
@@ -1670,6 +1993,8 @@ def get_thread_diagnostics(
             raw_plan = snapshot.values.get("task_plan")
             raw_failure = snapshot.values.get("failure_state")
             raw_trace = snapshot.values.get("trace_state")
+    except WorkspaceIsolationError:
+        raise
     except Exception:
         pass
 
@@ -1684,11 +2009,13 @@ def get_thread_diagnostics(
                     raw_plan = ch.get("task_plan")
                     raw_failure = ch.get("failure_state")
                     raw_trace = ch.get("trace_state")
+        except WorkspaceIsolationError:
+            raise
         except Exception:
             pass
 
-    always_count = len(PERMISSION_STORE.allowed_for(tid))
-    rt_events = RUNTIME_TRACE_STORE.get_events(tid)
+    always_count = len(PERMISSION_STORE.allowed_for(tid, workspace_id=WORKSPACE_ID or None))
+    rt_events = RUNTIME_TRACE_STORE.get_events(tid, workspace_id=WORKSPACE_ID or None)
     return collect_agent_diagnostics(
         process=proc,
         has_checkpoint=has_checkpoint,
@@ -1739,6 +2066,7 @@ def get_thread_trace(
     current_turn_only: bool = False,
 ) -> list[dict[str, Any]]:
     """Return combined committed graph trace events and thread-scoped runtime diagnostic events."""
+    _assert_active_workspace_config(config)
     thread_id = get_thread_id(config)
     if thread_id is None:
         return []
@@ -1752,6 +2080,8 @@ def get_thread_trace(
             msgs = snapshot.values.get("messages")
             if isinstance(msgs, Sequence) and not isinstance(msgs, (str, bytes)):
                 checkpoint_messages = [m for m in msgs if isinstance(m, BaseMessage)]
+    except WorkspaceIsolationError:
+        raise
     except Exception:
         pass
     if raw_trace is None or checkpoint_messages is None:
@@ -1765,6 +2095,8 @@ def get_thread_trace(
                     msgs = ch.get("messages")
                     if isinstance(msgs, Sequence) and not isinstance(msgs, (str, bytes)):
                         checkpoint_messages = [m for m in msgs if isinstance(m, BaseMessage)]
+        except WorkspaceIsolationError:
+            raise
         except Exception:
             pass
 
@@ -1787,6 +2119,7 @@ def get_thread_trace(
     rt_events = RUNTIME_TRACE_STORE.get_events(
         thread_id,
         turn_anchor=(latest_anchor if current_turn_only else None),
+        workspace_id=WORKSPACE_ID or None,
     )
     events.extend(_coerce_trace_events(rt_events))
 
@@ -1827,11 +2160,12 @@ def show_trace(
 
 def clear_conversation(thread_id: str) -> None:
     """Clear only the active thread's checkpoint state, permissions, and runtime diagnostics."""
+    ws = WORKSPACE_ID or None
     delete_fn = getattr(checkpointer, "delete_thread", None)
     if callable(delete_fn):
         delete_fn(thread_id)
-    PERMISSION_STORE.clear_thread(thread_id)
-    RUNTIME_TRACE_STORE.clear_thread(thread_id)
+    PERMISSION_STORE.clear_thread(thread_id, workspace_id=ws)
+    RUNTIME_TRACE_STORE.clear_thread(thread_id, workspace_id=ws)
     console.print(
         f"[cyan]Cleared conversation for thread '{escape(thread_id)}'. "
         "Workspace files, CLAUDE.md, MEMORY.md, and other threads were preserved.[/]"
@@ -1884,6 +2218,7 @@ def _record_runtime_trace_exception(
         error_category=ev_cat,
         recoverability="non_recoverable",
         summary=ev_summary,
+        workspace_id=WORKSPACE_ID or None,
     )
 
 
@@ -1893,6 +2228,7 @@ def _run_agent_turn(
     shown: int,
 ) -> tuple[dict[str, Any] | None, int]:
     """Invoke the agent graph with loading feedback, HITL interrupts, and safe error recovery."""
+    _assert_active_workspace_config(config)
     t_invoke = time.perf_counter()
     try:
         with console.status("[cyan]Thinking...[/]", spinner="dots"):
@@ -1900,6 +2236,8 @@ def _run_agent_turn(
                 {"messages": [HumanMessage(content=prompt_text)]},
                 config,
             )
+    except WorkspaceIsolationError:
+        raise
     except KeyboardInterrupt as exc:
         _record_runtime_trace_exception(exc, config, stage="invoke", started_at=t_invoke)
         console.print("\n[yellow]Turn interrupted by user.[/]")
@@ -1920,6 +2258,7 @@ def _run_agent_turn(
             error_category="internal_error",
             recoverability="non_recoverable",
             summary="Agent workflow returned an unexpected non-dict or missing messages response.",
+            workspace_id=WORKSPACE_ID or None,
         )
         console.print("[red]Agent error:[/] Received an invalid response from the agent workflow.")
         return None, _checkpoint_message_count(config, shown)
@@ -1936,6 +2275,8 @@ def _run_agent_turn(
         try:
             with console.status("[cyan]Executing approved actions...[/]", spinner="dots"):
                 result = claude_code.invoke(Command(resume=answer), config)
+        except WorkspaceIsolationError:
+            raise
         except KeyboardInterrupt as exc:
             _record_runtime_trace_exception(exc, config, stage="resume", started_at=t_resume)
             console.print("\n[yellow]Turn interrupted by user.[/]")
@@ -1956,6 +2297,7 @@ def _run_agent_turn(
                 error_category="internal_error",
                 recoverability="non_recoverable",
                 summary="Agent workflow returned an invalid response after HITL resume.",
+                workspace_id=WORKSPACE_ID or None,
             )
             console.print("[red]Agent error:[/] Received an invalid response after resume.")
             return None, _checkpoint_message_count(config, shown)
@@ -1965,18 +2307,81 @@ def _run_agent_turn(
     return result, shown
 
 
+def build_cli_parser() -> argparse.ArgumentParser:
+    """Create the command-line parser for workspace and thread selection."""
+    parser = argparse.ArgumentParser(
+        prog="CodingAgent",
+        description="Local AI coding agent scoped strictly to a target workspace directory.",
+    )
+    parser.add_argument(
+        "--workdir",
+        dest="workdir",
+        metavar="PATH",
+        default=None,
+        help=(
+            "Path to an existing workspace directory to inspect and edit "
+            "(defaults to ./my_project with starter files initialized)."
+        ),
+    )
+    parser.add_argument(
+        "--thread",
+        dest="thread",
+        metavar="ID",
+        default=None,
+        help=(
+            "Conversation thread ID for this session "
+            "(defaults to a freshly generated safe session ID)."
+        ),
+    )
+    return parser
+
+
+def parse_cli_args(
+    argv: Sequence[str] | None = None,
+) -> tuple[Path | None, str]:
+    """Parse and validate CLI arguments before agent startup."""
+    parser = build_cli_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    validated_workdir: Path | None = None
+    if args.workdir is not None:
+        try:
+            validated_workdir = validate_workspace_path(args.workdir)
+        except ValueError as exc:
+            parser.error(str(exc))
+
+    if args.thread is not None:
+        try:
+            validated_thread = validate_thread_id(args.thread)
+        except ValueError as exc:
+            parser.error(str(exc))
+    else:
+        validated_thread = generate_default_thread_id()
+
+    return validated_workdir, validated_thread
+
+
 def chat(
     *,
-    thread_id: str = "1",
+    thread_id: str | None = None,
     recursion_limit: int = DEFAULT_RECURSION_LIMIT,
 ) -> None:
     global CURRENT_LANGUAGE
+    if CONFIG is None or WORKDIR is None or claude_code is None:
+        configure_workspace(None)
+
+    active_thread_id = (
+        validate_thread_id(thread_id)
+        if thread_id is not None
+        else generate_default_thread_id()
+    )
+
     console.print(Panel.fit(
         "Welcome to our Claude Code!\n"
-        f"Workspace: {WORKDIR} | Model: {CONFIG.model_name}\n"
+        f"Workspace: {escape(str(WORKDIR))} | Thread: {escape(active_thread_id)} | Model: {escape(CONFIG.model_name)}\n"
         "Languages: English (en), Telugu (te), Hindi (hi)\n"
         "Type /help for commands, /voice to speak, /exit to quit."))
-    config = build_run_config(thread_id=thread_id, recursion_limit=recursion_limit)
+    config = build_run_config(thread_id=active_thread_id, recursion_limit=recursion_limit)
     shown = 0
     tts_enabled = True
 
@@ -2004,7 +2409,7 @@ def chat(
                 continue
             if cmd == "/status":
                 show_status(
-                    thread_id=thread_id,
+                    thread_id=active_thread_id,
                     tts_enabled=tts_enabled,
                     recursion_limit=recursion_limit,
                 )
@@ -2026,7 +2431,7 @@ def chat(
                     console.print("[yellow]Usage: /trace or /trace all[/]")
                 continue
             if cmd == "/clear":
-                clear_conversation(thread_id)
+                clear_conversation(active_thread_id)
                 shown = 0
                 continue
             if cmd == "/tts":
@@ -2083,5 +2488,17 @@ def chat(
                 speak(final_msg.text, CURRENT_LANGUAGE)
 
 
+def main(argv: Sequence[str] | None = None) -> int:
+    """Validate CLI flags, configure the target workspace, and launch interactive chat."""
+    validated_workdir, active_thread_id = parse_cli_args(argv)
+    try:
+        configure_workspace(validated_workdir)
+    except ValueError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        return 1
+    chat(thread_id=active_thread_id)
+    return 0
+
+
 if __name__ == "__main__":
-    chat()
+    raise SystemExit(main())

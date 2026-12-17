@@ -569,13 +569,17 @@ def classify_runtime_exception_safe(
     )
 
 
+_DEFAULT_RUNTIME_WORKSPACE = "__default__"
+
+
 class ThreadRuntimeTraceStore:
-    """Lock-protected, bounded per-thread diagnostic store for uncommitted turn errors."""
+    """Lock-protected, bounded workspace- and thread-scoped diagnostic store for uncommitted turn errors."""
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
-        self._by_thread: dict[str, list[TraceEvent]] = {}
-        self._seq_by_thread: dict[str, int] = {}
+        self._active_workspace: str = _DEFAULT_RUNTIME_WORKSPACE
+        self._by_thread: dict[tuple[str, str], list[TraceEvent]] = {}
+        self._seq_by_thread: dict[tuple[str, str], int] = {}
 
     @staticmethod
     def _valid_thread(thread_id: str | None) -> str | None:
@@ -583,6 +587,21 @@ class ThreadRuntimeTraceStore:
             return None
         cleaned = thread_id.strip()
         return cleaned if cleaned else None
+
+    @staticmethod
+    def _valid_workspace(workspace_id: str | None) -> str | None:
+        if not isinstance(workspace_id, str):
+            return None
+        cleaned = workspace_id.strip()
+        return cleaned if cleaned else None
+
+    def _scope_workspace(self, workspace_id: str | None) -> str:
+        explicit = self._valid_workspace(workspace_id)
+        return explicit if explicit is not None else self._active_workspace
+
+    def set_active_workspace(self, workspace_id: str | None) -> None:
+        with self._lock:
+            self._active_workspace = self._valid_workspace(workspace_id) or _DEFAULT_RUNTIME_WORKSPACE
 
     def record(
         self,
@@ -596,25 +615,28 @@ class ThreadRuntimeTraceStore:
         error_category: ToolErrorCategory | None = None,
         recoverability: Recoverability | None = None,
         summary: str = "",
+        workspace_id: str | None = None,
     ) -> TraceEvent | None:
         tid = self._valid_thread(thread_id)
         if tid is None:
             return None
         with self._lock:
-            if tid not in self._by_thread and len(self._by_thread) >= MAX_RUNTIME_THREADS:
-                oldest_tid = next(iter(self._by_thread))
-                self._by_thread.pop(oldest_tid, None)
-                self._seq_by_thread.pop(oldest_tid, None)
+            ws = self._scope_workspace(workspace_id)
+            key = (ws, tid)
+            if key not in self._by_thread and len(self._by_thread) >= MAX_RUNTIME_THREADS:
+                oldest_key = next(iter(self._by_thread))
+                self._by_thread.pop(oldest_key, None)
+                self._seq_by_thread.pop(oldest_key, None)
 
-            existing = self._by_thread.setdefault(tid, [])
+            existing = self._by_thread.setdefault(key, [])
             clean_idem = str(idempotency_key or "").strip()[:160]
             if clean_idem:
                 for ev in existing:
                     if ev.turn_anchor == turn_anchor and ev.idempotency_key == clean_idem:
                         return ev
 
-            seq = self._seq_by_thread.get(tid, 1)
-            self._seq_by_thread[tid] = seq + 1
+            seq = self._seq_by_thread.get(key, 1)
+            self._seq_by_thread[key] = seq + 1
             event = make_trace_event(
                 seq=seq,
                 idempotency_key=clean_idem or f"rt-{seq}",
@@ -637,23 +659,41 @@ class ThreadRuntimeTraceStore:
         thread_id: str | None,
         *,
         turn_anchor: str | None = None,
+        workspace_id: str | None = None,
     ) -> tuple[TraceEvent, ...]:
         tid = self._valid_thread(thread_id)
         if tid is None:
             return ()
         with self._lock:
-            events = list(self._by_thread.get(tid, ()))
+            ws = self._scope_workspace(workspace_id)
+            events = list(self._by_thread.get((ws, tid), ()))
         if turn_anchor is not None:
             events = [e for e in events if e.turn_anchor == turn_anchor]
         return tuple(events)
 
-    def clear_thread(self, thread_id: str | None) -> None:
+    def clear_thread(
+        self,
+        thread_id: str | None,
+        *,
+        workspace_id: str | None = None,
+    ) -> None:
         tid = self._valid_thread(thread_id)
         if tid is None:
             return
         with self._lock:
-            self._by_thread.pop(tid, None)
-            self._seq_by_thread.pop(tid, None)
+            ws = self._scope_workspace(workspace_id)
+            key = (ws, tid)
+            self._by_thread.pop(key, None)
+            self._seq_by_thread.pop(key, None)
+
+    def clear_workspace(self, workspace_id: str | None) -> None:
+        ws = self._valid_workspace(workspace_id)
+        if ws is None:
+            return
+        with self._lock:
+            for k in [k for k in self._by_thread if k[0] == ws]:
+                self._by_thread.pop(k, None)
+                self._seq_by_thread.pop(k, None)
 
     def clear(self) -> None:
         with self._lock:

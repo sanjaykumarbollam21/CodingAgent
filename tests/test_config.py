@@ -4,7 +4,13 @@ from pathlib import Path
 
 import pytest
 
-from config import load_config
+from config import (
+    compute_workspace_id,
+    generate_default_thread_id,
+    load_config,
+    validate_thread_id,
+    validate_workspace_path,
+)
 
 
 def test_load_config_requires_google_api_key(tmp_path: Path, monkeypatch) -> None:
@@ -87,3 +93,142 @@ def test_load_config_loads_env_file_and_does_not_print_secrets(
     assert aai_secret not in rendered
     assert cfg.has_tavily is True
     assert cfg.has_assemblyai is True
+
+
+def test_validate_workspace_path_accepts_canonical_and_rejects_unsafe_paths(
+    tmp_path: Path, monkeypatch
+) -> None:
+    repo = tmp_path / "sample_repo"
+    sub = repo / "nested"
+    sub.mkdir(parents=True)
+
+    # Relative dot-dot segments resolve to canonical absolute path
+    non_canonical = sub / ".." / "nested"
+    resolved = validate_workspace_path(str(non_canonical))
+    assert resolved == sub.resolve()
+    assert resolved.is_absolute()
+
+    # Empty, NUL, missing, regular file, root, and protected .env* paths are rejected
+    regular_file = repo / "file.txt"
+    regular_file.write_text("hi\n", encoding="utf-8")
+    dotenv_dir = repo / ".env.local"
+    dotenv_dir.mkdir()
+
+    for bad in (
+        "",
+        "   ",
+        f"{repo}\x00bad",
+        str(tmp_path / "does_not_exist"),
+        str(regular_file),
+        str(Path(repo.anchor)),
+        str(dotenv_dir),
+    ):
+        with pytest.raises(ValueError):
+            validate_workspace_path(bad)
+
+    # Dangling symlink rejected if platform permits symlink creation
+    broken_link = tmp_path / "broken_ws_link"
+    try:
+        broken_link.symlink_to(tmp_path / "missing_target", target_is_directory=True)
+    except OSError:
+        pass
+    else:
+        with pytest.raises(ValueError, match="broken symlink"):
+            validate_workspace_path(broken_link)
+
+    # Inaccessible directory rejected cleanly
+    import config as cfg_mod
+
+    monkeypatch.setattr(
+        cfg_mod.os,
+        "scandir",
+        lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("denied")),
+    )
+    with pytest.raises(ValueError, match="not accessible"):
+        validate_workspace_path(repo)
+
+
+def test_load_config_explicit_workdir_validation_rejects_missing_without_fallback(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-google-secret")
+    missing = tmp_path / "missing_repo"
+    with pytest.raises(ValueError, match="does not exist"):
+        load_config(
+            tmp_path,
+            load_env_file=False,
+            workdir=missing,
+            validate_explicit_workdir=True,
+        )
+    assert not (tmp_path / "my_project").exists()
+    assert not missing.exists()
+
+
+def test_validate_thread_id_and_generate_default_thread_id() -> None:
+    for good in ("1", "feature-auth", "bug_42/part:1.0"):
+        assert validate_thread_id(good) == good
+
+    for bad in (
+        "",
+        "   ",
+        " lead",
+        "trail ",
+        "has space",
+        "bad\nline",
+        "-leading-dash",
+        "../escape",
+        "[red]markup[/red]",
+        "a" * 129,
+        123,
+    ):
+        with pytest.raises(ValueError):
+            validate_thread_id(bad)
+
+    t1 = generate_default_thread_id()
+    t2 = generate_default_thread_id()
+    assert t1 != t2
+    assert validate_thread_id(t1) == t1
+    assert validate_thread_id(t2) == t2
+
+
+def test_validate_workspace_path_dotenv_symlink_allowed_dotdirs_and_windows_fallback(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import os
+
+    real_dir = tmp_path / "legit_target"
+    real_dir.mkdir()
+
+    # Allowed dot-prefixed directories must still be accepted.
+    for allowed_name in (".environment", ".envrc", ".env_dir"):
+        allowed_dir = tmp_path / allowed_name
+        allowed_dir.mkdir()
+        assert validate_workspace_path(allowed_dir) == allowed_dir.resolve()
+
+    # Symlinks named .env or .env.* resolving to an ordinary directory must be rejected.
+    for dotenv_link_name in (".env", ".env.staging"):
+        dotenv_link = tmp_path / dotenv_link_name
+        try:
+            dotenv_link.symlink_to(real_dir, target_is_directory=True)
+        except OSError:
+            pass
+        else:
+            with pytest.raises(ValueError, match="protected .env"):
+                validate_workspace_path(dotenv_link)
+
+    # Windows system-directory fallback remains active even when SYSTEMROOT/WINDIR are missing.
+    if os.name == "nt":
+        win_dir = Path("C:\\Windows")
+        if win_dir.is_dir():
+            monkeypatch.delenv("SYSTEMROOT", raising=False)
+            monkeypatch.delenv("WINDIR", raising=False)
+            with pytest.raises(ValueError, match="system directory"):
+                validate_workspace_path(win_dir)
+
+    # compute_workspace_id is deterministic, SHA-256 prefixed, and hides raw path.
+    ws_id_1 = compute_workspace_id(real_dir)
+    ws_id_2 = compute_workspace_id(str(real_dir))
+    assert ws_id_1 == ws_id_2
+    assert ws_id_1.startswith("ws-") and len(ws_id_1) == 19
+    assert str(real_dir) not in ws_id_1
+    assert real_dir.name not in ws_id_1

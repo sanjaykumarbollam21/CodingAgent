@@ -75,6 +75,18 @@ Run [CodingAgent.py](CodingAgent.py) in a local VS Code or PowerShell terminal (
 .\.venv\Scripts\python.exe CodingAgent.py
 ```
 
+Optional CLI flags:
+- `--workdir PATH` — run scoped strictly to an existing project directory (does not create starter files; defaults to `./my_project`)
+- `--thread ID` — use or resume a specific conversation thread ID within the current session (defaults to a generated safe session ID)
+- `--help` — show CLI options and exit
+
+Examples:
+
+```powershell
+.\.venv\Scripts\python.exe CodingAgent.py --workdir C:\path\to\your\repo --thread feature-auth
+.\.venv\Scripts\python.exe CodingAgent.py --help
+```
+
 Available commands at `>`:
 - Type any coding task directly
 - `/lang` — switch language (`en` English, `te` Telugu, `hi` Hindi; or e.g. `/lang te`)
