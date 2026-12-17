@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import contextvars
+import hashlib
 import ntpath
 import os
 import re
 import stat
 import tempfile
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Literal
+from typing import Any, Literal
 
 from langchain.tools import tool
 
@@ -34,6 +39,91 @@ DEFAULT_IGNORED_DIRS: frozenset[str] = frozenset(
 
 class PathSecurityError(ValueError):
     """Raised when a path escapes the workspace or violates path security rules."""
+
+
+class StaleFileError(ValueError):
+    """Raised when a file changes on disk or becomes unsafe after its snapshot."""
+
+
+SnapshotStatus = Literal[
+    "missing",
+    "existing",
+    "directory",
+    "binary",
+    "oversized",
+    "blocked",
+    "unreadable",
+]
+
+_VALID_SNAPSHOT_STATUSES: frozenset[str] = frozenset(
+    {"missing", "existing", "directory", "binary", "oversized", "blocked", "unreadable"}
+)
+
+
+@dataclass(frozen=True)
+class FileSnapshot:
+    """Trusted pre-approval or pre-execution file-state fingerprint."""
+
+    rel_path: str
+    status: SnapshotStatus
+    sha256: str = ""
+    size: int = 0
+    st_dev: int | None = None
+    st_ino: int | None = None
+    error: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rel_path": self.rel_path,
+            "status": self.status,
+            "sha256": self.sha256,
+            "size": self.size,
+            "st_dev": self.st_dev,
+            "st_ino": self.st_ino,
+            "error": self.error,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> FileSnapshot:
+        if not isinstance(data, Mapping):
+            raise StaleFileError("Error: invalid expected file snapshot metadata.")
+        status = str(data.get("status", ""))
+        if status not in _VALID_SNAPSHOT_STATUSES:
+            raise StaleFileError(f"Error: invalid snapshot status '{status}'.")
+        st_dev = data.get("st_dev")
+        st_ino = data.get("st_ino")
+        return cls(
+            rel_path=str(data.get("rel_path", "")),
+            status=status,  # type: ignore[arg-type]
+            sha256=str(data.get("sha256", "")),
+            size=int(data.get("size", 0)),
+            st_dev=int(st_dev) if st_dev is not None else None,
+            st_ino=int(st_ino) if st_ino is not None else None,
+            error=str(data.get("error", "")),
+        )
+
+
+_BOUND_EXPECTED_SNAPSHOT: contextvars.ContextVar[FileSnapshot | None] = contextvars.ContextVar(
+    "bound_expected_file_snapshot",
+    default=None,
+)
+
+
+@contextmanager
+def bind_expected_file_snapshot(
+    snapshot: FileSnapshot | Mapping[str, Any] | None,
+) -> Iterator[None]:
+    """Internally bind an expected FileSnapshot to the current filesystem tool call."""
+    parsed = (
+        snapshot
+        if (snapshot is None or isinstance(snapshot, FileSnapshot))
+        else FileSnapshot.from_dict(snapshot)
+    )
+    token = _BOUND_EXPECTED_SNAPSHOT.set(parsed)
+    try:
+        yield
+    finally:
+        _BOUND_EXPECTED_SNAPSHOT.reset(token)
 
 
 def _is_reparse_link(path: Path) -> bool:
@@ -137,6 +227,32 @@ def _to_rel_posix(path: Path, resolved_workdir: Path) -> str:
     return rel or "."
 
 
+def _read_fd_bytes(fd: int, display_path: str, max_file_bytes: int) -> tuple[os.stat_result, bytes]:
+    """Validate stat metadata and read bounded raw bytes from an already opened descriptor."""
+    st = os.fstat(fd)
+    if stat.S_ISDIR(st.st_mode):
+        raise IsADirectoryError(f"Error: {display_path} is a directory, not a file.")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Error: {display_path} is not a regular file.")
+    if st.st_size > max_file_bytes:
+        raise ValueError(
+            f"Error: {display_path} is too large ({st.st_size} bytes; max {max_file_bytes} bytes)."
+        )
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        block = os.read(fd, 65536)
+        if not block:
+            break
+        total += len(block)
+        if total > max_file_bytes:
+            raise ValueError(
+                f"Error: {display_path} exceeds the maximum allowed size ({max_file_bytes} bytes)."
+            )
+        chunks.append(block)
+    return st, b"".join(chunks)
+
+
 def _read_text_safely(
     resolved: Path,
     display_path: str,
@@ -154,26 +270,7 @@ def _read_text_safely(
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
     fd = os.open(resolved, flags)
     try:
-        st = os.fstat(fd)
-        if stat.S_ISDIR(st.st_mode):
-            raise IsADirectoryError(f"Error: {display_path} is a directory, not a file.")
-        if st.st_size > max_file_bytes:
-            raise ValueError(
-                f"Error: {display_path} is too large ({st.st_size} bytes; max {max_file_bytes} bytes)."
-            )
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            block = os.read(fd, 65536)
-            if not block:
-                break
-            total += len(block)
-            if total > max_file_bytes:
-                raise ValueError(
-                    f"Error: {display_path} exceeds the maximum allowed size ({max_file_bytes} bytes)."
-                )
-            chunks.append(block)
-        raw = b"".join(chunks)
+        _st, raw = _read_fd_bytes(fd, display_path, max_file_bytes)
     finally:
         os.close(fd)
 
@@ -187,10 +284,218 @@ def _read_text_safely(
         ) from exc
 
 
-def _atomic_write_text(resolved: Path, text: str, resolved_workdir: Path) -> None:
-    """Atomically write UTF-8 text to resolved after revalidating parent/target paths."""
+def capture_file_snapshot_and_text(
+    workdir: Path,
+    raw_path: str,
+    *,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    read_text: bool = True,
+) -> tuple[FileSnapshot, str | None]:
+    """Safely capture a file snapshot (and optional UTF-8 text) from one opened descriptor."""
+    resolved_workdir = workdir.resolve()
+    try:
+        resolved = resolve_workspace_path(resolved_workdir, raw_path)
+    except PathSecurityError as exc:
+        return FileSnapshot(rel_path="", status="blocked", error=str(exc)), None
+
+    rel_display = _to_rel_posix(resolved, resolved_workdir)
+    try:
+        _walk_and_validate_ancestors(resolved, resolved_workdir, raw_path)
+        if _is_reparse_link(resolved):
+            _ensure_link_stays_inside_workdir(resolved, resolved_workdir, raw_path)
+    except PathSecurityError as exc:
+        return FileSnapshot(rel_path=rel_display, status="blocked", error=str(exc)), None
+
+    try:
+        lstat_res = os.lstat(resolved)
+    except FileNotFoundError:
+        return FileSnapshot(rel_path=rel_display, status="missing"), None
+    except OSError as exc:
+        return FileSnapshot(
+            rel_path=rel_display,
+            status="unreadable",
+            error=f"Error: cannot access {raw_path}: {exc}",
+        ), None
+
+    if stat.S_ISDIR(lstat_res.st_mode) or resolved.is_dir():
+        return FileSnapshot(
+            rel_path=rel_display,
+            status="directory",
+            error=f"Error: {raw_path} is a directory, not a file.",
+        ), None
+
+    if _is_reparse_link(resolved) and not resolved.exists():
+        return FileSnapshot(
+            rel_path=rel_display,
+            status="unreadable",
+            error=f"Error: {raw_path} is a broken symlink.",
+        ), None
+
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(resolved, flags)
+    except OSError as exc:
+        return FileSnapshot(
+            rel_path=rel_display,
+            status="unreadable",
+            error=f"Error: cannot open {raw_path}: {exc}",
+        ), None
+
+    try:
+        st = os.fstat(fd)
+        st_dev = int(st.st_dev) if hasattr(st, "st_dev") else None
+        st_ino = int(st.st_ino) if hasattr(st, "st_ino") else None
+        if stat.S_ISDIR(st.st_mode):
+            return FileSnapshot(
+                rel_path=rel_display,
+                status="directory",
+                error=f"Error: {raw_path} is a directory, not a file.",
+            ), None
+        if not stat.S_ISREG(st.st_mode):
+            return FileSnapshot(
+                rel_path=rel_display,
+                status="unreadable",
+                error=f"Error: {raw_path} is not a regular file.",
+            ), None
+        if st.st_size > max_file_bytes:
+            return FileSnapshot(
+                rel_path=rel_display,
+                status="oversized",
+                size=int(st.st_size),
+                st_dev=st_dev,
+                st_ino=st_ino,
+                error=f"Error: {raw_path} is too large ({st.st_size} bytes; max {max_file_bytes} bytes).",
+            ), None
+
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            block = os.read(fd, 65536)
+            if not block:
+                break
+            total += len(block)
+            if total > max_file_bytes:
+                return FileSnapshot(
+                    rel_path=rel_display,
+                    status="oversized",
+                    size=int(st.st_size),
+                    st_dev=st_dev,
+                    st_ino=st_ino,
+                    error=f"Error: {raw_path} exceeds the maximum allowed size ({max_file_bytes} bytes).",
+                ), None
+            chunks.append(block)
+        raw = b"".join(chunks)
+    finally:
+        os.close(fd)
+
+    digest = hashlib.sha256(raw).hexdigest()
+    size = len(raw)
+    if b"\x00" in raw:
+        return FileSnapshot(
+            rel_path=rel_display,
+            status="binary",
+            sha256=digest,
+            size=size,
+            st_dev=st_dev,
+            st_ino=st_ino,
+            error=f"Error: {raw_path} appears to be a binary file.",
+        ), None
+    try:
+        decoded_text = raw.decode("utf-8").replace("\r\n", "\n")
+        decoded = decoded_text if read_text else None
+    except UnicodeDecodeError:
+        return FileSnapshot(
+            rel_path=rel_display,
+            status="binary",
+            sha256=digest,
+            size=size,
+            st_dev=st_dev,
+            st_ino=st_ino,
+            error=f"Error: {raw_path} is not valid UTF-8 text (binary or unsupported encoding).",
+        ), None
+
+    return FileSnapshot(
+        rel_path=rel_display,
+        status="existing",
+        sha256=digest,
+        size=size,
+        st_dev=st_dev,
+        st_ino=st_ino,
+    ), decoded
+
+
+def _assert_snapshot_matches(
+    workdir: Path,
+    raw_path: str,
+    expected: FileSnapshot,
+    *,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    read_text: bool = False,
+) -> str | None:
+    """Verify current filesystem target matches expected FileSnapshot, else raise StaleFileError."""
+    if expected.status in {"blocked", "unreadable", "directory"}:
+        raise StaleFileError(
+            expected.error or f"Error: cannot mutate {raw_path}; pre-execution file state is unsafe ({expected.status})."
+        )
+
+    current, text = capture_file_snapshot_and_text(
+        workdir,
+        raw_path,
+        max_file_bytes=max_file_bytes,
+        read_text=read_text,
+    )
+    if expected.rel_path and current.rel_path:
+        if ntpath.normcase(current.rel_path) != ntpath.normcase(expected.rel_path):
+            raise StaleFileError(
+                f"Error: target path '{current.rel_path}' does not match expected '{expected.rel_path}'."
+            )
+
+    if current.status == "blocked":
+        raise StaleFileError(current.error or f"Error: {raw_path} resolves outside the workspace.")
+
+    if expected.status == "missing":
+        if current.status != "missing":
+            raise StaleFileError(
+                f"Error: {raw_path} was created or replaced on disk after approval preview (now {current.status}); request approval again."
+            )
+        return None
+
+    if current.status != expected.status:
+        raise StaleFileError(
+            f"Error: {raw_path} changed state on disk after approval preview (was {expected.status}, now {current.status}); nothing was modified."
+        )
+    if current.size != expected.size or current.sha256 != expected.sha256:
+        raise StaleFileError(
+            f"Error: {raw_path} changed on disk after approval preview; nothing was modified. Re-inspect and request approval again."
+        )
+    if (
+        expected.st_dev is not None
+        and current.st_dev is not None
+        and current.st_dev != expected.st_dev
+    ) or (
+        expected.st_ino is not None
+        and current.st_ino is not None
+        and current.st_ino != expected.st_ino
+    ):
+        raise StaleFileError(
+            f"Error: file identity for {raw_path} changed on disk after approval preview; nothing was modified."
+        )
+    return text
+
+
+def _atomic_write_text(
+    resolved: Path,
+    text: str,
+    resolved_workdir: Path,
+    *,
+    expected_snapshot: FileSnapshot | None = None,
+    raw_path: str = "",
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+) -> None:
+    """Atomically write UTF-8 text to resolved after revalidating parent/target paths and optional snapshot."""
     if not resolved.resolve(strict=False).is_relative_to(resolved_workdir):
         raise PathSecurityError("Error: target path is outside the workspace.")
+    _walk_and_validate_ancestors(resolved, resolved_workdir, raw_path or str(resolved))
     if _is_reparse_link(resolved):
         _ensure_link_stays_inside_workdir(resolved, resolved_workdir, str(resolved))
     if resolved.exists() and resolved.is_dir():
@@ -209,8 +514,17 @@ def _atomic_write_text(resolved: Path, text: str, resolved_workdir: Path) -> Non
             tmp.write(text)
             tmp.flush()
             os.fsync(tmp.fileno())
+        _walk_and_validate_ancestors(resolved, resolved_workdir, raw_path or str(resolved))
         if _is_reparse_link(resolved):
             _ensure_link_stays_inside_workdir(resolved, resolved_workdir, str(resolved))
+        if expected_snapshot is not None:
+            _assert_snapshot_matches(
+                resolved_workdir,
+                raw_path or _to_rel_posix(resolved, resolved_workdir),
+                expected_snapshot,
+                max_file_bytes=max_file_bytes,
+                read_text=False,
+            )
         os.replace(tmp_path, resolved)
         tmp_path = None
     finally:
@@ -354,29 +668,58 @@ def create_filesystem_tools(
     @tool
     def write_file(file_path: str, text: str, append: bool = False) -> str:
         """Create or replace (or append to) a UTF-8 text file inside the workspace."""
+        expected = _BOUND_EXPECTED_SNAPSHOT.get()
         try:
             resolved = resolve_workspace_path(resolved_workdir, file_path)
             if resolved.exists() and resolved.is_dir():
                 return f"Error: {file_path} is a directory, not a file."
+            rel_display = _to_rel_posix(resolved, resolved_workdir)
+            verified_text: str | None = None
+            if expected is not None:
+                verified_text = _assert_snapshot_matches(
+                    resolved_workdir,
+                    file_path,
+                    expected,
+                    max_file_bytes=max_file_bytes,
+                    read_text=append,
+                )
+
             _ensure_safe_parent_dirs(resolved, resolved_workdir, file_path)
             existed = resolved.exists()
-            rel_display = _to_rel_posix(resolved, resolved_workdir)
 
             if append and existed:
-                existing = _read_text_safely(resolved, file_path, resolved_workdir, max_file_bytes)
+                existing = (
+                    verified_text
+                    if verified_text is not None
+                    else _read_text_safely(resolved, file_path, resolved_workdir, max_file_bytes)
+                )
                 combined = existing + text
                 if len(combined.encode("utf-8")) > max_file_bytes:
                     return f"Error: resulting file exceeds maximum allowed size ({max_file_bytes} bytes)."
-                _atomic_write_text(resolved, combined, resolved_workdir)
+                _atomic_write_text(
+                    resolved,
+                    combined,
+                    resolved_workdir,
+                    expected_snapshot=expected,
+                    raw_path=file_path,
+                    max_file_bytes=max_file_bytes,
+                )
                 return f"Appended to {rel_display} ({len(text)} chars)."
 
             if len(text.encode("utf-8")) > max_file_bytes:
                 return f"Error: content exceeds maximum allowed size ({max_file_bytes} bytes)."
 
-            _atomic_write_text(resolved, text, resolved_workdir)
+            _atomic_write_text(
+                resolved,
+                text,
+                resolved_workdir,
+                expected_snapshot=expected,
+                raw_path=file_path,
+                max_file_bytes=max_file_bytes,
+            )
             action = "Replaced" if existed else "Created"
             return f"{action} {rel_display} ({len(text)} chars)."
-        except (PathSecurityError, IsADirectoryError, NotADirectoryError, ValueError, OSError) as exc:
+        except (PathSecurityError, StaleFileError, IsADirectoryError, NotADirectoryError, ValueError, OSError) as exc:
             msg = str(exc)
             return msg if msg.startswith("Error:") else f"Error: {msg}"
 
@@ -394,9 +737,21 @@ def create_filesystem_tools(
         """
         if not old_text:
             return "Error: old_text must not be empty."
+        expected = _BOUND_EXPECTED_SNAPSHOT.get()
         try:
             resolved = resolve_workspace_path(resolved_workdir, file_path)
-            content = _read_text_safely(resolved, file_path, resolved_workdir, max_file_bytes)
+            if expected is not None:
+                content = _assert_snapshot_matches(
+                    resolved_workdir,
+                    file_path,
+                    expected,
+                    max_file_bytes=max_file_bytes,
+                    read_text=True,
+                )
+                if content is None:
+                    return f"Error: {file_path} does not exist."
+            else:
+                content = _read_text_safely(resolved, file_path, resolved_workdir, max_file_bytes)
             count = content.count(old_text)
             if count == 0:
                 return f"Error: old_text not found in {file_path}."
@@ -408,10 +763,17 @@ def create_filesystem_tools(
             updated = content.replace(old_text, new_text)
             if len(updated.encode("utf-8")) > max_file_bytes:
                 return f"Error: updated file exceeds maximum allowed size ({max_file_bytes} bytes)."
-            _atomic_write_text(resolved, updated, resolved_workdir)
+            _atomic_write_text(
+                resolved,
+                updated,
+                resolved_workdir,
+                expected_snapshot=expected,
+                raw_path=file_path,
+                max_file_bytes=max_file_bytes,
+            )
             rel_display = _to_rel_posix(resolved, resolved_workdir)
             return f"Updated {rel_display} ({count} replacement{'s' if count != 1 else ''})."
-        except (PathSecurityError, FileNotFoundError, IsADirectoryError, ValueError, OSError) as exc:
+        except (PathSecurityError, StaleFileError, FileNotFoundError, IsADirectoryError, ValueError, OSError) as exc:
             msg = str(exc)
             return msg if msg.startswith("Error:") else f"Error: {msg}"
 

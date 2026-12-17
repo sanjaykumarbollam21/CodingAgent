@@ -19,6 +19,12 @@ from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
 
+from agent.approval_preview import (
+    FILESYSTEM_MUTATION_TOOLS,
+    build_approval_preview,
+    detect_same_file_conflicts,
+    normalize_conflict_path,
+)
 from agent.permissions import (
     NEEDS_PERMISSION,
     ThreadPermissionStore,
@@ -38,7 +44,12 @@ from config import load_config
 from memory.store import create_save_memory_tool
 from setup_workspace import initialize_workspace
 from tools.analysis import create_analysis_tools
-from tools.filesystem import create_filesystem_tools
+from tools.filesystem import (
+    FileSnapshot,
+    bind_expected_file_snapshot,
+    capture_file_snapshot_and_text,
+    create_filesystem_tools,
+)
 from tools.terminal import create_terminal_tool
 from voice.audio import (
     LANGUAGE_ALIASES,
@@ -131,6 +142,8 @@ def system_prompt(task_plan: Mapping[str, Any] | None = None) -> SystemMessage:
 class AgentState(MessagesState):
     denied_call_ids: NotRequired[list[str]]
     task_plan: NotRequired[dict[str, Any] | None]
+    pending_approvals: NotRequired[dict[str, dict[str, Any]]]
+    expected_file_states: NotRequired[dict[str, dict[str, Any]]]
 
 
 TOOL_NODE = ToolNode(TOOLS, handle_tool_errors=True)
@@ -168,12 +181,18 @@ def _collect_tool_node_outputs(
 
 
 def tools(state: AgentState, config: RunnableConfig):
-    """Run approved and safe tool calls, preserving original order and state updates."""
+    """Run approved and safe tool calls sequentially where needed, preserving order and state."""
     last_msg = state["messages"][-1]
     if not isinstance(last_msg, AIMessage):
-        return {"messages": [], "denied_call_ids": []}
+        return {
+            "messages": [],
+            "denied_call_ids": [],
+            "pending_approvals": {},
+            "expected_file_states": {},
+        }
 
     denied_ids = set(state.get("denied_call_ids") or [])
+    expected_map = dict(state.get("expected_file_states") or {})
     allowed_calls = [c for c in last_msg.tool_calls if str(c["id"]) not in denied_ids]
 
     executed_by_id: dict[str, ToolMessage] = {}
@@ -181,24 +200,42 @@ def tools(state: AgentState, config: RunnableConfig):
     working_state: dict[str, Any] = dict(state)
 
     if allowed_calls:
-        planning_calls = [c for c in allowed_calls if c["name"] in PLANNING_TOOL_NAMES]
-        if len(planning_calls) <= 1:
-            filtered_ai = AIMessage(content=last_msg.content, tool_calls=allowed_calls)
-            exec_result = TOOL_NODE.invoke({**working_state, "messages": [filtered_ai]}, config)
-            _collect_tool_node_outputs(exec_result, executed_by_id, state_updates)
-        else:
-            other_calls = [c for c in allowed_calls if c["name"] not in PLANNING_TOOL_NAMES]
-            if other_calls:
-                other_ai = AIMessage(content=last_msg.content, tool_calls=other_calls)
-                exec_result = TOOL_NODE.invoke({**working_state, "messages": [other_ai]}, config)
-                _collect_tool_node_outputs(exec_result, executed_by_id, state_updates)
-                working_state.update(state_updates)
+        fs_calls = [c for c in allowed_calls if c["name"] in FILESYSTEM_MUTATION_TOOLS]
+        conflict_keys = detect_same_file_conflicts(WORKDIR, fs_calls)
+        for fcall in fs_calls:
+            cid = str(fcall["id"])
+            raw_fp = str((fcall.get("args") or {}).get("file_path", ""))
+            if normalize_conflict_path(WORKDIR, raw_fp) in conflict_keys:
+                executed_by_id[cid] = ToolMessage(
+                    content=(
+                        f"Error: conflicting mutations target '{raw_fp}' in the same batch; "
+                        "no conflicting change was executed. Re-inspect the file and submit one operation per turn."
+                    ),
+                    tool_call_id=cid,
+                )
 
-            for pcall in planning_calls:
-                single_ai = AIMessage(content=last_msg.content, tool_calls=[pcall])
-                step_updates: dict[str, Any] = {}
+        runnable_calls = [c for c in allowed_calls if str(c["id"]) not in executed_by_id]
+
+        # Execute runnable calls in their original assistant-message order,
+        # binding per-call expected snapshots sequentially for filesystem
+        # mutations and propagating state updates (e.g. task_plan).
+        for call in runnable_calls:
+            cid = str(call["id"])
+            name = str(call["name"])
+            single_ai = AIMessage(content=last_msg.content, tool_calls=[call])
+            step_updates: dict[str, Any] = {}
+            if name in FILESYSTEM_MUTATION_TOOLS:
+                raw_fp = str((call.get("args") or {}).get("file_path", ""))
+                if cid in expected_map:
+                    snapshot = FileSnapshot.from_dict(expected_map[cid])
+                else:
+                    snapshot, _ = capture_file_snapshot_and_text(WORKDIR, raw_fp, read_text=False)
+                with bind_expected_file_snapshot(snapshot):
+                    exec_result = TOOL_NODE.invoke({**working_state, "messages": [single_ai]}, config)
+            else:
                 exec_result = TOOL_NODE.invoke({**working_state, "messages": [single_ai]}, config)
-                _collect_tool_node_outputs(exec_result, executed_by_id, step_updates)
+            _collect_tool_node_outputs(exec_result, executed_by_id, step_updates)
+            if step_updates:
                 state_updates.update(step_updates)
                 working_state.update(step_updates)
 
@@ -208,7 +245,13 @@ def tools(state: AgentState, config: RunnableConfig):
             for call in last_msg.tool_calls
             if str(call["id"]) in executed_by_id
         ]
-        return {"messages": ordered_messages, "denied_call_ids": [], **state_updates}
+        return {
+            "messages": ordered_messages,
+            "denied_call_ids": [],
+            "pending_approvals": {},
+            "expected_file_states": {},
+            **state_updates,
+        }
 
     ordered_messages: list[ToolMessage] = []
     for call in last_msg.tool_calls:
@@ -226,44 +269,124 @@ def tools(state: AgentState, config: RunnableConfig):
         elif cid in executed_by_id:
             ordered_messages.append(executed_by_id[cid])
 
-    return {"messages": ordered_messages, "denied_call_ids": [], **state_updates}
+    return {
+        "messages": ordered_messages,
+        "denied_call_ids": [],
+        "pending_approvals": {},
+        "expected_file_states": {},
+        **state_updates,
+    }
 
 
 def route(state: AgentState, config: RunnableConfig):
     """No tool call means the task is done.
-    Risky tool calls go to review first."""
+    Risky tool calls go to prepare_review first."""
     last_msg = state["messages"][-1]
     calls = last_msg.tool_calls if isinstance(last_msg, AIMessage) else []
     if not calls:
         return END
     thread_id = get_thread_id(config)
     if any(needs_asking(c, thread_id=thread_id) for c in calls):
-        return "human_review"
+        return "prepare_review"
     return "tools"
 
 
-def human_review(state: AgentState, config: RunnableConfig):
-    """Pause the graph and collect independent approval for each sensitive tool call."""
+def prepare_review(state: AgentState, config: RunnableConfig):
+    """Capture pre-approval snapshots and diff previews once before entering human_review."""
     last_msg = state["messages"][-1]
     calls = last_msg.tool_calls if isinstance(last_msg, AIMessage) else []
     thread_id = get_thread_id(config)
     pending_calls = [c for c in calls if needs_asking(c, thread_id=thread_id)]
     if not pending_calls:
-        return {"denied_call_ids": []}
+        return {"pending_approvals": {}, "denied_call_ids": [], "expected_file_states": {}}
 
-    resume_value = interrupt(
-        [{"tool": c["name"], "args": c["args"]} for c in pending_calls]
-    )
+    conflict_keys = detect_same_file_conflicts(WORKDIR, calls)
+    pending_approvals: dict[str, dict[str, Any]] = {}
+    for call in pending_calls:
+        cid = str(call["id"])
+        name = str(call["name"])
+        if name in FILESYSTEM_MUTATION_TOOLS:
+            snapshot, preview = build_approval_preview(
+                WORKDIR,
+                call,
+                redact_fn=_redact_secret_text,
+            )
+            raw_fp = str((call.get("args") or {}).get("file_path", ""))
+            if preview and normalize_conflict_path(WORKDIR, raw_fp) in conflict_keys:
+                preview += (
+                    "\n[Batch conflict warning: multiple calls in this response target this file; "
+                    "conflicting approved mutations will be rejected without changes.]"
+                )
+            pending_approvals[cid] = {
+                "id": cid,
+                "tool": name,
+                "args": call["args"],
+                "preview": preview,
+                "snapshot": snapshot.to_dict(),
+            }
+        else:
+            pending_approvals[cid] = {
+                "id": cid,
+                "tool": name,
+                "args": call["args"],
+                "preview": None,
+                "snapshot": None,
+            }
+
+    return {
+        "pending_approvals": pending_approvals,
+        "denied_call_ids": [],
+        "expected_file_states": {},
+    }
+
+
+def human_review(state: AgentState, config: RunnableConfig):
+    """Pause using checkpointed prepare_review metadata and collect independent decisions."""
+    last_msg = state["messages"][-1]
+    calls = last_msg.tool_calls if isinstance(last_msg, AIMessage) else []
+    thread_id = get_thread_id(config)
+    pending_calls = [c for c in calls if needs_asking(c, thread_id=thread_id)]
+    if not pending_calls:
+        return {"denied_call_ids": [], "pending_approvals": {}, "expected_file_states": {}}
+
+    pending_map = state.get("pending_approvals") or {}
+    interrupt_payload: list[dict[str, Any]] = []
+    for c in pending_calls:
+        cid = str(c["id"])
+        entry = pending_map.get(cid)
+        item: dict[str, Any] = {
+            "tool": c["name"],
+            "args": c["args"],
+        }
+        if isinstance(entry, Mapping) and entry.get("preview") is not None:
+            item["id"] = cid
+            item["preview"] = entry["preview"]
+        interrupt_payload.append(item)
+
+    resume_value = interrupt(interrupt_payload)
     decisions = parse_resume_decisions(resume_value, pending_calls)
 
     denied_ids: list[str] = []
+    expected_states: dict[str, dict[str, Any]] = {}
     for call in pending_calls:
         cid = str(call["id"])
         decision = decisions[cid]
         if decision == "always" and thread_id is not None:
             PERMISSION_STORE.allow(thread_id, permission_key(call))
-        elif decision == "no":
+        if decision == "no":
             denied_ids.append(cid)
+        elif call["name"] in FILESYSTEM_MUTATION_TOOLS:
+            entry = pending_map.get(cid)
+            snap = entry.get("snapshot") if isinstance(entry, Mapping) else None
+            if isinstance(snap, Mapping):
+                expected_states[cid] = dict(snap)
+            else:
+                # Fail closed if trusted pre-approval snapshot metadata is missing.
+                expected_states[cid] = FileSnapshot(
+                    rel_path=str((call.get("args") or {}).get("file_path", "")),
+                    status="unreadable",
+                    error="Error: missing pre-approval file snapshot metadata.",
+                ).to_dict()
 
     if len(denied_ids) == len(calls):
         denied_messages = [
@@ -276,9 +399,18 @@ def human_review(state: AgentState, config: RunnableConfig):
             )
             for c in calls
         ]
-        return {"messages": denied_messages, "denied_call_ids": []}
+        return {
+            "messages": denied_messages,
+            "denied_call_ids": [],
+            "pending_approvals": {},
+            "expected_file_states": {},
+        }
 
-    return {"denied_call_ids": denied_ids}
+    return {
+        "denied_call_ids": denied_ids,
+        "pending_approvals": {},
+        "expected_file_states": expected_states,
+    }
 
 
 def after_review(state: AgentState):
@@ -292,11 +424,13 @@ checkpointer = InMemorySaver()
 
 builder = StateGraph(AgentState)
 builder.add_node("llm", llm)
+builder.add_node("prepare_review", prepare_review)
 builder.add_node("human_review", human_review)
 builder.add_node("tools", tools)
 builder.add_edge(START, "llm")
 builder.add_conditional_edges("llm", route,
-    ["human_review", "tools", END])
+    ["prepare_review", "tools", END])
+builder.add_edge("prepare_review", "human_review")
 builder.add_conditional_edges("human_review", after_review,
     ["tools", "llm"])
 builder.add_edge("tools", "llm")
@@ -343,8 +477,13 @@ def _redact_secret_text(text: str) -> str:
 def _format_call_details(call: dict[str, Any]) -> str:
     """Format a sensitive tool call clearly for user confirmation without secrets."""
     tool_name = str(call.get("tool", ""))
-    args = call.get("args") or {}
+    preview = call.get("preview")
     lines = [f"[bold cyan]{escape(tool_name)}[/]"]
+    if isinstance(preview, str) and preview.strip():
+        lines.append(escape(_redact_secret_text(preview)))
+        return "\n".join(lines)
+
+    args = call.get("args") or {}
     if isinstance(args, dict):
         for k, v in args.items():
             key_lower = str(k).lower()
