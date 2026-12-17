@@ -1,5 +1,6 @@
 import os
 import re
+import time
 from pathlib import Path
 import assemblyai as aai
 
@@ -7,7 +8,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any, NotRequired
 
 from langchain.chat_models import init_chat_model
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_tavily import TavilySearch
 from langgraph.checkpoint.memory import InMemorySaver
@@ -34,7 +35,7 @@ from agent.errors import (
     sanitize_tool_exception,
     validate_tool_call,
 )
-from agent.messages import build_model_messages
+from agent.messages import build_model_messages, estimate_message_chars
 from agent.permissions import (
     NEEDS_PERMISSION,
     ThreadPermissionStore,
@@ -55,6 +56,7 @@ from agent.recovery import (
     MAX_INVALID_TOOL_CALL_REPAIRS,
     check_call_blocked,
     clear_pending_repair_feedback,
+    compute_turn_anchor,
     evaluate_batch_dependency,
     extract_target_path,
     mark_blocked_notified,
@@ -63,6 +65,14 @@ from agent.recovery import (
     record_invalid_tool_calls,
     should_stop_on_blocked_repeat,
     sync_turn_failure_state,
+)
+from agent.tracing import (
+    ThreadRuntimeTraceStore,
+    TraceEvent,
+    TurnTraceState,
+    classify_runtime_exception_safe,
+    safe_action_digest_prefix,
+    sync_turn_trace_state,
 )
 from config import load_config
 from memory.store import create_save_memory_tool
@@ -130,6 +140,7 @@ if web_search is not None:
 
 PERMISSION_STORE = ThreadPermissionStore()
 ALLOWED_THIS_SESSION = PERMISSION_STORE
+RUNTIME_TRACE_STORE = ThreadRuntimeTraceStore()
 
 
 def needs_asking(call: Mapping[str, Any], *, thread_id: str | None = None) -> bool:
@@ -195,6 +206,7 @@ class AgentState(MessagesState):
     pending_approvals: NotRequired[dict[str, dict[str, Any]]]
     expected_file_states: NotRequired[dict[str, dict[str, Any]]]
     failure_state: NotRequired[dict[str, Any]]
+    trace_state: NotRequired[dict[str, Any]]
 
 
 TOOL_NODE = ToolNode(
@@ -203,11 +215,12 @@ TOOL_NODE = ToolNode(
 )
 
 
-def llm(state: AgentState):
+def llm(state: AgentState, config: RunnableConfig | None = None):
     """The LLM reads the system prompt and a deterministic bounded conversation
     projection (without mutating checkpointed state['messages'])."""
     model_with_tools = model.bind_tools(TOOLS)
     fs = sync_turn_failure_state(state.get("failure_state"), state["messages"])
+    ts = sync_turn_trace_state(state.get("trace_state"), state["messages"])
     sys_msg = system_prompt(
         task_plan=state.get("task_plan"),
         repair_feedback=fs.pending_repair_feedback,
@@ -217,11 +230,40 @@ def llm(state: AgentState):
         state["messages"],
         redact_fn=_redact_secret_text,
     )
+    projected_chars = sum(estimate_message_chars(m) for m in projected_messages)
+    msg_idx = len(state["messages"])
+
+    t0 = time.perf_counter()
     response = model_with_tools.invoke(projected_messages)
+    duration_ms = max(0.0, (time.perf_counter() - t0) * 1000.0)
+
+    valid_tc = len(getattr(response, "tool_calls", None) or [])
+    invalid_tc = len(getattr(response, "invalid_tool_calls", None) or [])
+    resp_id = str(getattr(response, "id", "") or "").strip()
+    thread_id = get_thread_id(config)
+    ts = ts.append_event(
+        idempotency_key=f"{ts.turn_anchor}:llm:{msg_idx}:{resp_id}",
+        thread_id=thread_id,
+        event_type="llm_call",
+        outcome="ok",
+        duration_ms=duration_ms,
+        summary=(
+            f"LLM call completed ({len(projected_messages)} msgs, ~{projected_chars} chars, "
+            f"valid_calls={valid_tc}, invalid_calls={invalid_tc})."
+        ),
+        metrics={
+            "projected_messages": len(projected_messages),
+            "projected_chars": projected_chars,
+            "valid_tool_calls": valid_tc,
+            "invalid_tool_calls": invalid_tc,
+        },
+        redact_fn=_redact_secret_text,
+    )
     next_fs = clear_pending_repair_feedback(fs)
     return {
         "messages": [response],
         "failure_state": next_fs.to_dict(),
+        "trace_state": ts.to_dict(),
     }
 
 
@@ -353,6 +395,8 @@ def tools(state: AgentState, config: RunnableConfig):
     """Run approved and safe tool calls sequentially where needed, preserving order and state."""
     last_msg = state["messages"][-1]
     fs = sync_turn_failure_state(state.get("failure_state"), state["messages"])
+    ts = sync_turn_trace_state(state.get("trace_state"), state["messages"])
+    thread_id = get_thread_id(config)
     if not isinstance(last_msg, AIMessage):
         return {
             "messages": [],
@@ -360,6 +404,7 @@ def tools(state: AgentState, config: RunnableConfig):
             "pending_approvals": {},
             "expected_file_states": {},
             "failure_state": fs.to_dict(),
+            "trace_state": ts.to_dict(),
         }
 
     all_usable, validations, valid_calls = _validate_batch_calls(last_msg.tool_calls)
@@ -371,8 +416,10 @@ def tools(state: AgentState, config: RunnableConfig):
             "pending_approvals": {},
             "expected_file_states": {},
             "failure_state": fs.to_dict(),
+            "trace_state": ts.to_dict(),
         }
 
+    ai_idx = len(state["messages"]) - 1
     denied_ids = set(state.get("denied_call_ids") or [])
     expected_map = dict(state.get("expected_file_states") or {})
 
@@ -414,6 +461,20 @@ def tools(state: AgentState, config: RunnableConfig):
             dcall = valid_by_id.get(cid)
             dname = str(dcall["name"]) if dcall is not None else (v.tool_name or "")
             dargs = dcall.get("args") if dcall is not None else raw_args_by_id.get(cid)
+            ts = ts.append_event(
+                idempotency_key=f"{ts.turn_anchor}:tool:{ai_idx}:{cid}:denied",
+                thread_id=thread_id,
+                event_type="tool_blocked",
+                outcome="denied",
+                tool_name=dname or None,
+                tool_call_id=cid,
+                error_category="permission_denied",
+                recoverability="non_recoverable",
+                decision="no",
+                action_digest=safe_action_digest_prefix(dname or "<unknown>", dargs),
+                summary=f"Skipped '{dname or 'tool'}' because user denied approval.",
+                redact_fn=_redact_secret_text,
+            )
             prior_outcomes.append(
                 BatchStepOutcome(
                     tool_name=dname,
@@ -427,6 +488,7 @@ def tools(state: AgentState, config: RunnableConfig):
         if not v.is_valid:
             sig_name = v.tool_name or "<invalid_tool_name>"
             raw_args = raw_args_by_id.get(cid)
+            raw_digest = safe_action_digest_prefix(sig_name, raw_args)
             is_blocked, bcat, bmsg, notice_sig = check_call_blocked(
                 fs,
                 sig_name,
@@ -442,6 +504,19 @@ def tools(state: AgentState, config: RunnableConfig):
                 )
                 if notice_sig:
                     newly_notified_sigs.append(notice_sig)
+                ts = ts.append_event(
+                    idempotency_key=f"{ts.turn_anchor}:tool:{ai_idx}:{cid}:blocked",
+                    thread_id=thread_id,
+                    event_type="tool_blocked",
+                    outcome="blocked",
+                    tool_name=sig_name,
+                    tool_call_id=cid,
+                    error_category=bcat,
+                    recoverability="non_recoverable",
+                    action_digest=raw_digest,
+                    summary=f"Blocked repeated schema-invalid '{sig_name}' call ({bcat or 'blocked'}).",
+                    redact_fn=_redact_secret_text,
+                )
                 prior_outcomes.append(
                     BatchStepOutcome(
                         tool_name=sig_name,
@@ -470,12 +545,27 @@ def tools(state: AgentState, config: RunnableConfig):
                 redact_fn=_redact_secret_text,
             )
             fs = record_execution_outcome(fs, sig_name, raw_args, err_obj)
+            err_cat = err_obj.category if err_obj is not None else "invalid_arguments"
+            err_rec = err_obj.recoverability if err_obj is not None else "recoverable"
+            ts = ts.append_event(
+                idempotency_key=f"{ts.turn_anchor}:tool:{ai_idx}:{cid}:invalid",
+                thread_id=thread_id,
+                event_type="tool_validated_invalid",
+                outcome="error",
+                tool_name=sig_name,
+                tool_call_id=cid,
+                error_category=err_cat,
+                recoverability=err_rec,
+                action_digest=raw_digest,
+                summary=f"Rejected schema-invalid call for '{sig_name}' ({err_cat}).",
+                redact_fn=_redact_secret_text,
+            )
             prior_outcomes.append(
                 BatchStepOutcome(
                     tool_name=sig_name,
                     target_path="",
                     succeeded=False,
-                    category=err_obj.category if err_obj is not None else "invalid_arguments",
+                    category=err_cat,
                 )
             )
             continue
@@ -486,6 +576,7 @@ def tools(state: AgentState, config: RunnableConfig):
         name = str(call["name"])
         call_args = call.get("args")
         target_path = extract_target_path(WORKDIR, name, call_args)
+        action_digest = safe_action_digest_prefix(name, call_args)
 
         if aborted_by_uncertain_failure is not None:
             executed_by_id[cid] = ToolMessage(
@@ -497,6 +588,18 @@ def tools(state: AgentState, config: RunnableConfig):
                 name=name,
                 tool_call_id=cid,
                 status="error",
+            )
+            ts = ts.append_event(
+                idempotency_key=f"{ts.turn_anchor}:tool:{ai_idx}:{cid}:batch_aborted",
+                thread_id=thread_id,
+                event_type="batch_aborted",
+                outcome="skipped",
+                tool_name=name,
+                tool_call_id=cid,
+                decision="abort",
+                action_digest=action_digest,
+                summary=f"Aborted '{name}' after uncertain failure in '{aborted_by_uncertain_failure}'.",
+                redact_fn=_redact_secret_text,
             )
             prior_outcomes.append(
                 BatchStepOutcome(
@@ -523,6 +626,19 @@ def tools(state: AgentState, config: RunnableConfig):
             )
             if notice_sig:
                 newly_notified_sigs.append(notice_sig)
+            ts = ts.append_event(
+                idempotency_key=f"{ts.turn_anchor}:tool:{ai_idx}:{cid}:blocked",
+                thread_id=thread_id,
+                event_type="tool_blocked",
+                outcome=("denied" if bcat == "permission_denied" else "blocked"),
+                tool_name=name,
+                tool_call_id=cid,
+                error_category=bcat,
+                recoverability="non_recoverable",
+                action_digest=action_digest,
+                summary=f"Blocked repeated '{name}' call ({bcat or 'blocked'}).",
+                redact_fn=_redact_secret_text,
+            )
             prior_outcomes.append(
                 BatchStepOutcome(
                     tool_name=name,
@@ -552,12 +668,26 @@ def tools(state: AgentState, config: RunnableConfig):
                 redact_fn=_redact_secret_text,
             )
             fs = record_execution_outcome(fs, name, call_args, conflict_err)
+            c_cat = conflict_err.category if conflict_err is not None else "batch_conflict"
+            ts = ts.append_event(
+                idempotency_key=f"{ts.turn_anchor}:tool:{ai_idx}:{cid}:conflict",
+                thread_id=thread_id,
+                event_type="tool_conflict",
+                outcome="error",
+                tool_name=name,
+                tool_call_id=cid,
+                error_category=c_cat,
+                recoverability="non_recoverable",
+                action_digest=action_digest,
+                summary=f"Rejected conflicting '{name}' mutation in same batch.",
+                redact_fn=_redact_secret_text,
+            )
             prior_outcomes.append(
                 BatchStepOutcome(
                     tool_name=name,
                     target_path=target_path,
                     succeeded=False,
-                    category=conflict_err.category if conflict_err is not None else "batch_conflict",
+                    category=c_cat,
                 )
             )
             continue
@@ -569,6 +699,20 @@ def tools(state: AgentState, config: RunnableConfig):
                 name=name,
                 tool_call_id=cid,
                 status="error",
+            )
+            ts = ts.append_event(
+                idempotency_key=f"{ts.turn_anchor}:tool:{ai_idx}:{cid}:dep_skip",
+                thread_id=thread_id,
+                event_type="dependency_skipped",
+                outcome="skipped",
+                tool_name=name,
+                tool_call_id=cid,
+                error_category="dependency_failed",
+                recoverability="non_recoverable",
+                decision="skip",
+                action_digest=action_digest,
+                summary=f"Skipped '{name}' due to earlier batch prerequisite failure.",
+                redact_fn=_redact_secret_text,
             )
             prior_outcomes.append(
                 BatchStepOutcome(
@@ -583,6 +727,7 @@ def tools(state: AgentState, config: RunnableConfig):
         single_ai = AIMessage(content=last_msg.content, tool_calls=[call])
         step_messages: dict[str, ToolMessage] = {}
         step_updates: dict[str, Any] = {}
+        t_tool_start = time.perf_counter()
         try:
             if name in FILESYSTEM_MUTATION_TOOLS:
                 raw_fp = str((call_args or {}).get("file_path", "")) if isinstance(call_args, Mapping) else ""
@@ -602,6 +747,20 @@ def tools(state: AgentState, config: RunnableConfig):
                             status="error",
                         )
                         fs = record_execution_outcome(fs, name, call_args, classified_snap)
+                        ts = ts.append_event(
+                            idempotency_key=f"{ts.turn_anchor}:tool:{ai_idx}:{cid}:exec",
+                            thread_id=thread_id,
+                            event_type="tool_executed",
+                            outcome="error",
+                            tool_name=name,
+                            tool_call_id=cid,
+                            duration_ms=0.0,
+                            error_category=classified_snap.category,
+                            recoverability=classified_snap.recoverability,
+                            action_digest=action_digest,
+                            summary=f"Tool '{name}' snapshot check failed ({classified_snap.category}).",
+                            redact_fn=_redact_secret_text,
+                        )
                         prior_outcomes.append(
                             BatchStepOutcome(
                                 tool_name=name,
@@ -623,6 +782,7 @@ def tools(state: AgentState, config: RunnableConfig):
         except (KeyboardInterrupt, SystemExit):
             raise
         except Exception as exc:
+            duration_ms = max(0.0, (time.perf_counter() - t_tool_start) * 1000.0)
             classified_exc = sanitize_tool_exception(
                 exc,
                 tool_name=name,
@@ -635,6 +795,21 @@ def tools(state: AgentState, config: RunnableConfig):
                 status="error",
             )
             fs = record_execution_outcome(fs, name, call_args, classified_exc)
+            ts = ts.append_event(
+                idempotency_key=f"{ts.turn_anchor}:tool:{ai_idx}:{cid}:exec",
+                thread_id=thread_id,
+                event_type="tool_executed",
+                outcome="error",
+                tool_name=name,
+                tool_call_id=cid,
+                duration_ms=duration_ms,
+                error_category=classified_exc.category,
+                recoverability=classified_exc.recoverability,
+                action_digest=action_digest,
+                summary=f"Tool '{name}' raised {classified_exc.category} ({type(exc).__name__}).",
+                metrics={"uncertain_mutation": classified_exc.uncertain_mutation},
+                redact_fn=_redact_secret_text,
+            )
             prior_outcomes.append(
                 BatchStepOutcome(
                     tool_name=name,
@@ -647,6 +822,7 @@ def tools(state: AgentState, config: RunnableConfig):
                 aborted_by_uncertain_failure = name
             continue
 
+        duration_ms = max(0.0, (time.perf_counter() - t_tool_start) * 1000.0)
         raw_msg = step_messages.get(cid)
         if raw_msg is None:
             no_msg_text = f"Error [internal_error]: Tool '{name}' produced no result message."
@@ -663,18 +839,63 @@ def tools(state: AgentState, config: RunnableConfig):
                 redact_fn=_redact_secret_text,
             )
             fs = record_execution_outcome(fs, name, call_args, no_msg_err)
+            n_cat = no_msg_err.category if no_msg_err is not None else "internal_error"
+            n_rec = no_msg_err.recoverability if no_msg_err is not None else "non_recoverable"
+            ts = ts.append_event(
+                idempotency_key=f"{ts.turn_anchor}:tool:{ai_idx}:{cid}:exec",
+                thread_id=thread_id,
+                event_type="tool_executed",
+                outcome="error",
+                tool_name=name,
+                tool_call_id=cid,
+                duration_ms=duration_ms,
+                error_category=n_cat,
+                recoverability=n_rec,
+                action_digest=action_digest,
+                summary=f"Tool '{name}' produced no result message ({n_cat}).",
+                redact_fn=_redact_secret_text,
+            )
             prior_outcomes.append(
                 BatchStepOutcome(
                     tool_name=name,
                     target_path=target_path,
                     succeeded=False,
-                    category=no_msg_err.category if no_msg_err is not None else "internal_error",
+                    category=n_cat,
                 )
             )
         else:
             norm_msg, classified_err = _normalize_executed_tool_message(raw_msg, tool_name=name)
             executed_by_id[cid] = norm_msg
             fs = record_execution_outcome(fs, name, call_args, classified_err)
+            if classified_err is None:
+                ts = ts.append_event(
+                    idempotency_key=f"{ts.turn_anchor}:tool:{ai_idx}:{cid}:exec",
+                    thread_id=thread_id,
+                    event_type="tool_executed",
+                    outcome="ok",
+                    tool_name=name,
+                    tool_call_id=cid,
+                    duration_ms=duration_ms,
+                    action_digest=action_digest,
+                    summary=f"Executed '{name}' successfully.",
+                    redact_fn=_redact_secret_text,
+                )
+            else:
+                ts = ts.append_event(
+                    idempotency_key=f"{ts.turn_anchor}:tool:{ai_idx}:{cid}:exec",
+                    thread_id=thread_id,
+                    event_type="tool_executed",
+                    outcome="error",
+                    tool_name=name,
+                    tool_call_id=cid,
+                    duration_ms=duration_ms,
+                    error_category=classified_err.category,
+                    recoverability=classified_err.recoverability,
+                    action_digest=action_digest,
+                    summary=f"Tool '{name}' failed ({classified_err.category}).",
+                    metrics={"uncertain_mutation": classified_err.uncertain_mutation},
+                    redact_fn=_redact_secret_text,
+                )
             prior_outcomes.append(
                 BatchStepOutcome(
                     tool_name=name,
@@ -704,6 +925,19 @@ def tools(state: AgentState, config: RunnableConfig):
             redact_fn=_redact_secret_text,
             has_valid_calls=True,
         )
+        ts = ts.append_event(
+            idempotency_key=f"{ts.turn_anchor}:repair:{ai_idx}:mixed",
+            thread_id=thread_id,
+            event_type="invalid_calls_repaired",
+            outcome="pending",
+            decision="repair",
+            summary=f"Queued repair feedback for {len(invalid_provider_calls)} invalid call(s) alongside valid calls.",
+            metrics={
+                "repair_attempts": fs.invalid_tool_call_attempts,
+                "invalid_tool_calls": len(invalid_provider_calls),
+            },
+            redact_fn=_redact_secret_text,
+        )
 
     ordered_messages: list[ToolMessage] = []
     for v in validations:
@@ -730,6 +964,7 @@ def tools(state: AgentState, config: RunnableConfig):
         "pending_approvals": {},
         "expected_file_states": {},
         "failure_state": fs.to_dict(),
+        "trace_state": ts.to_dict(),
         **state_updates,
     }
 
@@ -779,10 +1014,11 @@ def route(state: AgentState, config: RunnableConfig):
     return "tools"
 
 
-def repair_invalid_calls(state: AgentState):
+def repair_invalid_calls(state: AgentState, config: RunnableConfig | None = None):
     """Record sanitized repair feedback for invalid_tool_calls without emitting fake messages."""
     last_msg = state["messages"][-1]
     fs = sync_turn_failure_state(state.get("failure_state"), state["messages"])
+    ts = sync_turn_trace_state(state.get("trace_state"), state["messages"])
     invalid_calls = (
         list(getattr(last_msg, "invalid_tool_calls", None) or [])
         if isinstance(last_msg, AIMessage)
@@ -794,22 +1030,44 @@ def repair_invalid_calls(state: AgentState):
         redact_fn=_redact_secret_text,
         has_valid_calls=False,
     )
+    ai_idx = len(state["messages"]) - 1
+    ts = ts.append_event(
+        idempotency_key=f"{ts.turn_anchor}:repair:{ai_idx}:{updated_fs.invalid_tool_call_attempts}",
+        thread_id=get_thread_id(config),
+        event_type="invalid_calls_repaired",
+        outcome="pending",
+        error_category="invalid_arguments",
+        recoverability="recoverable",
+        decision="repair",
+        summary=(
+            f"Scheduled repair attempt {updated_fs.invalid_tool_call_attempts}/"
+            f"{MAX_INVALID_TOOL_CALL_REPAIRS} for {len(invalid_calls)} invalid call(s)."
+        ),
+        metrics={
+            "repair_attempts": updated_fs.invalid_tool_call_attempts,
+            "invalid_tool_calls": len(invalid_calls),
+        },
+        redact_fn=_redact_secret_text,
+    )
     return {
         "failure_state": updated_fs.to_dict(),
+        "trace_state": ts.to_dict(),
         "denied_call_ids": [],
         "pending_approvals": {},
         "expected_file_states": {},
     }
 
 
-def tool_call_error(state: AgentState):
+def tool_call_error(state: AgentState, config: RunnableConfig | None = None):
     """Fail safely at graph level when calls lack valid IDs or exhaust bounded self-correction."""
     last_msg = state["messages"][-1]
     fs = sync_turn_failure_state(state.get("failure_state"), state["messages"])
+    ts = sync_turn_trace_state(state.get("trace_state"), state["messages"])
     err_content = (
         "Error [invalid_arguments]: The model produced a malformed tool call "
         "without a valid unique call ID, so no tools were executed."
     )
+    stop_category = "invalid_arguments"
     if isinstance(last_msg, AIMessage):
         calls = last_msg.tool_calls or []
         invalid_calls = list(getattr(last_msg, "invalid_tool_calls", None) or [])
@@ -818,6 +1076,7 @@ def tool_call_error(state: AgentState):
                 "Error [retry_exhausted]: The model produced repeated malformed tool calls "
                 "beyond the repair limit, so execution stopped cleanly. Please rephrase or simplify your request."
             )
+            stop_category = "retry_exhausted"
         elif calls:
             all_usable, validations, valid_calls = _validate_batch_calls(calls)
             if all_usable:
@@ -829,13 +1088,27 @@ def tool_call_error(state: AgentState):
                 )
                 if stop and stop_msg:
                     err_content = stop_msg
+                    stop_category = "retry_exhausted"
 
+    ai_idx = len(state["messages"]) - 1
+    ts = ts.append_event(
+        idempotency_key=f"{ts.turn_anchor}:stop:{ai_idx}",
+        thread_id=get_thread_id(config),
+        event_type="recovery_stopped",
+        outcome="stopped",
+        error_category=stop_category,  # type: ignore[arg-type]
+        recoverability="non_recoverable",
+        decision="halt",
+        summary=f"Stopped graph execution cleanly ({stop_category}).",
+        redact_fn=_redact_secret_text,
+    )
     return {
         "messages": [AIMessage(content=err_content)],
         "denied_call_ids": [],
         "pending_approvals": {},
         "expected_file_states": {},
         "failure_state": fs.to_dict(),
+        "trace_state": ts.to_dict(),
     }
 
 
@@ -844,9 +1117,15 @@ def prepare_review(state: AgentState, config: RunnableConfig):
     last_msg = state["messages"][-1]
     calls = last_msg.tool_calls if isinstance(last_msg, AIMessage) else []
     fs = sync_turn_failure_state(state.get("failure_state"), state["messages"])
+    ts = sync_turn_trace_state(state.get("trace_state"), state["messages"])
     all_usable, _validations, valid_calls = _validate_batch_calls(calls)
     if not all_usable or not valid_calls:
-        return {"pending_approvals": {}, "denied_call_ids": [], "expected_file_states": {}}
+        return {
+            "pending_approvals": {},
+            "denied_call_ids": [],
+            "expected_file_states": {},
+            "trace_state": ts.to_dict(),
+        }
     active_plan = state.get("task_plan")
     thread_id = get_thread_id(config)
     pending_calls = [
@@ -861,7 +1140,12 @@ def prepare_review(state: AgentState, config: RunnableConfig):
         and needs_asking(c, thread_id=thread_id)
     ]
     if not pending_calls:
-        return {"pending_approvals": {}, "denied_call_ids": [], "expected_file_states": {}}
+        return {
+            "pending_approvals": {},
+            "denied_call_ids": [],
+            "expected_file_states": {},
+            "trace_state": ts.to_dict(),
+        }
 
     unblocked_valid_calls = [
         c
@@ -875,6 +1159,7 @@ def prepare_review(state: AgentState, config: RunnableConfig):
     ]
     conflict_keys = detect_same_file_conflicts(WORKDIR, unblocked_valid_calls)
     pending_approvals: dict[str, dict[str, Any]] = {}
+    ai_idx = len(state["messages"]) - 1
     for call in pending_calls:
         cid = str(call["id"])
         name = str(call["name"])
@@ -905,11 +1190,23 @@ def prepare_review(state: AgentState, config: RunnableConfig):
                 "preview": None,
                 "snapshot": None,
             }
+        ts = ts.append_event(
+            idempotency_key=f"{ts.turn_anchor}:approval_req:{ai_idx}:{cid}",
+            thread_id=thread_id,
+            event_type="approval_requested",
+            outcome="pending",
+            tool_name=name,
+            tool_call_id=cid,
+            action_digest=safe_action_digest_prefix(name, call.get("args")),
+            summary=f"Approval requested for tool '{name}'.",
+            redact_fn=_redact_secret_text,
+        )
 
     return {
         "pending_approvals": pending_approvals,
         "denied_call_ids": [],
         "expected_file_states": {},
+        "trace_state": ts.to_dict(),
     }
 
 
@@ -918,6 +1215,7 @@ def human_review(state: AgentState, config: RunnableConfig):
     last_msg = state["messages"][-1]
     calls = last_msg.tool_calls if isinstance(last_msg, AIMessage) else []
     fs = sync_turn_failure_state(state.get("failure_state"), state["messages"])
+    ts = sync_turn_trace_state(state.get("trace_state"), state["messages"])
     all_usable, _validations, valid_calls = _validate_batch_calls(calls)
     if not all_usable:
         return {"denied_call_ids": [], "pending_approvals": {}, "expected_file_states": {}}
@@ -956,15 +1254,17 @@ def human_review(state: AgentState, config: RunnableConfig):
     denied_ids: list[str] = []
     expected_states: dict[str, dict[str, Any]] = {}
     updated_fs = fs
+    ai_idx = len(state["messages"]) - 1
     for call in pending_calls:
         cid = str(call["id"])
+        cname = str(call["name"])
         decision = decisions[cid]
         if decision == "always" and thread_id is not None:
             PERMISSION_STORE.allow(thread_id, permission_key(call))
         if decision == "no":
             denied_ids.append(cid)
-            updated_fs = record_denial(updated_fs, str(call["name"]), call.get("args"))
-        elif call["name"] in FILESYSTEM_MUTATION_TOOLS:
+            updated_fs = record_denial(updated_fs, cname, call.get("args"))
+        elif cname in FILESYSTEM_MUTATION_TOOLS:
             entry = pending_map.get(cid)
             snap = entry.get("snapshot") if isinstance(entry, Mapping) else None
             if isinstance(snap, Mapping):
@@ -976,6 +1276,18 @@ def human_review(state: AgentState, config: RunnableConfig):
                     status="unreadable",
                     error="Error: missing pre-approval file snapshot metadata.",
                 ).to_dict()
+        ts = ts.append_event(
+            idempotency_key=f"{ts.turn_anchor}:approval_dec:{ai_idx}:{cid}:{decision}",
+            thread_id=thread_id,
+            event_type="approval_decision",
+            outcome=("denied" if decision == "no" else "ok"),
+            tool_name=cname,
+            tool_call_id=cid,
+            decision=decision,
+            action_digest=safe_action_digest_prefix(cname, call.get("args")),
+            summary=f"Approval decision '{decision}' recorded for '{cname}'.",
+            redact_fn=_redact_secret_text,
+        )
 
     invalid_provider_calls = (
         list(getattr(last_msg, "invalid_tool_calls", None) or [])
@@ -990,6 +1302,19 @@ def human_review(state: AgentState, config: RunnableConfig):
                 invalid_provider_calls,
                 redact_fn=_redact_secret_text,
                 has_valid_calls=True,
+            )
+            ts = ts.append_event(
+                idempotency_key=f"{ts.turn_anchor}:repair:{ai_idx}:mixed_denied",
+                thread_id=thread_id,
+                event_type="invalid_calls_repaired",
+                outcome="pending",
+                decision="repair",
+                summary=f"Queued repair feedback for {len(invalid_provider_calls)} invalid call(s) on denied turn.",
+                metrics={
+                    "repair_attempts": updated_fs.invalid_tool_call_attempts,
+                    "invalid_tool_calls": len(invalid_provider_calls),
+                },
+                redact_fn=_redact_secret_text,
             )
         denied_messages = [
             ToolMessage(
@@ -1008,6 +1333,7 @@ def human_review(state: AgentState, config: RunnableConfig):
             "pending_approvals": {},
             "expected_file_states": {},
             "failure_state": updated_fs.to_dict(),
+            "trace_state": ts.to_dict(),
         }
 
     return {
@@ -1015,6 +1341,7 @@ def human_review(state: AgentState, config: RunnableConfig):
         "pending_approvals": {},
         "expected_file_states": expected_states,
         "failure_state": updated_fs.to_dict(),
+        "trace_state": ts.to_dict(),
     }
 
 
@@ -1291,12 +1618,65 @@ def show_status(
     )
 
 
+def get_thread_trace(
+    config: RunnableConfig,
+    *,
+    current_turn_only: bool = False,
+) -> list[dict[str, Any]]:
+    """Return combined committed graph trace events and thread-scoped runtime diagnostic events."""
+    raw_trace: Any = None
+    checkpoint_messages: Sequence[BaseMessage] | None = None
+    try:
+        snapshot = claude_code.get_state(config)
+        if isinstance(snapshot.values, Mapping):
+            raw_trace = snapshot.values.get("trace_state")
+            msgs = snapshot.values.get("messages")
+            if isinstance(msgs, Sequence) and not isinstance(msgs, (str, bytes)):
+                checkpoint_messages = msgs
+    except Exception:
+        pass
+    if raw_trace is None or checkpoint_messages is None:
+        try:
+            tup = checkpointer.get_tuple(config)
+            if tup and isinstance(tup.checkpoint, dict):
+                ch = tup.checkpoint.get("channel_values", {})
+                if raw_trace is None:
+                    raw_trace = ch.get("trace_state")
+                if checkpoint_messages is None:
+                    msgs = ch.get("messages")
+                    if isinstance(msgs, Sequence) and not isinstance(msgs, (str, bytes)):
+                        checkpoint_messages = msgs
+        except Exception:
+            pass
+
+    if checkpoint_messages:
+        latest_anchor = compute_turn_anchor(checkpoint_messages)
+    elif isinstance(raw_trace, Mapping):
+        latest_anchor = str(raw_trace.get("turn_anchor") or "no-human")
+    else:
+        latest_anchor = "no-human"
+
+    events: list[TraceEvent] = []
+    if isinstance(raw_trace, Mapping):
+        parsed = TurnTraceState.from_dict(raw_trace, expected_anchor=latest_anchor)
+        events.extend(parsed.current_turn_events if current_turn_only else parsed.events)
+
+    thread_id = get_thread_id(config)
+    rt_events = RUNTIME_TRACE_STORE.get_events(
+        thread_id,
+        turn_anchor=(latest_anchor if current_turn_only else None),
+    )
+    events.extend(rt_events)
+    return [e.to_dict() for e in events]
+
+
 def clear_conversation(thread_id: str) -> None:
-    """Clear only the active thread's checkpoint state and session approvals."""
+    """Clear only the active thread's checkpoint state, permissions, and runtime diagnostics."""
     delete_fn = getattr(checkpointer, "delete_thread", None)
     if callable(delete_fn):
         delete_fn(thread_id)
     PERMISSION_STORE.clear_thread(thread_id)
+    RUNTIME_TRACE_STORE.clear_thread(thread_id)
     console.print(
         f"[cyan]Cleared conversation for thread '{escape(thread_id)}'. "
         "Workspace files, CLAUDE.md, MEMORY.md, and other threads were preserved.[/]"
@@ -1316,26 +1696,76 @@ def _checkpoint_message_count(config: RunnableConfig, fallback: int) -> int:
     return fallback
 
 
+def _checkpoint_turn_anchor(config: RunnableConfig) -> str:
+    """Best-effort current turn anchor from checkpointed messages without mutating state."""
+    try:
+        tup = checkpointer.get_tuple(config)
+        if tup and isinstance(tup.checkpoint, dict):
+            msgs = tup.checkpoint.get("channel_values", {}).get("messages")
+            if isinstance(msgs, list):
+                return compute_turn_anchor(msgs)
+    except Exception:
+        pass
+    return "no-human"
+
+
+def _record_runtime_trace_exception(
+    exc: BaseException,
+    config: RunnableConfig,
+    *,
+    stage: str,
+    started_at: float,
+) -> None:
+    """Record sanitized metadata for uncaught runtime/LLM errors into RUNTIME_TRACE_STORE."""
+    ev_type, ev_outcome, ev_cat, ev_summary = classify_runtime_exception_safe(exc, stage=stage)
+    anchor = _checkpoint_turn_anchor(config)
+    duration_ms = max(0.0, (time.perf_counter() - started_at) * 1000.0)
+    RUNTIME_TRACE_STORE.record(
+        get_thread_id(config),
+        turn_anchor=anchor,
+        event_type=ev_type,
+        outcome=ev_outcome,
+        duration_ms=duration_ms,
+        error_category=ev_cat,
+        recoverability="non_recoverable",
+        summary=ev_summary,
+    )
+
+
 def _run_agent_turn(
     prompt_text: str,
     config: RunnableConfig,
     shown: int,
 ) -> tuple[dict[str, Any] | None, int]:
     """Invoke the agent graph with loading feedback, HITL interrupts, and safe error recovery."""
+    t_invoke = time.perf_counter()
     try:
         with console.status("[cyan]Thinking...[/]", spinner="dots"):
             result = claude_code.invoke(
                 {"messages": [HumanMessage(content=prompt_text)]},
                 config,
             )
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as exc:
+        _record_runtime_trace_exception(exc, config, stage="invoke", started_at=t_invoke)
         console.print("\n[yellow]Turn interrupted by user.[/]")
         return None, _checkpoint_message_count(config, shown)
     except Exception as exc:
+        _record_runtime_trace_exception(exc, config, stage="invoke", started_at=t_invoke)
         console.print(f"[red]Agent error:[/] {escape(format_runtime_error(exc))}")
         return None, _checkpoint_message_count(config, shown)
 
     if not isinstance(result, dict) or not isinstance(result.get("messages"), list):
+        RUNTIME_TRACE_STORE.record(
+            get_thread_id(config),
+            turn_anchor=_checkpoint_turn_anchor(config),
+            event_type="turn_runtime_error",
+            outcome="error",
+            idempotency_key=f"{_checkpoint_turn_anchor(config)}:rt:invoke:invalid_response",
+            duration_ms=max(0.0, (time.perf_counter() - t_invoke) * 1000.0),
+            error_category="internal_error",
+            recoverability="non_recoverable",
+            summary="Agent workflow returned an unexpected non-dict or missing messages response.",
+        )
         console.print("[red]Agent error:[/] Received an invalid response from the agent workflow.")
         return None, _checkpoint_message_count(config, shown)
 
@@ -1347,17 +1777,31 @@ def _run_agent_turn(
             console.print("[red]Agent error:[/] Empty permission interrupt payload.")
             return None, shown
         answer = ask_permission(interrupts[0].value)
+        t_resume = time.perf_counter()
         try:
             with console.status("[cyan]Executing approved actions...[/]", spinner="dots"):
                 result = claude_code.invoke(Command(resume=answer), config)
-        except KeyboardInterrupt:
+        except KeyboardInterrupt as exc:
+            _record_runtime_trace_exception(exc, config, stage="resume", started_at=t_resume)
             console.print("\n[yellow]Turn interrupted by user.[/]")
             return None, _checkpoint_message_count(config, shown)
         except Exception as exc:
+            _record_runtime_trace_exception(exc, config, stage="resume", started_at=t_resume)
             console.print(f"[red]Resume error:[/] {escape(format_runtime_error(exc))}")
             return None, _checkpoint_message_count(config, shown)
 
         if not isinstance(result, dict) or not isinstance(result.get("messages"), list):
+            RUNTIME_TRACE_STORE.record(
+                get_thread_id(config),
+                turn_anchor=_checkpoint_turn_anchor(config),
+                event_type="turn_runtime_error",
+                outcome="error",
+                idempotency_key=f"{_checkpoint_turn_anchor(config)}:rt:resume:invalid_response",
+                duration_ms=max(0.0, (time.perf_counter() - t_resume) * 1000.0),
+                error_category="internal_error",
+                recoverability="non_recoverable",
+                summary="Agent workflow returned an invalid response after HITL resume.",
+            )
             console.print("[red]Agent error:[/] Received an invalid response after resume.")
             return None, _checkpoint_message_count(config, shown)
 
