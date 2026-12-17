@@ -74,10 +74,14 @@ from agent.recovery import (
     sync_turn_failure_state,
 )
 from agent.tracing import (
+    MAX_TRACE_DISPLAY_EVENTS,
+    MAX_TRACE_OUTPUT_CHARS,
     ThreadRuntimeTraceStore,
     TraceEvent,
+    TraceValidationError,
     TurnTraceState,
     classify_runtime_exception_safe,
+    format_execution_trace,
     safe_action_digest_prefix,
     sync_turn_trace_state,
 )
@@ -1564,6 +1568,7 @@ def show_help() -> None:
             "[bold]/plan[/]            Show the active task plan for the current thread\n"
             "[bold]/status[/]          Show current model, workspace, thread, language, and modes\n"
             "[bold]/diagnostics[/]     Show process, thread, and current-turn diagnostics\n"
+            "[bold]/trace \\[all][/]     Show current-turn trace (or retained thread history with 'all')\n"
             "[bold]/clear[/]           Clear the active conversation thread and task plan (keeps workspace & MEMORY.md)\n"
             "[bold]/voice[/]           Record from microphone and transcribe via AssemblyAI\n"
             "[bold]/lang \\[en|te|hi][/] Switch language (English, Telugu, Hindi)\n"
@@ -1712,21 +1717,41 @@ def show_diagnostics(
     console.print(Panel(escape(format_agent_diagnostics(report)), title="Diagnostics"))
 
 
+def _coerce_trace_events(
+    raw_events: Sequence[TraceEvent | Mapping[str, Any]],
+) -> list[TraceEvent]:
+    """Revalidate and re-sanitize trace events at read/display boundaries."""
+    validated: list[TraceEvent] = []
+    for entry in raw_events:
+        try:
+            payload = entry.to_dict() if isinstance(entry, TraceEvent) else entry
+            if not isinstance(payload, Mapping):
+                continue
+            validated.append(TraceEvent.from_dict(payload, redact_fn=_redact_secret_text))
+        except TraceValidationError:
+            continue
+    return validated
+
+
 def get_thread_trace(
     config: RunnableConfig,
     *,
     current_turn_only: bool = False,
 ) -> list[dict[str, Any]]:
     """Return combined committed graph trace events and thread-scoped runtime diagnostic events."""
+    thread_id = get_thread_id(config)
+    if thread_id is None:
+        return []
+
     raw_trace: Any = None
-    checkpoint_messages: Sequence[BaseMessage] | None = None
+    checkpoint_messages: list[BaseMessage] | None = None
     try:
         snapshot = claude_code.get_state(config)
         if isinstance(snapshot.values, Mapping):
             raw_trace = snapshot.values.get("trace_state")
             msgs = snapshot.values.get("messages")
             if isinstance(msgs, Sequence) and not isinstance(msgs, (str, bytes)):
-                checkpoint_messages = msgs
+                checkpoint_messages = [m for m in msgs if isinstance(m, BaseMessage)]
     except Exception:
         pass
     if raw_trace is None or checkpoint_messages is None:
@@ -1739,7 +1764,7 @@ def get_thread_trace(
                 if checkpoint_messages is None:
                     msgs = ch.get("messages")
                     if isinstance(msgs, Sequence) and not isinstance(msgs, (str, bytes)):
-                        checkpoint_messages = msgs
+                        checkpoint_messages = [m for m in msgs if isinstance(m, BaseMessage)]
         except Exception:
             pass
 
@@ -1753,15 +1778,51 @@ def get_thread_trace(
     events: list[TraceEvent] = []
     if isinstance(raw_trace, Mapping):
         parsed = TurnTraceState.from_dict(raw_trace, expected_anchor=latest_anchor)
-        events.extend(parsed.current_turn_events if current_turn_only else parsed.events)
+        events.extend(
+            _coerce_trace_events(
+                parsed.current_turn_events if current_turn_only else parsed.events
+            )
+        )
 
-    thread_id = get_thread_id(config)
     rt_events = RUNTIME_TRACE_STORE.get_events(
         thread_id,
         turn_anchor=(latest_anchor if current_turn_only else None),
     )
-    events.extend(rt_events)
-    return [e.to_dict() for e in events]
+    events.extend(_coerce_trace_events(rt_events))
+
+    deduped: list[TraceEvent] = []
+    seen_keys: set[tuple[str, str]] = set()
+    for ev in events:
+        if ev.idempotency_key:
+            key = (ev.turn_anchor, ev.idempotency_key)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+        deduped.append(ev)
+    return [e.to_dict() for e in deduped]
+
+
+def show_trace(
+    config: RunnableConfig,
+    *,
+    current_turn_only: bool = True,
+) -> None:
+    """Display bounded, secret-free execution trace events locally without calling the LLM."""
+    raw_events = get_thread_trace(config, current_turn_only=current_turn_only)
+    empty_message = (
+        "No execution trace events recorded for the current turn."
+        if current_turn_only
+        else "No execution trace events recorded for this thread."
+    )
+    formatted = format_execution_trace(
+        raw_events,
+        max_events=MAX_TRACE_DISPLAY_EVENTS,
+        max_chars=MAX_TRACE_OUTPUT_CHARS,
+        empty_message=empty_message,
+        redact_fn=_redact_secret_text,
+    )
+    title = "Execution Trace (Current Turn)" if current_turn_only else "Execution Trace (Thread History)"
+    console.print(Panel(escape(formatted), title=title))
 
 
 def clear_conversation(thread_id: str) -> None:
@@ -1954,6 +2015,15 @@ def chat(
                     tts_enabled=tts_enabled,
                     recursion_limit=recursion_limit,
                 )
+                continue
+            if cmd == "/trace":
+                trace_arg = task[len("/trace"):].strip().lower()
+                if not trace_arg:
+                    show_trace(config, current_turn_only=True)
+                elif trace_arg == "all":
+                    show_trace(config, current_turn_only=False)
+                else:
+                    console.print("[yellow]Usage: /trace or /trace all[/]")
                 continue
             if cmd == "/clear":
                 clear_conversation(thread_id)

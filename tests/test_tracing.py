@@ -18,8 +18,10 @@ from agent.tracing import (
     MAX_ACTION_DIGEST_HEX_CHARS,
     MAX_SERIALIZED_TRACE_BYTES,
     MAX_SUMMARY_CHARS,
+    MAX_TRACE_DISPLAY_EVENTS,
     MAX_TRACE_EVENTS_PER_THREAD,
     MAX_TRACE_EVENTS_PER_TURN,
+    MAX_TRACE_OUTPUT_CHARS,
     ThreadRuntimeTraceStore,
     TraceEvent,
     TraceValidationError,
@@ -595,5 +597,311 @@ def test_configured_secret_embedded_in_invalid_tool_name_is_redacted(
         assert by_cid["legit_1"]["tool_name"] == "read_file"
         assert "[REDACTED]" in str(by_cid["evil_name_1"]["tool_name"])
         assert "[protected-env]" in str(by_cid["evil_name_1"]["tool_name"])
+    finally:
+        os.chdir(orig_cwd)
+
+
+def test_format_execution_trace_bounds_order_and_omission_notice() -> None:
+    events = [
+        make_trace_event(
+            seq=i,
+            idempotency_key=f"ev-{i}",
+            thread_id="raw-secret-thread-id-999",
+            turn_anchor="0:raw-turn-anchor-xyz",
+            event_type="tool_executed",
+            outcome="ok",
+            tool_name="read_file",
+            duration_ms=1.5,
+            summary=f"marker_event_{i:03d} " + ("x" * 120),
+        )
+        for i in range(1, 61)
+    ]
+
+    # Event-count cap (50) with wide char budget retains the latest 50 chronologically
+    formatted_by_count = format_execution_trace(events, max_chars=50_000)
+    assert MAX_TRACE_DISPLAY_EVENTS == 50
+    assert MAX_TRACE_OUTPUT_CHARS == 4000
+    assert "... (10 earlier events omitted; showing latest 50)" in formatted_by_count
+    assert "marker_event_001" not in formatted_by_count
+    assert "marker_event_010" not in formatted_by_count
+    assert "marker_event_011" in formatted_by_count
+    assert "marker_event_060" in formatted_by_count
+    assert formatted_by_count.index("marker_event_011") < formatted_by_count.index("marker_event_060")
+    assert "raw-secret-thread-id-999" not in formatted_by_count
+    assert "raw-turn-anchor-xyz" not in formatted_by_count
+
+    # Default max_chars (4000) trims oldest further while staying within budget
+    formatted_default = format_execution_trace(events)
+    assert len(formatted_default) <= MAX_TRACE_OUTPUT_CHARS
+    assert "earlier events omitted; showing latest" in formatted_default
+    assert "marker_event_060" in formatted_default
+    assert "marker_event_001" not in formatted_default
+    assert "raw-secret-thread-id-999" not in formatted_default
+    assert "raw-turn-anchor-xyz" not in formatted_default
+
+    # Single oversized line still stays bounded within small max_chars
+    single_bounded = format_execution_trace([events[0]], max_chars=80)
+    assert len(single_bounded) <= 80
+    assert single_bounded.endswith("...")
+
+
+def test_get_thread_trace_missing_blank_thread_skips_checkpoint_and_dedups(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    orig_cwd = Path.cwd()
+    try:
+        agent, _, _ = _setup_agent(
+            tmp_path,
+            monkeypatch,
+            [AIMessage(content="Unused")],
+        )
+        spy_get_state = MagicMock(side_effect=AssertionError("should not inspect get_state"))
+        spy_get_tuple = MagicMock(side_effect=AssertionError("should not inspect get_tuple"))
+        monkeypatch.setattr(agent.claude_code, "get_state", spy_get_state)
+        monkeypatch.setattr(agent.checkpointer, "get_tuple", spy_get_tuple)
+
+        assert agent.get_thread_trace({"configurable": {}}) == []
+        assert agent.get_thread_trace({"configurable": {"thread_id": "   "}}) == []
+        assert agent.get_thread_trace({}, current_turn_only=True) == []
+        assert spy_get_state.call_count == 0
+        assert spy_get_tuple.call_count == 0
+    finally:
+        os.chdir(orig_cwd)
+
+
+def test_trace_checkpoint_revalidation_redacts_secrets_dotenv_and_dedups(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    orig_cwd = Path.cwd()
+    try:
+        custom_aai = "AAI_TRACE_UNPREFIXED_SECRET_888"
+        google_sec = "AIzaSyTraceCliSecretKey888888888"
+        tavily_sec = "tvly-TraceCliTavilySecret88888"
+        import config as cfg_mod
+        import langchain.chat_models as lcm
+
+        workdir = tmp_path / "my_project"
+        fake_cfg = cfg_mod.AppConfig(
+            base_dir=tmp_path,
+            workdir=workdir,
+            google_api_key=google_sec,
+            tavily_api_key=tavily_sec,
+            assemblyai_api_key=custom_aai,
+        )
+        monkeypatch.setattr(cfg_mod, "load_config", lambda *_a, **_kw: fake_cfg)
+        fake_model = MagicMock()
+        bound_model = MagicMock()
+        bound_model.invoke.side_effect = [AIMessage(content="ok")]
+        fake_model.bind_tools.return_value = bound_model
+        monkeypatch.setattr(lcm, "init_chat_model", lambda *_a, **_kw: fake_model)
+
+        import CodingAgent
+
+        importlib.reload(CodingAgent)
+        CodingAgent.CURRENT_LANGUAGE = "en"
+        CodingAgent.PERMISSION_STORE.clear()
+        CodingAgent.RUNTIME_TRACE_STORE.clear()
+
+        cfg = CodingAgent.build_run_config(thread_id="tamper-thread-42")
+        CodingAgent.claude_code.invoke({"messages": [HumanMessage(content="turn 1")]}, cfg)
+
+        snapshot = CodingAgent.claude_code.get_state(cfg)
+        anchor = snapshot.values["trace_state"]["turn_anchor"]
+        tampered_state = dict(snapshot.values["trace_state"])
+        existing_events = list(tampered_state["events"])
+        duplicate_key = existing_events[0]["idempotency_key"]
+        tampered_events = [
+            *existing_events,
+            {
+                "seq": 99,
+                "idempotency_key": "tamper-secret-1",
+                "thread_id": "tamper-thread-42",
+                "turn_anchor": anchor,
+                "event_type": "tool_executed",
+                "outcome": "error",
+                "tool_name": f"[red]bad_{custom_aai}[/red]",
+                "summary": f"leaked {google_sec} {tavily_sec} {custom_aai} Bearer sk-1234567890abcdef .env.local [bold]markup[/bold]",
+            },
+            # Invalid event mapping that must be dropped safely
+            {"seq": "invalid", "idempotency_key": "", "event_type": "bogus"},
+        ]
+        tampered_state["events"] = tampered_events
+        tampered_state["current_turn_events"] = tampered_events
+        CodingAgent.claude_code.update_state(cfg, {"trace_state": tampered_state})
+
+        # Add a duplicate runtime event with matching (turn_anchor, idempotency_key)
+        # plus a distinct runtime event.
+        CodingAgent.RUNTIME_TRACE_STORE.record(
+            "tamper-thread-42",
+            turn_anchor=anchor,
+            event_type="llm_call",
+            outcome="ok",
+            idempotency_key=duplicate_key,
+            summary="duplicate runtime entry should be deduped",
+        )
+        CodingAgent.RUNTIME_TRACE_STORE.record(
+            "tamper-thread-42",
+            turn_anchor=anchor,
+            event_type="turn_runtime_error",
+            outcome="error",
+            idempotency_key="rt-unique-1",
+            summary="runtime error unique marker",
+        )
+
+        trace = CodingAgent.get_thread_trace(cfg, current_turn_only=True)
+        keys = [e["idempotency_key"] for e in trace]
+        assert keys.count(duplicate_key) == 1
+        assert "tamper-secret-1" in keys
+        assert "rt-unique-1" in keys
+
+        joined = json.dumps(trace)
+        for secret in (custom_aai, google_sec, tavily_sec, "sk-1234567890abcdef", ".env.local"):
+            assert secret not in joined
+        assert "duplicate runtime entry should be deduped" not in joined
+
+        # Verify show_trace preserves Rich-escaped bracket text without executing markup
+        with CodingAgent.console.capture() as capture:
+            CodingAgent.show_trace(cfg, current_turn_only=True)
+        rendered = capture.get()
+        assert "Execution Trace (Current Turn)" in rendered
+        assert "[red]bad_" in rendered
+        assert "[bold]markup[/bold]" in rendered
+        for forbidden in (
+            custom_aai,
+            google_sec,
+            tavily_sec,
+            "sk-1234567890abcdef",
+            ".env.local",
+            "tamper-thread-42",
+            anchor,
+        ):
+            assert forbidden not in rendered
+    finally:
+        os.chdir(orig_cwd)
+
+
+def test_trace_cli_commands_scopes_hitl_precommit_error_and_clear_isolation(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    orig_cwd = Path.cwd()
+    try:
+        agent, workdir, bound_model = _setup_agent(
+            tmp_path,
+            monkeypatch,
+            [
+                # Thread A Turn 1: write_file (HITL approved) -> final response
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "write_file",
+                            "args": {"file_path": "note.txt", "text": "RAW_TOOL_ARG_PAYLOAD_SECRET"},
+                            "id": "wa_trace_1",
+                        }
+                    ],
+                ),
+                AIMessage(content="Turn 1 done."),
+                # Thread A Turn 2: failing read_file -> final response
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "read_file",
+                            "args": {"file_path": "missing_trace_target.py"},
+                            "id": "ra_trace_2",
+                        }
+                    ],
+                ),
+                AIMessage(content="Turn 2 done."),
+                # Thread A Turn 3: pre-commit LLM runtime failure
+                RuntimeError("boom bearer=sk-999999999999999"),
+                # Thread B Turn 1: isolated thread
+                AIMessage(content="Thread B reply."),
+            ],
+        )
+
+        cfg_a = agent.build_run_config(thread_id="trace-cli-thread-a")
+        cfg_b = agent.build_run_config(thread_id="trace-cli-thread-b")
+
+        # Turn 1 with HITL interrupt and resume ("yes")
+        state_t1 = agent.claude_code.invoke({"messages": [HumanMessage(content="write note")]}, cfg_a)
+        assert "__interrupt__" in state_t1
+        agent.claude_code.invoke(Command(resume=["yes"]), cfg_a)
+        assert "approval_decision" in [e["event_type"] for e in agent.get_thread_trace(cfg_a, current_turn_only=True)]
+
+        # Turn 2 with failing read_file
+        agent._run_agent_turn("read missing file", cfg_a, 0)
+        turn2_events = agent.get_thread_trace(cfg_a, current_turn_only=True)
+        turn2_types = [e["event_type"] for e in turn2_events]
+        assert "tool_executed" in turn2_types
+        assert "approval_decision" not in turn2_types
+
+        # Retained thread history has BOTH Turn 1 (approval_decision) and Turn 2
+        all_events_before_t3 = agent.get_thread_trace(cfg_a, current_turn_only=False)
+        assert any(e["event_type"] == "approval_decision" for e in all_events_before_t3)
+        assert any(e.get("tool_call_id") == "ra_trace_2" for e in all_events_before_t3)
+
+        # Turn 3 pre-commit LLM error must appear in current_turn_only trace
+        agent._run_agent_turn("trigger runtime crash", cfg_a, 0)
+        turn3_events = agent.get_thread_trace(cfg_a, current_turn_only=True)
+        assert any(e["event_type"] == "turn_runtime_error" for e in turn3_events)
+        assert all(e.get("tool_call_id") != "wa_trace_1" for e in turn3_events)
+
+        # Separate Thread B turn
+        agent._run_agent_turn("thread b message", cfg_b, 0)
+        assert bound_model.invoke.call_count == 6
+
+        # Test CLI commands without invoking LLM or mutating state
+        empty_thread = "trace-cli-empty-thread"
+        inputs_empty = iter(["/trace", "/trace all", "/exit"])
+        monkeypatch.setattr(agent.console, "input", lambda *_a, **_kw: next(inputs_empty))
+        capsys.readouterr()
+        agent.chat(thread_id=empty_thread)
+        empty_out = capsys.readouterr().out
+        assert "No execution trace events recorded for the current turn." in empty_out
+        assert "No execution trace events recorded for this thread." in empty_out
+        assert bound_model.invoke.call_count == 6
+
+        # Main Thread A CLI session: /help, /trace, /trace all, invalid /trace arg, /status, /diagnostics, /clear, /trace, /exit
+        inputs_a = iter(
+            [
+                "/help",
+                "/trace",
+                "/trace all",
+                "/trace clear",
+                "/status",
+                "/diagnostics",
+                "/clear",
+                "/trace",
+                "/exit",
+            ]
+        )
+        monkeypatch.setattr(agent.console, "input", lambda *_a, **_kw: next(inputs_a))
+        capsys.readouterr()
+        agent.chat(thread_id="trace-cli-thread-a", recursion_limit=29)
+        cli_out = capsys.readouterr().out
+
+        # Zero LLM calls and zero unexpected state mutations from slash commands
+        assert bound_model.invoke.call_count == 6
+        assert "/trace [all]" in cli_out
+        assert "Execution Trace (Current Turn)" in cli_out
+        assert "Execution Trace (Thread History)" in cli_out
+        assert "turn_runtime_error" in cli_out
+        assert "approval_decision" in cli_out
+        assert "Usage: /trace or /trace all" in cli_out
+        assert "Model:" in cli_out and "Recursion limit: 29" in cli_out
+        assert "Process:" in cli_out and "Thread:" in cli_out
+        assert "No execution trace events recorded for the current turn." in cli_out
+
+        # Never leak raw tool arg payloads or Bearer secrets in trace/diagnostics output
+        assert "RAW_TOOL_ARG_PAYLOAD_SECRET" not in cli_out
+        assert "sk-999999999999999" not in cli_out
+        # `/trace clear` must NOT clear Thread B; `/clear` only clears Thread A
+        assert agent.get_thread_trace(cfg_a, current_turn_only=False) == []
+        assert len(agent.get_thread_trace(cfg_b, current_turn_only=False)) >= 1
     finally:
         os.chdir(orig_cwd)

@@ -26,6 +26,8 @@ MAX_ACTION_DIGEST_HEX_CHARS = 16
 MAX_SERIALIZED_TRACE_BYTES = 128 * 1024
 MAX_RUNTIME_THREADS = 128
 MAX_RUNTIME_EVENTS_PER_THREAD = 100
+MAX_TRACE_DISPLAY_EVENTS = 50
+MAX_TRACE_OUTPUT_CHARS = 4000
 
 TraceEventType = Literal[
     "llm_call",
@@ -659,25 +661,117 @@ class ThreadRuntimeTraceStore:
             self._seq_by_thread.clear()
 
 
-def format_execution_trace(events: Sequence[TraceEvent]) -> str:
-    """Format trace events cleanly as concise diagnostic lines."""
-    if not events:
-        return "No execution trace events recorded."
-    lines: list[str] = []
-    for ev in events:
-        parts = [
-            f"[{ev.seq}]",
-            ev.event_type,
-            f"outcome={ev.outcome}",
-        ]
-        if ev.tool_name:
-            parts.append(f"tool={ev.tool_name}")
-        if ev.error_category:
-            parts.append(f"cat={ev.error_category}")
-        if ev.decision:
-            parts.append(f"decision={ev.decision}")
-        if ev.duration_ms is not None:
-            parts.append(f"{ev.duration_ms:.1f}ms")
-        header = " ".join(parts)
-        lines.append(f"{header}: {ev.summary}" if ev.summary else header)
-    return "\n".join(lines)
+def _coerce_display_event(
+    entry: TraceEvent | Mapping[str, Any],
+    *,
+    redact_fn: Callable[[str], str] | None = None,
+) -> TraceEvent | None:
+    """Validate and re-sanitize a trace event or mapping for display."""
+    try:
+        if isinstance(entry, TraceEvent):
+            return TraceEvent.from_dict(entry.to_dict(), redact_fn=redact_fn)
+        if isinstance(entry, Mapping):
+            return TraceEvent.from_dict(entry, redact_fn=redact_fn)
+    except TraceValidationError:
+        return None
+    return None
+
+
+def _format_trace_line(ev: TraceEvent, *, index: int) -> str:
+    """Format a single validated TraceEvent line without leaking thread or anchor IDs."""
+    parts = [
+        f"[{index}]",
+        ev.event_type,
+        f"outcome={ev.outcome}",
+    ]
+    if ev.tool_name:
+        parts.append(f"tool={ev.tool_name}")
+    if ev.error_category:
+        parts.append(f"cat={ev.error_category}")
+    if ev.decision:
+        parts.append(f"decision={ev.decision}")
+    if ev.duration_ms is not None:
+        parts.append(f"{ev.duration_ms:.1f}ms")
+    header = " ".join(parts)
+    return f"{header}: {ev.summary}" if ev.summary else header
+
+
+def _omission_notice_line(omitted: int, shown: int) -> str:
+    noun = "event" if omitted == 1 else "events"
+    return f"... ({omitted} earlier {noun} omitted; showing latest {shown})"
+
+
+def format_execution_trace(
+    events: Sequence[TraceEvent | Mapping[str, Any]],
+    *,
+    max_events: int = MAX_TRACE_DISPLAY_EVENTS,
+    max_chars: int = MAX_TRACE_OUTPUT_CHARS,
+    empty_message: str = "No execution trace events recorded.",
+    redact_fn: Callable[[str], str] | None = None,
+) -> str:
+    """Format trace events chronologically within deterministic event and character bounds."""
+    if max_events < 1:
+        max_events = 1
+    if max_chars < 1:
+        max_chars = 1
+
+    normalized: list[TraceEvent] = []
+    for entry in events:
+        coerced = _coerce_display_event(entry, redact_fn=redact_fn)
+        if coerced is not None:
+            normalized.append(coerced)
+
+    if not normalized:
+        return empty_message
+
+    total = len(normalized)
+    candidate = normalized[-max_events:]
+    omitted_by_count = total - len(candidate)
+
+    # Number sequentially starting after any events omitted by count so combined
+    # checkpoint + runtime traces remain unambiguous while reflecting tail order.
+    lines = [
+        _format_trace_line(ev, index=omitted_by_count + offset + 1)
+        for offset, ev in enumerate(candidate)
+    ]
+
+    # Select as many trailing lines as fit within max_chars, reserving space for an
+    # omission notice whenever any earlier events are omitted.
+    selected_reversed: list[str] = []
+    body_chars = 0
+    for idx in range(len(lines) - 1, -1, -1):
+        line = lines[idx]
+        next_shown = len(selected_reversed) + 1
+        next_body_chars = body_chars + len(line) + (1 if selected_reversed else 0)
+        omitted_total = total - next_shown
+        if omitted_total > 0:
+            notice = _omission_notice_line(omitted_total, next_shown)
+            projected = len(notice) + 1 + next_body_chars
+        else:
+            projected = next_body_chars
+        if projected > max_chars:
+            break
+        selected_reversed.append(line)
+        body_chars = next_body_chars
+
+    if not selected_reversed:
+        # Even the single latest event exceeded max_chars; truncate it deterministically.
+        omitted_total = total - 1
+        prefix = (
+            f"{_omission_notice_line(omitted_total, 1)}\n" if omitted_total > 0 else ""
+        )
+        latest = lines[-1]
+        if len(prefix) + 1 < max_chars:
+            avail = max_chars - len(prefix)
+            if len(latest) > avail:
+                latest = (latest[: avail - 3] + "...") if avail > 3 else latest[:avail]
+            return f"{prefix}{latest}"
+        text = f"{prefix}{latest}"
+        return (text[: max_chars - 3] + "...") if max_chars > 3 else text[:max_chars]
+
+    selected = list(reversed(selected_reversed))
+    omitted_total = total - len(selected)
+    if omitted_total > 0:
+        notice = _omission_notice_line(omitted_total, len(selected))
+        return "\n".join([notice, *selected])
+    return "\n".join(selected)
