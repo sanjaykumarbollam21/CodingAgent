@@ -126,6 +126,27 @@ def bind_expected_file_snapshot(
         _BOUND_EXPECTED_SNAPSHOT.reset(token)
 
 
+def is_protected_dotenv_name(name: str) -> bool:
+    """Return True if a path component is a protected .env or .env.* file."""
+    cleaned = name.strip().rstrip(". ").casefold()
+    return cleaned == ".env" or cleaned.startswith(".env.")
+
+
+def is_protected_dotenv_path(candidate: Path, resolved_workdir: Path, raw_path: str = "") -> bool:
+    """Return True if any workspace-relative component (or raw component) is a .env* name."""
+    try:
+        rel_parts = candidate.relative_to(resolved_workdir).parts
+        if any(is_protected_dotenv_name(part) for part in rel_parts):
+            return True
+    except ValueError:
+        pass
+    if raw_path:
+        raw_parts = [p for p in raw_path.strip().replace("\\", "/").split("/") if p]
+        if any(is_protected_dotenv_name(part) for part in raw_parts):
+            return True
+    return False
+
+
 def _is_reparse_link(path: Path) -> bool:
     """Return True if path is a symlink or a Windows NTFS junction."""
     if path.is_symlink():
@@ -170,7 +191,8 @@ def resolve_workspace_path(
     """Resolve and validate a path strictly within workdir.
 
     Rejects `..` traversal, Windows drive/UNC escapes, absolute paths outside
-    workdir, and symlinks/junctions pointing outside workdir.
+    workdir, symlinks/junctions pointing outside workdir, and protected `.env`
+    / `.env.*` paths.
     """
     if not isinstance(raw_path, str):
         raise PathSecurityError("Error: path must be a string.")
@@ -213,11 +235,20 @@ def resolve_workspace_path(
     if not rel_candidate.resolve(strict=False).is_relative_to(resolved_workdir):
         raise PathSecurityError(f"Error: {raw_path} is outside the workspace.")
 
+    if is_protected_dotenv_path(rel_candidate, resolved_workdir, raw_path):
+        raise PathSecurityError(
+            f"Error: access to .env files ({raw_path}) is restricted for security reasons."
+        )
+
     _walk_and_validate_ancestors(rel_candidate, resolved_workdir, raw_path)
 
     final_resolved = rel_candidate.resolve(strict=False)
     if not final_resolved.is_relative_to(resolved_workdir):
         raise PathSecurityError(f"Error: {raw_path} is outside the workspace.")
+    if is_protected_dotenv_path(final_resolved, resolved_workdir):
+        raise PathSecurityError(
+            f"Error: access to .env files ({raw_path}) is restricted for security reasons."
+        )
     return final_resolved
 
 
@@ -260,6 +291,14 @@ def _read_text_safely(
     max_file_bytes: int,
 ) -> str:
     """Validate target type/size/encoding and read UTF-8 text from an open descriptor."""
+    final_target = resolved.resolve(strict=False)
+    if is_protected_dotenv_path(resolved, resolved_workdir, display_path) or (
+        final_target.is_relative_to(resolved_workdir)
+        and is_protected_dotenv_path(final_target, resolved_workdir)
+    ):
+        raise PathSecurityError(
+            f"Error: access to .env files ({display_path}) is restricted for security reasons."
+        )
     if not resolved.exists():
         raise FileNotFoundError(f"Error: {display_path} does not exist.")
     if resolved.is_dir():
@@ -552,27 +591,33 @@ def _iter_safe_workspace_entries(
     resolved_workdir: Path,
     ignored_dirs: frozenset[str],
 ):
-    """Yield (kind, entry_path) inside search_root without following external symlinks."""
+    """Yield (kind, entry_path) inside search_root without following external symlinks or .env* paths."""
     for root_str, dirnames, filenames in os.walk(search_root, followlinks=False):
         root_path = Path(root_str)
         kept_dirs: list[str] = []
         for dname in sorted(dirnames):
-            if dname in ignored_dirs:
+            if dname in ignored_dirs or is_protected_dotenv_name(dname):
                 continue
             dpath = root_path / dname
             if _is_reparse_link(dpath):
                 target = dpath.resolve(strict=False)
                 if not target.is_relative_to(resolved_workdir):
                     continue
+                if is_protected_dotenv_path(target, resolved_workdir):
+                    continue
             kept_dirs.append(dname)
             yield "dir", dpath
         dirnames[:] = kept_dirs
 
         for fname in sorted(filenames):
+            if is_protected_dotenv_name(fname):
+                continue
             fpath = root_path / fname
             if _is_reparse_link(fpath):
                 target = fpath.resolve(strict=False)
                 if not target.is_relative_to(resolved_workdir):
+                    continue
+                if is_protected_dotenv_path(target, resolved_workdir):
                     continue
             yield "file", fpath
 

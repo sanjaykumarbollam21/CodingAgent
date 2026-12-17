@@ -13,6 +13,7 @@ from tools.filesystem import (
     PathSecurityError,
     _to_rel_posix,
     capture_file_snapshot_and_text,
+    is_protected_dotenv_name,
     resolve_workspace_path,
 )
 
@@ -57,14 +58,14 @@ def default_redact_text(text: str) -> str:
 
 
 def is_dotenv_path(rel_path: str, raw_path: str = "") -> bool:
-    """Return True if target basename is a dotenv file (case-insensitive)."""
+    """Return True if any path component is a protected .env or .env.* name (case-insensitive)."""
     for candidate in (rel_path, raw_path):
         cleaned = candidate.strip().replace("\\", "/")
         if not cleaned:
             continue
-        name = cleaned.rsplit("/", 1)[-1].lower()
-        if name.startswith(".env"):
-            return True
+        for part in cleaned.split("/"):
+            if part and is_protected_dotenv_name(part):
+                return True
     return False
 
 

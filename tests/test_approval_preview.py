@@ -187,17 +187,27 @@ def test_preview_security_redaction_dotenv_binary_oversized_truncation_and_trave
     assert "REAL_PASS_123" not in prev_sec
     assert "[REDACTED]" in prev_sec
 
-    # .env, .env.local, .ENV suppression
+    # .env, .env.local, .ENV blocked consistently at preview and execution without leaking contents
     for env_name in (".env", ".env.local", ".ENV"):
         snap_e, prev_e = build_approval_preview(
             workdir,
             {"name": "write_file", "args": {"file_path": env_name, "text": "NEW_SECRET=DO_NOT_SHOW\n"}},
         )
-        assert snap_e.status == "existing"
+        assert snap_e.status == "blocked"
         assert prev_e is not None
-        assert "suppressed" in prev_e.lower()
+        assert "BLOCKED" in prev_e
+        assert "REPLACE" not in prev_e
+        assert "restricted" in prev_e.lower()
         assert "DO_NOT_SHOW" not in prev_e
         assert "SECRET" not in prev_e
+
+        snap_edit, prev_edit = build_approval_preview(
+            workdir,
+            {"name": "edit_file", "args": {"file_path": env_name, "old_text": "a", "new_text": "b"}},
+        )
+        assert snap_edit.status == "blocked"
+        assert prev_edit is not None and "BLOCKED" in prev_edit
+        assert "SECRET" not in prev_edit
 
     # Binary & oversized fallbacks
     snap_bin, prev_bin = build_approval_preview(
@@ -780,5 +790,48 @@ def test_clear_removes_active_pending_approvals_without_affecting_other_thread(
         assert "__interrupt__" not in resumed_b
         assert (workdir / "b.txt").read_text(encoding="utf-8") == "from B"
         assert not (workdir / "a.txt").exists()
+    finally:
+        os.chdir(orig_cwd)
+
+
+def test_dotenv_preview_and_graph_execution_fail_closed(
+    tmp_path: Path, monkeypatch
+) -> None:
+    orig_cwd = Path.cwd()
+    try:
+        agent, workdir, _ = _setup_agent(
+            tmp_path,
+            monkeypatch,
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "write_file",
+                            "args": {"file_path": ".env.local", "text": "NEW_SECRET=1\n"},
+                            "id": "env_w1",
+                        }
+                    ],
+                ),
+                AIMessage(content="Protected .env.local remained untouched."),
+            ],
+        )
+        dotenv_path = workdir / ".env.local"
+        dotenv_path.write_text("KEEP_SECRET=ORIGINAL_999\n", encoding="utf-8")
+
+        cfg: RunnableConfig = {"configurable": {"thread_id": "dotenv-blocked-graph"}}
+        paused = agent.claude_code.invoke({"messages": [HumanMessage(content="edit env")]}, cfg)
+        assert "__interrupt__" in paused
+        preview = paused["__interrupt__"][0].value[0]["preview"]
+        assert "BLOCKED" in preview
+        assert "REPLACE" not in preview
+        assert "ORIGINAL_999" not in preview
+
+        resumed = agent.claude_code.invoke(Command(resume=["yes"]), cfg)
+        assert dotenv_path.read_text(encoding="utf-8") == "KEEP_SECRET=ORIGINAL_999\n"
+        tmsgs = [m for m in resumed["messages"] if isinstance(m, ToolMessage)]
+        assert len(tmsgs) == 1 and tmsgs[0].tool_call_id == "env_w1"
+        assert tmsgs[0].status == "error"
+        assert "restricted" in str(tmsgs[0].content).lower()
     finally:
         os.chdir(orig_cwd)

@@ -495,3 +495,170 @@ def test_glob_search_enforces_max_glob_results_cap_and_invalid_values(tmp_path: 
     assert f"truncated at {MAX_GLOB_RESULTS}" in lines[-1]
 
     assert tools["glob_search"].invoke({"pattern": "*.py", "max_results": 0}).startswith("Error:")
+
+
+def test_dotenv_files_blocked_across_read_grep_glob_and_symlinks(
+    tmp_path: Path, monkeypatch
+) -> None:
+    workdir = tmp_path / "ws"
+    (workdir / "nested" / "deep").mkdir(parents=True)
+    (workdir / ".env_dir").mkdir()
+
+    secret_token = "DO_NOT_EXPOSE_DOTENV_SECRET_12345"
+    env_variants = [
+        workdir / ".env",
+        workdir / ".env.local",
+        workdir / ".env.development",
+        workdir / ".env.production",
+        workdir / ".env.test",
+        workdir / ".env.staging",
+        workdir / ".ENV",
+        workdir / ".Env.Local",
+        workdir / "nested" / ".env",
+        workdir / "nested" / "deep" / ".env.production",
+    ]
+    for p in env_variants:
+        p.write_text(f"API_SECRET={secret_token}\n", encoding="utf-8")
+
+    # Ordinary files (including .environment, .env_dir, .envrc, and source files) remain accessible
+    (workdir / ".environment").write_text("ORDINARY_ENV_MARKER = 'env_ok'\n", encoding="utf-8")
+    (workdir / ".env_dir" / "inside.txt").write_text("ORDINARY_ENVDIR_MARKER = 'dir_ok'\n", encoding="utf-8")
+    (workdir / ".envrc").write_text("ORDINARY_ENVRC_MARKER = 'rc_ok'\n", encoding="utf-8")
+    (workdir / "nested" / ".environment").write_text("NESTED_ENVIRONMENT_OK = True\n", encoding="utf-8")
+    (workdir / "config.py").write_text(
+        "# Load settings from environment variables\nAPP_MODE = 'dev'\n",
+        encoding="utf-8",
+    )
+    (workdir / "nested" / "env_helper.py").write_text(
+        "def get_env_name():\n    return 'production'\n",
+        encoding="utf-8",
+    )
+
+    tools = _tool_map(workdir)
+
+    # Direct, relative, trailing-dot, nested, and case-variant read_file attempts blocked
+    for bad_path in (
+        ".env",
+        "./.env",
+        ".env.",
+        ".env.local",
+        ".env.development",
+        ".env.production",
+        ".env.test",
+        ".env.staging",
+        ".ENV",
+        ".Env.Local",
+        "nested/.env",
+        "nested\\.env",
+        "nested/deep/.env.production",
+    ):
+        res = tools["read_file"].invoke({"file_path": bad_path})
+        assert res.startswith("Error:"), f"Expected rejection for {bad_path}"
+        assert secret_token not in res
+        assert "restricted" in res.lower()
+
+    # Protected writes and edits rejected cleanly without altering existing files or disclosing secrets
+    orig_env_content = (workdir / ".env").read_text(encoding="utf-8")
+    orig_local_content = (workdir / ".env.local").read_text(encoding="utf-8")
+    for target_env in (".env", ".env.local"):
+        w_res = tools["write_file"].invoke({"file_path": target_env, "text": "OVERWRITE=1\n"})
+        assert w_res.startswith("Error:") and "restricted" in w_res.lower()
+        assert secret_token not in w_res
+        e_res = tools["edit_file"].invoke(
+            {"file_path": target_env, "old_text": "API_SECRET", "new_text": "X"}
+        )
+        assert e_res.startswith("Error:") and "restricted" in e_res.lower()
+        assert secret_token not in e_res
+
+    assert (workdir / ".env").read_text(encoding="utf-8") == orig_env_content
+    assert (workdir / ".env.local").read_text(encoding="utf-8") == orig_local_content
+
+    # Shared boundary resolve_workspace_path rejects direct .env* access
+    with pytest.raises(PathSecurityError):
+        resolve_workspace_path(workdir, ".env.local")
+
+    # Internal symlink pointing to .env must also be blocked across read, grep, and glob
+    link_to_env = workdir / "alias_config.txt"
+    symlink_marker = "SYMLINK_PLACEHOLDER_ONLY"
+    try:
+        os.symlink(workdir / ".env", link_to_env)
+    except OSError:
+        link_to_env.write_text(symlink_marker, encoding="utf-8")
+        orig_is_sym = Path.is_symlink
+        orig_resolve = Path.resolve
+        orig_readlink = os.readlink
+        monkeypatch.setattr(
+            Path,
+            "is_symlink",
+            lambda s: True if s.name == "alias_config.txt" else orig_is_sym(s),
+        )
+        monkeypatch.setattr(
+            Path,
+            "resolve",
+            lambda s, strict=False: (workdir / ".env").resolve()
+            if s.name == "alias_config.txt"
+            else orig_resolve(s, strict=strict),
+        )
+        monkeypatch.setattr(
+            os,
+            "readlink",
+            lambda p, *a, **kw: str(workdir / ".env")
+            if Path(p).name == "alias_config.txt"
+            else orig_readlink(p, *a, **kw),
+        )
+
+    sym_res = tools["read_file"].invoke({"file_path": "alias_config.txt"})
+    assert sym_res.startswith("Error:") and secret_token not in sym_res
+    assert tools["grep_search"].invoke({"pattern": symlink_marker}) == "No matches found."
+    assert tools["glob_search"].invoke({"pattern": "alias_config.txt"}) == "No files found."
+
+    # grep_search against root, nested dirs, direct .env path, and include='.env*' cannot expose contents
+    for mode in ("content", "files_with_matches", "count"):
+        g_all = tools["grep_search"].invoke({"pattern": secret_token, "output_mode": mode})
+        assert g_all == "No matches found."
+        assert secret_token not in g_all
+
+    g_nested = tools["grep_search"].invoke({"pattern": "API_SECRET", "path": "nested"})
+    assert g_nested == "No matches found."
+
+    g_inc = tools["grep_search"].invoke({"pattern": ".*", "include": ".env*"})
+    assert secret_token not in g_inc
+    assert "API_SECRET" not in g_inc
+    assert tools["grep_search"].invoke({"pattern": ".*", "include": ".env.*"}) == "No matches found."
+
+    g_direct = tools["grep_search"].invoke({"pattern": "API_SECRET", "path": ".env"})
+    assert g_direct.startswith("Error:") and secret_token not in g_direct
+
+    # glob_search does not expose .env or .env.*, while ordinary .environment/.envrc remain visible
+    assert tools["glob_search"].invoke({"pattern": "**/.env.*"}) == "No files found."
+    assert tools["glob_search"].invoke({"pattern": ".env"}) == "No files found."
+    glob_env_prefix = tools["glob_search"].invoke({"pattern": "**/.env*"})
+    assert ".env\n" not in glob_env_prefix and ".env.local" not in glob_env_prefix
+    assert ".environment" in glob_env_prefix
+
+    # Ordinary dot-prefixed and source files remain fully readable, grep-searchable, and glob-searchable
+    assert "ORDINARY_ENV_MARKER" in tools["read_file"].invoke({"file_path": ".environment"})
+    assert "ORDINARY_ENVDIR_MARKER" in tools["read_file"].invoke({"file_path": ".env_dir/inside.txt"})
+    assert "ORDINARY_ENVRC_MARKER" in tools["read_file"].invoke({"file_path": ".envrc"})
+    assert "NESTED_ENVIRONMENT_OK" in tools["read_file"].invoke({"file_path": "nested/.environment"})
+    assert "APP_MODE = 'dev'" in tools["read_file"].invoke({"file_path": "config.py"})
+    assert "get_env_name" in tools["read_file"].invoke({"file_path": "nested/env_helper.py"})
+    assert ".environment:1:ORDINARY_ENV_MARKER" in tools["grep_search"].invoke({"pattern": "ORDINARY_ENV_MARKER"})
+    assert ".env_dir/inside.txt:1:ORDINARY_ENVDIR_MARKER" in tools["grep_search"].invoke({"pattern": "ORDINARY_ENVDIR_MARKER"})
+    assert ".envrc:1:ORDINARY_ENVRC_MARKER" in tools["grep_search"].invoke({"pattern": "ORDINARY_ENVRC_MARKER"})
+    assert "nested/.environment" in tools["glob_search"].invoke({"pattern": "**/.environment"})
+    normal_grep = tools["grep_search"].invoke({"pattern": "APP_MODE"})
+    assert "config.py:2:APP_MODE = 'dev'" in normal_grep
+
+    # Error classifier recognizes blocked .env errors as non-recoverable path_security
+    from agent.errors import classify_tool_output
+
+    for op_name, out_text in (
+        ("read_file", tools["read_file"].invoke({"file_path": ".env"})),
+        ("write_file", tools["write_file"].invoke({"file_path": ".env", "text": "x"})),
+        ("edit_file", tools["edit_file"].invoke({"file_path": ".env.local", "old_text": "a", "new_text": "b"})),
+    ):
+        classified = classify_tool_output(out_text, tool_name=op_name)
+        assert classified is not None
+        assert classified.category == "path_security"
+        assert classified.is_recoverable is False

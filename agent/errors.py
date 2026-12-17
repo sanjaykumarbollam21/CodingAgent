@@ -202,6 +202,7 @@ def _classify_message_text(
         or "junction" in lowered
         or "unc path" in lowered
         or "nul byte" in lowered
+        or "access to .env files" in lowered
     ):
         return "path_security"
 
