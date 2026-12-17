@@ -13,7 +13,6 @@ from collections.abc import Mapping
 from typing import Any, NotRequired
 
 from langchain.chat_models import init_chat_model
-from langchain.tools import tool
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_tavily import TavilySearch
@@ -35,6 +34,11 @@ from agent.permissions import (
     permission_key,
 )
 from config import load_config
+from memory.store import (
+    create_save_memory_tool,
+    load_memory_notes,
+    load_project_instructions,
+)
 from setup_workspace import initialize_workspace
 from tools.filesystem import create_filesystem_tools
 from tools.terminal import create_terminal_tool
@@ -78,13 +82,14 @@ def needs_asking(call: Mapping[str, Any], *, thread_id: str | None = None) -> bo
 CLAUDE_MD = WORKDIR / "CLAUDE.md"
 MEMORY_MD = WORKDIR / "MEMORY.md"
 
-@tool
-def save_memory(note: str) -> str:
-    """Save one short note to remember in future conversations,
-    like a preference or a correction from the user."""
-    with MEMORY_MD.open("a", encoding="utf-8") as f:
-        f.write(f"- {note.strip()}\n")
-    return "Saved 1 memory."
+save_memory = create_save_memory_tool(
+    WORKDIR,
+    known_secrets=(
+        CONFIG.google_api_key,
+        CONFIG.tavily_api_key,
+        CONFIG.assemblyai_api_key,
+    ),
+)
 
 TOOLS.append(save_memory)
 
@@ -111,8 +116,8 @@ def resolve_language(value: str) -> str | None:
 def system_prompt() -> SystemMessage:
     """Our rules, plus CLAUDE.md and MEMORY.md.
     Read again before every LLM call."""
-    rules = CLAUDE_MD.read_text(encoding="utf-8") if CLAUDE_MD.exists() else "No rules yet."
-    notes = MEMORY_MD.read_text(encoding="utf-8") if MEMORY_MD.exists() else "No notes yet."
+    rules = load_project_instructions(WORKDIR)
+    notes = load_memory_notes(WORKDIR)
     lang_info = SUPPORTED_LANGUAGES[CURRENT_LANGUAGE]
     if CURRENT_LANGUAGE == "en":
         lang_rule = "- Always respond to the user in English, even if earlier messages used another language."
