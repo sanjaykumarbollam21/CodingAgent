@@ -28,6 +28,11 @@ from agent.permissions import (
     parse_resume_decisions,
     permission_key,
 )
+from agent.planning import (
+    PLANNING_TOOL_NAMES,
+    create_planning_tools,
+    format_task_plan,
+)
 from agent.prompts import build_system_prompt
 from config import load_config
 from memory.store import create_save_memory_tool
@@ -60,6 +65,7 @@ read_file, write_file, glob_search, grep_search, edit_file = create_filesystem_t
     WORKDIR
 )
 project_overview, python_outline = create_analysis_tools(WORKDIR)
+create_plan, update_plan_step, get_plan, clear_plan = create_planning_tools()
 
 os.chdir(WORKDIR)
 shell = create_terminal_tool(WORKDIR)
@@ -78,6 +84,10 @@ TOOLS = [
     edit_file,
     project_overview,
     python_outline,
+    create_plan,
+    update_plan_step,
+    get_plan,
+    clear_plan,
     shell,
 ]
 if web_search is not None:
@@ -108,17 +118,19 @@ CURRENT_LANGUAGE = "en"
 DEFAULT_RECURSION_LIMIT = 25
 
 
-def system_prompt() -> SystemMessage:
-    """Our rules, plus CLAUDE.md and MEMORY.md.
+def system_prompt(task_plan: Mapping[str, Any] | None = None) -> SystemMessage:
+    """Our rules, plus CLAUDE.md, MEMORY.md, and the active thread's task plan.
     Read again before every LLM call."""
     return build_system_prompt(
         WORKDIR,
         current_language=CURRENT_LANGUAGE,
         supported_languages=SUPPORTED_LANGUAGES,
+        task_plan=task_plan,
     )
 
 class AgentState(MessagesState):
     denied_call_ids: NotRequired[list[str]]
+    task_plan: NotRequired[dict[str, Any] | None]
 
 
 TOOL_NODE = ToolNode(TOOLS, handle_tool_errors=True)
@@ -129,28 +141,74 @@ def llm(state: AgentState):
     and asks for a tool or replies."""
     model_with_tools = model.bind_tools(TOOLS)
     return {"messages": [model_with_tools.invoke(
-        [system_prompt()] + state["messages"])]}
+        [system_prompt(task_plan=state.get("task_plan"))] + state["messages"])]}
 
 
-def tools(state: AgentState):
-    """Run approved and safe tool calls, preserving original order with any denials."""
+def _collect_tool_node_outputs(
+    exec_result: Any,
+    executed_by_id: dict[str, ToolMessage],
+    state_updates: dict[str, Any],
+) -> None:
+    """Normalize dict or Command/list results returned by ToolNode.invoke."""
+    items = exec_result if isinstance(exec_result, list) else [exec_result]
+    for item in items:
+        if isinstance(item, Command):
+            update = item.update if isinstance(item.update, Mapping) else {}
+        elif isinstance(item, Mapping):
+            update = item
+        else:
+            continue
+
+        for msg in update.get("messages", ()):
+            if isinstance(msg, ToolMessage):
+                executed_by_id[str(msg.tool_call_id)] = msg
+        for key, value in update.items():
+            if key != "messages":
+                state_updates[key] = value
+
+
+def tools(state: AgentState, config: RunnableConfig):
+    """Run approved and safe tool calls, preserving original order and state updates."""
     last_msg = state["messages"][-1]
     if not isinstance(last_msg, AIMessage):
         return {"messages": [], "denied_call_ids": []}
 
     denied_ids = set(state.get("denied_call_ids") or [])
-    if not denied_ids:
-        result = TOOL_NODE.invoke({"messages": [last_msg]})
-        return {"messages": result["messages"], "denied_call_ids": []}
-
     allowed_calls = [c for c in last_msg.tool_calls if str(c["id"]) not in denied_ids]
+
     executed_by_id: dict[str, ToolMessage] = {}
+    state_updates: dict[str, Any] = {}
+    working_state: dict[str, Any] = dict(state)
+
     if allowed_calls:
-        filtered_ai = AIMessage(content=last_msg.content, tool_calls=allowed_calls)
-        exec_result = TOOL_NODE.invoke({"messages": [filtered_ai]})
-        for msg in exec_result["messages"]:
-            if isinstance(msg, ToolMessage):
-                executed_by_id[str(msg.tool_call_id)] = msg
+        planning_calls = [c for c in allowed_calls if c["name"] in PLANNING_TOOL_NAMES]
+        if len(planning_calls) <= 1:
+            filtered_ai = AIMessage(content=last_msg.content, tool_calls=allowed_calls)
+            exec_result = TOOL_NODE.invoke({**working_state, "messages": [filtered_ai]}, config)
+            _collect_tool_node_outputs(exec_result, executed_by_id, state_updates)
+        else:
+            other_calls = [c for c in allowed_calls if c["name"] not in PLANNING_TOOL_NAMES]
+            if other_calls:
+                other_ai = AIMessage(content=last_msg.content, tool_calls=other_calls)
+                exec_result = TOOL_NODE.invoke({**working_state, "messages": [other_ai]}, config)
+                _collect_tool_node_outputs(exec_result, executed_by_id, state_updates)
+                working_state.update(state_updates)
+
+            for pcall in planning_calls:
+                single_ai = AIMessage(content=last_msg.content, tool_calls=[pcall])
+                step_updates: dict[str, Any] = {}
+                exec_result = TOOL_NODE.invoke({**working_state, "messages": [single_ai]}, config)
+                _collect_tool_node_outputs(exec_result, executed_by_id, step_updates)
+                state_updates.update(step_updates)
+                working_state.update(step_updates)
+
+    if not denied_ids:
+        ordered_messages = [
+            executed_by_id[str(call["id"])]
+            for call in last_msg.tool_calls
+            if str(call["id"]) in executed_by_id
+        ]
+        return {"messages": ordered_messages, "denied_call_ids": [], **state_updates}
 
     ordered_messages: list[ToolMessage] = []
     for call in last_msg.tool_calls:
@@ -168,7 +226,7 @@ def tools(state: AgentState):
         elif cid in executed_by_id:
             ordered_messages.append(executed_by_id[cid])
 
-    return {"messages": ordered_messages, "denied_call_ids": []}
+    return {"messages": ordered_messages, "denied_call_ids": [], **state_updates}
 
 
 def route(state: AgentState, config: RunnableConfig):
@@ -436,8 +494,9 @@ def show_help() -> None:
     console.print(
         Panel(
             "[bold]/help[/]            Show this command list\n"
+            "[bold]/plan[/]            Show the active task plan for the current thread\n"
             "[bold]/status[/]          Show current model, workspace, thread, language, and modes\n"
-            "[bold]/clear[/]           Clear the active conversation thread (keeps workspace & MEMORY.md)\n"
+            "[bold]/clear[/]           Clear the active conversation thread and task plan (keeps workspace & MEMORY.md)\n"
             "[bold]/voice[/]           Record from microphone and transcribe via AssemblyAI\n"
             "[bold]/lang \\[en|te|hi][/] Switch language (English, Telugu, Hindi)\n"
             "[bold]/tts[/]             Toggle spoken responses on/off\n"
@@ -445,6 +504,31 @@ def show_help() -> None:
             title="Commands",
         )
     )
+
+
+def get_thread_plan(config: RunnableConfig) -> dict[str, Any] | None:
+    """Read the active thread's task_plan from graph state/checkpointer without invoking the LLM."""
+    try:
+        snapshot = claude_code.get_state(config)
+        if isinstance(snapshot.values, Mapping):
+            plan = snapshot.values.get("task_plan")
+            return dict(plan) if isinstance(plan, Mapping) else None
+    except Exception:
+        pass
+    try:
+        tup = checkpointer.get_tuple(config)
+        if tup and isinstance(tup.checkpoint, dict):
+            plan = tup.checkpoint.get("channel_values", {}).get("task_plan")
+            return dict(plan) if isinstance(plan, Mapping) else None
+    except Exception:
+        pass
+    return None
+
+
+def show_plan(config: RunnableConfig) -> None:
+    """Display the active thread's task plan locally."""
+    plan = get_thread_plan(config)
+    console.print(Panel(escape(format_task_plan(plan)), title="Task Plan"))
 
 
 def show_status(
@@ -582,6 +666,9 @@ def chat(
                 break
             if cmd == "/help":
                 show_help()
+                continue
+            if cmd == "/plan":
+                show_plan(config)
                 continue
             if cmd == "/status":
                 show_status(
