@@ -11,7 +11,10 @@ from typing import Literal
 from langchain.tools import tool
 
 DEFAULT_MAX_FILE_BYTES = 512 * 1024
+DEFAULT_MAX_GLOB_RESULTS = 200
+MAX_GLOB_RESULTS = 1000
 DEFAULT_MAX_GREP_RESULTS = 200
+DEFAULT_MAX_READ_LINES = 400
 DEFAULT_IGNORED_DIRS: frozenset[str] = frozenset(
     {
         ".git",
@@ -272,21 +275,81 @@ def create_filesystem_tools(
     workdir: Path,
     *,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    max_glob_results: int = DEFAULT_MAX_GLOB_RESULTS,
     max_grep_results: int = DEFAULT_MAX_GREP_RESULTS,
+    max_read_lines: int = DEFAULT_MAX_READ_LINES,
     ignored_dirs: frozenset[str] = DEFAULT_IGNORED_DIRS,
 ) -> list:
     """Create workspace-scoped filesystem and search tools rooted at workdir."""
     resolved_workdir = workdir.resolve()
 
     @tool
-    def read_file(file_path: str) -> str:
-        """Read a UTF-8 text file inside the workspace."""
+    def read_file(
+        file_path: str,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        line_numbers: bool = False,
+    ) -> str:
+        """Read a UTF-8 text file inside the workspace, optionally by 1-based line range."""
+        if start_line is not None and (isinstance(start_line, bool) or not isinstance(start_line, int) or start_line < 1):
+            return "Error: start_line must be an integer >= 1."
+        if end_line is not None and (isinstance(end_line, bool) or not isinstance(end_line, int) or end_line < 1):
+            return "Error: end_line must be an integer >= 1."
+        if start_line is not None and end_line is not None and end_line < start_line:
+            return f"Error: end_line ({end_line}) must be >= start_line ({start_line})."
+
         try:
             resolved = resolve_workspace_path(resolved_workdir, file_path)
-            return _read_text_safely(resolved, file_path, resolved_workdir, max_file_bytes)
+            content = _read_text_safely(resolved, file_path, resolved_workdir, max_file_bytes)
         except (PathSecurityError, FileNotFoundError, IsADirectoryError, ValueError, OSError) as exc:
             msg = str(exc)
             return msg if msg.startswith("Error:") else f"Error: {msg}"
+
+        if start_line is None and end_line is None and not line_numbers:
+            return content
+
+        lines = content.splitlines()
+        total_lines = len(lines)
+        if total_lines == 0:
+            return "(empty file; 0 lines)"
+
+        eff_start = start_line if start_line is not None else 1
+        if eff_start > total_lines:
+            return (
+                f"Error: start_line ({eff_start}) exceeds file length "
+                f"({total_lines} line{'s' if total_lines != 1 else ''})."
+            )
+
+        requested_end = end_line if end_line is not None else total_lines
+        clamped_end = min(requested_end, total_lines)
+
+        truncated_by_cap = False
+        if (clamped_end - eff_start + 1) > max_read_lines:
+            clamped_end = eff_start + max_read_lines - 1
+            truncated_by_cap = True
+
+        selected = lines[eff_start - 1 : clamped_end]
+        if line_numbers:
+            body = "\n".join(
+                f"{lineno}: {line}"
+                for lineno, line in enumerate(selected, start=eff_start)
+            )
+        else:
+            body = "\n".join(selected)
+
+        notes: list[str] = []
+        if end_line is not None and end_line > total_lines:
+            notes.append(
+                f"[Showing lines {eff_start}-{clamped_end} of {total_lines}; "
+                f"requested end_line {end_line} exceeded file length.]"
+            )
+        if truncated_by_cap:
+            notes.append(
+                f"[Output capped at {max_read_lines} lines (showing {eff_start}-{clamped_end} "
+                f"of {total_lines}); use start_line/end_line to read remaining lines.]"
+            )
+
+        return f"{body}\n" + "\n".join(notes) if notes else body
 
     @tool
     def write_file(file_path: str, text: str, append: bool = False) -> str:
@@ -353,10 +416,20 @@ def create_filesystem_tools(
             return msg if msg.startswith("Error:") else f"Error: {msg}"
 
     @tool
-    def glob_search(pattern: str, path: str = "/") -> str:
+    def glob_search(
+        pattern: str,
+        path: str = "/",
+        max_results: int | None = None,
+    ) -> str:
         """Search files and folders inside the workspace using a glob pattern."""
         if not pattern or not pattern.strip():
             return "Error: pattern must not be empty."
+        effective_max = max_glob_results if max_results is None else max_results
+        if isinstance(effective_max, bool) or not isinstance(effective_max, int) or effective_max < 1:
+            return "Error: max_results must be a positive integer."
+
+        effective_max = min(effective_max, MAX_GLOB_RESULTS)
+        scan_limit = max(effective_max * 10, 2000)
         try:
             search_root = resolve_workspace_path(resolved_workdir, path, allow_root=True)
             if not search_root.exists():
@@ -365,14 +438,26 @@ def create_filesystem_tools(
                 return f"Error: search path {path} is not a directory."
 
             matches: list[str] = []
+            scan_capped = False
             for _kind, entry in _iter_safe_workspace_entries(search_root, resolved_workdir, ignored_dirs):
                 rel_from_search = entry.relative_to(search_root).as_posix()
                 if _glob_matches(rel_from_search, pattern):
                     matches.append(_to_rel_posix(entry, resolved_workdir))
+                    if len(matches) >= scan_limit:
+                        scan_capped = True
+                        break
 
             if not matches:
                 return "No files found."
-            return "\n".join(sorted(matches))
+
+            sorted_matches = sorted(matches)
+            truncated = scan_capped or len(sorted_matches) > effective_max
+            visible = sorted_matches[:effective_max]
+            if truncated:
+                visible.append(
+                    f"... (results truncated at {effective_max}; refine pattern or path to see more)"
+                )
+            return "\n".join(visible)
         except (PathSecurityError, OSError) as exc:
             msg = str(exc)
             return msg if msg.startswith("Error:") else f"Error: {msg}"

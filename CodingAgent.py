@@ -28,13 +28,11 @@ from agent.permissions import (
     parse_resume_decisions,
     permission_key,
 )
+from agent.prompts import build_system_prompt
 from config import load_config
-from memory.store import (
-    create_save_memory_tool,
-    load_memory_notes,
-    load_project_instructions,
-)
+from memory.store import create_save_memory_tool
 from setup_workspace import initialize_workspace
+from tools.analysis import create_analysis_tools
 from tools.filesystem import create_filesystem_tools
 from tools.terminal import create_terminal_tool
 from voice.audio import (
@@ -61,6 +59,7 @@ initialize_workspace(WORKDIR)
 read_file, write_file, glob_search, grep_search, edit_file = create_filesystem_tools(
     WORKDIR
 )
+project_overview, python_outline = create_analysis_tools(WORKDIR)
 
 os.chdir(WORKDIR)
 shell = create_terminal_tool(WORKDIR)
@@ -71,8 +70,16 @@ web_search = (
     else None
 )
 
-TOOLS = [read_file, write_file, glob_search,
-    grep_search, edit_file, shell]
+TOOLS = [
+    read_file,
+    write_file,
+    glob_search,
+    grep_search,
+    edit_file,
+    project_overview,
+    python_outline,
+    shell,
+]
 if web_search is not None:
     TOOLS.append(web_search)
 
@@ -104,30 +111,11 @@ DEFAULT_RECURSION_LIMIT = 25
 def system_prompt() -> SystemMessage:
     """Our rules, plus CLAUDE.md and MEMORY.md.
     Read again before every LLM call."""
-    rules = load_project_instructions(WORKDIR)
-    notes = load_memory_notes(WORKDIR)
-    lang_info = SUPPORTED_LANGUAGES[CURRENT_LANGUAGE]
-    if CURRENT_LANGUAGE == "en":
-        lang_rule = "- Always respond to the user in English, even if earlier messages used another language."
-    else:
-        lang_rule = (
-            f"- IMPORTANT: Always respond to the user in {lang_info['name']} ({lang_info['native']}) "
-            f"using natural {lang_info['name']} script, even if earlier messages in the conversation "
-            "used a different language. Keep file paths, code, symbol names, and terminal commands unchanged."
-        )
-    return SystemMessage(content=f"""You are a coding agent like Claude Code. You work in {WORKDIR}.
-
-Rules:
-- glob_search and grep_search return workspace-relative paths without a leading "/". Use those relative paths directly with file tools.
-- When the user tells you a preference or corrects you, save it with save_memory.
-- Don't save what is already in the code or in CLAUDE.md.
-{lang_rule}
-
-Project rules from CLAUDE.md:
-{rules}
-
-Your notes from MEMORY.md:
-{notes}""")
+    return build_system_prompt(
+        WORKDIR,
+        current_language=CURRENT_LANGUAGE,
+        supported_languages=SUPPORTED_LANGUAGES,
+    )
 
 class AgentState(MessagesState):
     denied_call_ids: NotRequired[list[str]]

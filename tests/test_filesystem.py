@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from tools.filesystem import PathSecurityError, create_filesystem_tools, resolve_workspace_path
+from tools.filesystem import MAX_GLOB_RESULTS, PathSecurityError, create_filesystem_tools, resolve_workspace_path
 
 
 def _tool_map(workdir: Path, **kwargs):
@@ -406,3 +406,92 @@ def test_coding_agent_registers_and_invokes_new_filesystem_tools(
         assert CodingAgent.read_file.invoke({"file_path": "../secret.txt"}).startswith("Error:")
     finally:
         os.chdir(orig_cwd)
+
+
+def test_read_file_line_ranges_line_numbers_and_bounds(tmp_path: Path) -> None:
+    workdir = tmp_path / "ws"
+    workdir.mkdir()
+    (workdir / "multi.py").write_text("line1\nline2\nline3\nline4\nline5\n", encoding="utf-8")
+    (workdir / "empty.py").write_text("", encoding="utf-8")
+    tools = _tool_map(workdir, max_read_lines=3)
+
+    # Default read preserves exact existing behavior
+    assert tools["read_file"].invoke({"file_path": "multi.py"}) == "line1\nline2\nline3\nline4\nline5\n"
+
+    # Line range without line numbers
+    assert (
+        tools["read_file"].invoke({"file_path": "multi.py", "start_line": 2, "end_line": 4})
+        == "line2\nline3\nline4"
+    )
+
+    # Line range with 1-based line numbers
+    assert (
+        tools["read_file"].invoke(
+            {"file_path": "multi.py", "start_line": 2, "end_line": 3, "line_numbers": True}
+        )
+        == "2: line2\n3: line3"
+    )
+
+    # Clamped end_line exceeding file length includes informative notice
+    clamped = tools["read_file"].invoke(
+        {"file_path": "multi.py", "start_line": 4, "end_line": 99, "line_numbers": True}
+    )
+    assert "4: line4\n5: line5" in clamped
+    assert "exceeded file length" in clamped
+
+    # Output cap when reading whole file with line_numbers=True
+    capped = tools["read_file"].invoke({"file_path": "multi.py", "line_numbers": True})
+    assert "1: line1\n2: line2\n3: line3" in capped
+    assert "4: line4" not in capped
+    assert "Output capped at 3 lines" in capped
+
+    # Invalid ranges and out-of-range start_line
+    assert tools["read_file"].invoke({"file_path": "multi.py", "start_line": 0}).startswith("Error:")
+    assert tools["read_file"].invoke({"file_path": "multi.py", "end_line": 0}).startswith("Error:")
+    assert tools["read_file"].invoke(
+        {"file_path": "multi.py", "start_line": 4, "end_line": 2}
+    ).startswith("Error:")
+    assert tools["read_file"].invoke({"file_path": "multi.py", "start_line": 10}).startswith("Error:")
+
+    # Empty file with range/line_numbers
+    assert "empty file" in tools["read_file"].invoke(
+        {"file_path": "empty.py", "start_line": 1, "end_line": 5}
+    ).lower()
+
+
+def test_glob_search_max_results_deterministic_order_and_truncation(tmp_path: Path) -> None:
+    workdir = tmp_path / "ws"
+    workdir.mkdir()
+    for idx in range(6):
+        (workdir / f"file_{idx:02d}.py").write_text(f"x = {idx}\n", encoding="utf-8")
+
+    tools = _tool_map(workdir)
+
+    bounded = tools["glob_search"].invoke({"pattern": "*.py", "max_results": 3})
+    lines = bounded.splitlines()
+    assert lines[:3] == ["file_00.py", "file_01.py", "file_02.py"]
+    assert "truncated at 3" in lines[3]
+
+    exact = tools["glob_search"].invoke({"pattern": "*.py", "max_results": 6})
+    assert exact.splitlines() == [f"file_{i:02d}.py" for i in range(6)]
+
+
+def test_glob_search_enforces_max_glob_results_cap_and_invalid_values(tmp_path: Path) -> None:
+    workdir = tmp_path / "ws"
+    workdir.mkdir()
+    total_files = MAX_GLOB_RESULTS + 15
+    for idx in range(total_files):
+        (workdir / f"item_{idx:04d}.py").write_text("", encoding="utf-8")
+
+    tools = _tool_map(workdir)
+
+    assert tools["glob_search"].invoke({"pattern": "*.py", "max_results": 0}).startswith("Error:")
+    assert tools["glob_search"].invoke({"pattern": "*.py", "max_results": -5}).startswith("Error:")
+
+    capped = tools["glob_search"].invoke({"pattern": "*.py", "max_results": 50000})
+    lines = capped.splitlines()
+    assert len(lines) == MAX_GLOB_RESULTS + 1
+    assert lines[:MAX_GLOB_RESULTS] == [f"item_{idx:04d}.py" for idx in range(MAX_GLOB_RESULTS)]
+    assert f"truncated at {MAX_GLOB_RESULTS}" in lines[-1]
+
+    assert tools["glob_search"].invoke({"pattern": "*.py", "max_results": 0}).startswith("Error:")
