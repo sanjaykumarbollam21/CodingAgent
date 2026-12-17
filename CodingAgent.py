@@ -1,13 +1,7 @@
-import ctypes
 import os
-import tempfile
+import re
 from pathlib import Path
 import assemblyai as aai
-from gtts import gTTS
-import numpy as np
-import pyttsx3
-import sounddevice as sd
-import soundfile as sf
 
 from collections.abc import Mapping
 from typing import Any, NotRequired
@@ -17,6 +11,7 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, Tool
 from langchain_core.runnables import RunnableConfig
 from langchain_tavily import TavilySearch
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.errors import GraphRecursionError
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
 from langgraph.types import Command, interrupt
@@ -42,6 +37,15 @@ from memory.store import (
 from setup_workspace import initialize_workspace
 from tools.filesystem import create_filesystem_tools
 from tools.terminal import create_terminal_tool
+from voice.audio import (
+    LANGUAGE_ALIASES,
+    SUPPORTED_LANGUAGES,
+    cleanup_temp_audio,
+    record_voice as _record_voice_impl,
+    resolve_language,
+    speak as _speak_impl,
+    speech_to_text,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG = load_config(BASE_DIR)
@@ -93,24 +97,8 @@ save_memory = create_save_memory_tool(
 
 TOOLS.append(save_memory)
 
-SUPPORTED_LANGUAGES: dict[str, dict[str, str]] = {
-    "en": {"name": "English", "native": "English", "aai_code": "en", "tts_code": "en"},
-    "te": {"name": "Telugu", "native": "తెలుగు", "aai_code": "te", "tts_code": "te"},
-    "hi": {"name": "Hindi", "native": "हिन्दी", "aai_code": "hi", "tts_code": "hi"},
-}
-
-LANGUAGE_ALIASES: dict[str, str] = {
-    "1": "en", "en": "en", "english": "en",
-    "2": "te", "te": "te", "telugu": "te", "తెలుగు": "te",
-    "3": "hi", "hi": "hi", "hindi": "hi", "हिन्दी": "hi", "हिंदी": "hi",
-}
-
 CURRENT_LANGUAGE = "en"
-
-
-def resolve_language(value: str) -> str | None:
-    """Resolve a language name, code, or menu number to a supported language key."""
-    return LANGUAGE_ALIASES.get(value.strip().lower())
+DEFAULT_RECURSION_LIMIT = 25
 
 
 def system_prompt() -> SystemMessage:
@@ -276,23 +264,33 @@ def show_messages(messages, already_shown):
     for m in messages[already_shown:]:
         if isinstance(m, AIMessage):
             if m.text:
-                console.print(f"\n:white_circle: {escape(m.text)}")
+                console.print(f"\n:white_circle: {escape(_redact_secret_text(m.text))}")
             for call in m.tool_calls:
-                console.print(f"\n:green_circle: [bold]{call['name']}[/] {escape(str(call['args']))}")
+                safe_args = _redact_secret_text(str(call["args"]))
+                console.print(f"\n:green_circle: [bold]{escape(call['name'])}[/] {escape(safe_args)}")
         elif isinstance(m, ToolMessage):
-            first_line = str(m.content).split("\n")[0]
+            first_line = _redact_secret_text(str(m.content).split("\n")[0])
             console.print(f"   [grey50]{escape(first_line)}[/]")
     return len(messages)
 
 _SENSITIVE_ARG_KEYS = ("api_key", "apikey", "secret", "token", "password")
+_SECRET_VALUE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"AIza[0-9A-Za-z\-_]{20,}"),
+    re.compile(r"tvly-[0-9A-Za-z\-_]{12,}"),
+    re.compile(r"\bsk-[0-9A-Za-z\-_]{16,}"),
+    re.compile(r"\bgh[pousr]_[0-9A-Za-z]{20,}"),
+    re.compile(r"\bBearer\s+[0-9A-Za-z._\-]{16,}", re.IGNORECASE),
+)
 
 
 def _redact_secret_text(text: str) -> str:
-    """Mask configured credential values if they appear inside display text."""
+    """Mask configured credential values and common token formats in display text."""
     redacted = text
     for secret in (CONFIG.google_api_key, CONFIG.tavily_api_key, CONFIG.assemblyai_api_key):
         if secret and secret in redacted:
             redacted = redacted.replace(secret, "[REDACTED]")
+    for pattern in _SECRET_VALUE_PATTERNS:
+        redacted = pattern.sub("[REDACTED]", redacted)
     return redacted
 
 
@@ -347,7 +345,12 @@ def ask_permission(calls: list[dict[str, Any]]) -> list[str]:
             )
         )
         while True:
-            choice = console.input("Choose 1, 2, or 3: ").strip()
+            try:
+                choice = console.input("Choose 1, 2, or 3: ").strip()
+            except (KeyboardInterrupt, EOFError):
+                console.print("\n[yellow]Permission prompt interrupted; denying remaining action(s).[/]")
+                decisions.extend(["no"] * (total - len(decisions)))
+                return decisions
             if choice == "1":
                 decisions.append("yes")
                 break
@@ -362,83 +365,18 @@ def ask_permission(calls: list[dict[str, Any]]) -> list[str]:
 
     return decisions
 
-def record_voice():
-    """Record microphone audio until the user presses Enter and save voice.wav."""
-    chunks = []
 
-    def save_chunk(indata, frames, time, status):
-        chunks.append(indata.copy())
+def record_voice() -> str | None:
+    """Record microphone audio into a temporary WAV file until Enter is pressed."""
+    return _record_voice_impl(console)
 
-    with sd.InputStream(samplerate=16000, channels=1, callback=save_chunk):
-        console.input("[bold red]● Recording[/] Press Enter to stop ")
-    if not chunks:
-        return None
-    voice_path = WORKDIR / "voice.wav"
-    sf.write(voice_path, np.concatenate(chunks), 16000)
-    return str(voice_path)
 
 aai.settings.api_key = CONFIG.assemblyai_api_key
 
-def speech_to_text(audio_path: str | None, language_code: str = "en") -> str:
-    """Transcribe an audio file to text in the selected language using AssemblyAI."""
-    if not audio_path:
-        return ""
-    if not aai.settings.api_key:
-        raise ValueError("ASSEMBLYAI_API_KEY is missing from .env.")
-    lang_info = SUPPORTED_LANGUAGES.get(language_code, SUPPORTED_LANGUAGES["en"])
-    config = aai.TranscriptionConfig(
-        language_code=lang_info["aai_code"],
-        speech_models=["universal-2"],
-    )
-    transcript = aai.Transcriber().transcribe(audio_path, config=config)
-    if transcript.status == aai.TranscriptStatus.error:
-        raise RuntimeError(transcript.error or "Transcription failed.")
-    return (transcript.text or "").strip()
 
-
-def _play_mp3_windows(path: str):
-    """Play an MP3 file synchronously using the built-in Windows MCI API."""
-    windll = getattr(ctypes, "windll", None)
-    if windll is None:
-        raise RuntimeError("Windows MCI playback is only supported on Windows.")
-    mci = windll.winmm
-    buf = ctypes.create_unicode_buffer(256)
-    try:
-        for cmd in (
-            f'open "{path}" type mpegvideo alias tts_audio',
-            "play tts_audio wait",
-        ):
-            err = mci.mciSendStringW(cmd, buf, 256, 0)
-            if err != 0:
-                mci.mciGetErrorStringW(err, buf, 256)
-                raise RuntimeError(f"Audio playback error {err}: {buf.value}")
-    finally:
-        mci.mciSendStringW("close tts_audio", None, 0, 0)
-
-
-def speak(text: str, language_code: str = "en"):
+def speak(text: str, language_code: str = "en") -> None:
     """Read the agent's final response out loud in the active language."""
-    cleaned = text.replace("`", "").replace("*", "").replace("#", "").strip()
-    if not cleaned:
-        return
-    try:
-        if language_code == "en":
-            engine = pyttsx3.init()
-            engine.say(cleaned)
-            engine.runAndWait()
-            engine.stop()
-            return
-        tts_code = SUPPORTED_LANGUAGES.get(language_code, SUPPORTED_LANGUAGES["en"])["tts_code"]
-        with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
-            tmp_path = tmp.name
-        try:
-            gTTS(text=cleaned, lang=tts_code).save(tmp_path)
-            _play_mp3_windows(tmp_path)
-        finally:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-    except Exception as exc:
-        console.print(f"[yellow]TTS unavailable:[/] {escape(str(exc))}")
+    _speak_impl(text, language_code, console=console, redact_fn=_redact_secret_text)
 
 
 def select_language(arg: str = "") -> str | None:
@@ -454,64 +392,273 @@ def select_language(arg: str = "") -> str | None:
         "3. Hindi / हिन्दी (hi)",
         title="Select Language",
     ))
-    choice = console.input("Choose 1, 2, or 3 (or en/te/hi): ")
+    try:
+        choice = console.input("Choose 1, 2, or 3 (or en/te/hi): ")
+    except (KeyboardInterrupt, EOFError):
+        console.print("\n[yellow]Language selection cancelled.[/]")
+        return None
     resolved = resolve_language(choice)
     if resolved is None:
         console.print("[red]Invalid choice.[/] Keeping current language.")
     return resolved
 
 
-def chat():
+def build_run_config(
+    thread_id: str = "1",
+    recursion_limit: int = DEFAULT_RECURSION_LIMIT,
+) -> RunnableConfig:
+    """Build a LangGraph RunnableConfig with thread_id and recursion_limit."""
+    return {
+        "configurable": {"thread_id": thread_id},
+        "recursion_limit": recursion_limit,
+    }
+
+
+def format_runtime_error(exc: Exception) -> str:
+    """Convert runtime exceptions into clear, secret-free user messages."""
+    redacted = _redact_secret_text(str(exc)).strip()
+    lowered = f"{type(exc).__name__} {redacted}".lower()
+
+    if isinstance(exc, GraphRecursionError) or "recursion limit" in lowered:
+        return (
+            "Reached the maximum reasoning/tool-call recursion limit before finishing. "
+            "Try breaking the request into smaller steps."
+        )
+    if "429" in lowered or "rate limit" in lowered or "quota" in lowered or "resourceexhausted" in lowered:
+        return f"API rate limit or quota reached. Please wait and try again. ({redacted})"
+    if isinstance(exc, TimeoutError) or "timeout" in lowered or "timed out" in lowered:
+        return "Request timed out while waiting for the API. Please try again."
+    if (
+        isinstance(exc, ConnectionError)
+        or "getaddrinfo" in lowered
+        or "connecterror" in lowered
+        or "connection" in lowered
+        or "network" in lowered
+    ):
+        return "Network connection error while reaching the API. Check your internet connection and retry."
+    if "interrupt" in lowered or "checkpoint" in lowered:
+        return f"Workflow interrupt/resume error: {redacted or type(exc).__name__}"
+    if isinstance(exc, (ValueError, TypeError, KeyError)):
+        return f"Invalid response or input: {redacted or type(exc).__name__}"
+    return f"Unexpected error ({type(exc).__name__}): {redacted or 'no details'}"
+
+
+def show_help() -> None:
+    """Display supported slash commands and usage notes."""
+    console.print(
+        Panel(
+            "[bold]/help[/]            Show this command list\n"
+            "[bold]/status[/]          Show current model, workspace, thread, language, and modes\n"
+            "[bold]/clear[/]           Clear the active conversation thread (keeps workspace & MEMORY.md)\n"
+            "[bold]/voice[/]           Record from microphone and transcribe via AssemblyAI\n"
+            "[bold]/lang \\[en|te|hi][/] Switch language (English, Telugu, Hindi)\n"
+            "[bold]/tts[/]             Toggle spoken responses on/off\n"
+            "[bold]/exit[/]            Quit the coding agent",
+            title="Commands",
+        )
+    )
+
+
+def show_status(
+    *,
+    thread_id: str,
+    tts_enabled: bool,
+    recursion_limit: int,
+) -> None:
+    """Display current runtime status without exposing any API keys or secrets."""
+    info = SUPPORTED_LANGUAGES[CURRENT_LANGUAGE]
+    tts_state = "enabled" if tts_enabled else "muted"
+    web_state = "enabled" if web_search is not None else "disabled (missing TAVILY_API_KEY)"
+    voice_state = "configured" if bool(aai.settings.api_key) else "not configured (missing ASSEMBLYAI_API_KEY)"
+    console.print(
+        Panel(
+            f"[bold]Model:[/] {escape(CONFIG.model_name)}\n"
+            f"[bold]Workspace:[/] {escape(str(WORKDIR))}\n"
+            f"[bold]Thread ID:[/] {escape(thread_id)}\n"
+            f"[bold]Recursion limit:[/] {recursion_limit}\n"
+            f"[bold]Language:[/] {escape(info['name'])} ({escape(info['native'])}) {escape(f'[{CURRENT_LANGUAGE}]')}\n"
+            f"[bold]TTS:[/] {tts_state}\n"
+            f"[bold]Web search:[/] {web_state}\n"
+            f"[bold]Voice STT:[/] {voice_state}\n"
+            "[bold]Terminal mode:[/] local subprocess (not a security sandbox)",
+            title="Status",
+        )
+    )
+
+
+def clear_conversation(thread_id: str) -> None:
+    """Clear only the active thread's checkpoint state and session approvals."""
+    delete_fn = getattr(checkpointer, "delete_thread", None)
+    if callable(delete_fn):
+        delete_fn(thread_id)
+    PERMISSION_STORE.clear_thread(thread_id)
+    console.print(
+        f"[cyan]Cleared conversation for thread '{escape(thread_id)}'. "
+        "Workspace files, CLAUDE.md, MEMORY.md, and other threads were preserved.[/]"
+    )
+
+
+def _checkpoint_message_count(config: RunnableConfig, fallback: int) -> int:
+    """Return current checkpoint message count for thread recovery without dropping history."""
+    try:
+        tup = checkpointer.get_tuple(config)
+        if tup and isinstance(tup.checkpoint, dict):
+            msgs = tup.checkpoint.get("channel_values", {}).get("messages")
+            if isinstance(msgs, list):
+                return len(msgs)
+    except Exception:
+        pass
+    return fallback
+
+
+def _run_agent_turn(
+    prompt_text: str,
+    config: RunnableConfig,
+    shown: int,
+) -> tuple[dict[str, Any] | None, int]:
+    """Invoke the agent graph with loading feedback, HITL interrupts, and safe error recovery."""
+    try:
+        with console.status("[cyan]Thinking...[/]", spinner="dots"):
+            result = claude_code.invoke(
+                {"messages": [HumanMessage(content=prompt_text)]},
+                config,
+            )
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Turn interrupted by user.[/]")
+        return None, _checkpoint_message_count(config, shown)
+    except Exception as exc:
+        console.print(f"[red]Agent error:[/] {escape(format_runtime_error(exc))}")
+        return None, _checkpoint_message_count(config, shown)
+
+    if not isinstance(result, dict) or not isinstance(result.get("messages"), list):
+        console.print("[red]Agent error:[/] Received an invalid response from the agent workflow.")
+        return None, _checkpoint_message_count(config, shown)
+
+    shown = show_messages(result["messages"], shown)
+
+    while "__interrupt__" in result:
+        interrupts = result.get("__interrupt__") or []
+        if not interrupts:
+            console.print("[red]Agent error:[/] Empty permission interrupt payload.")
+            return None, shown
+        answer = ask_permission(interrupts[0].value)
+        try:
+            with console.status("[cyan]Executing approved actions...[/]", spinner="dots"):
+                result = claude_code.invoke(Command(resume=answer), config)
+        except KeyboardInterrupt:
+            console.print("\n[yellow]Turn interrupted by user.[/]")
+            return None, _checkpoint_message_count(config, shown)
+        except Exception as exc:
+            console.print(f"[red]Resume error:[/] {escape(format_runtime_error(exc))}")
+            return None, _checkpoint_message_count(config, shown)
+
+        if not isinstance(result, dict) or not isinstance(result.get("messages"), list):
+            console.print("[red]Agent error:[/] Received an invalid response after resume.")
+            return None, _checkpoint_message_count(config, shown)
+
+        shown = show_messages(result["messages"], shown)
+
+    return result, shown
+
+
+def chat(
+    *,
+    thread_id: str = "1",
+    recursion_limit: int = DEFAULT_RECURSION_LIMIT,
+) -> None:
     global CURRENT_LANGUAGE
     console.print(Panel.fit(
         "Welcome to our Claude Code!\n"
+        f"Workspace: {WORKDIR} | Model: {CONFIG.model_name}\n"
         "Languages: English (en), Telugu (te), Hindi (hi)\n"
-        "Commands: /voice to speak, /lang to switch language, /tts to toggle speech, /exit to quit."))
-    config: RunnableConfig = {"configurable": {"thread_id": "1"}}
+        "Type /help for commands, /voice to speak, /exit to quit."))
+    config = build_run_config(thread_id=thread_id, recursion_limit=recursion_limit)
     shown = 0
     tts_enabled = True
+
     while True:
         lang_name = SUPPORTED_LANGUAGES[CURRENT_LANGUAGE]["name"]
-        task = console.input(f"\n[bold][{lang_name}] >[/] ").strip()
+        try:
+            task = console.input(f"\n[bold][{lang_name}] >[/] ").strip()
+        except (KeyboardInterrupt, EOFError):
+            console.print("\n[yellow]Goodbye![/]")
+            break
+
         if not task:
             continue
-        if task == "/exit":
-            break
-        if task == "/tts":
-            tts_enabled = not tts_enabled
-            state_label = "enabled" if tts_enabled else "muted"
-            console.print(f"[cyan]Text-to-speech {state_label}.[/]")
-            continue
-        if task == "/lang" or task.startswith("/lang "):
-            arg = task[5:].strip()
-            selected = select_language(arg)
-            if selected:
-                CURRENT_LANGUAGE = selected
-                info = SUPPORTED_LANGUAGES[CURRENT_LANGUAGE]
-                console.print(f"[cyan]Language set to {info['name']} ({info['native']}).[/]")
-            continue
-        if task == "/voice":
-            try:
-                audio_path = record_voice()
-                task = speech_to_text(audio_path, CURRENT_LANGUAGE)
-            except Exception as exc:
-                console.print(f"[red]Voice input failed:[/] {escape(str(exc))}")
+
+        if task.startswith("/"):
+            cmd = task.split()[0].lower()
+            if cmd == "/exit":
+                console.print("[yellow]Goodbye![/]")
+                break
+            if cmd == "/help":
+                show_help()
                 continue
-            if not task:
-                console.print("[yellow]No speech detected.[/]")
+            if cmd == "/status":
+                show_status(
+                    thread_id=thread_id,
+                    tts_enabled=tts_enabled,
+                    recursion_limit=recursion_limit,
+                )
                 continue
-            console.print(f"[bold]You said:[/] {escape(task)}")
+            if cmd == "/clear":
+                clear_conversation(thread_id)
+                shown = 0
+                continue
+            if cmd == "/tts":
+                tts_enabled = not tts_enabled
+                state_label = "enabled" if tts_enabled else "muted"
+                console.print(f"[cyan]Text-to-speech {state_label}.[/]")
+                continue
+            if cmd == "/lang":
+                arg = task[len("/lang"):].strip()
+                selected = select_language(arg)
+                if selected:
+                    CURRENT_LANGUAGE = selected
+                    info = SUPPORTED_LANGUAGES[CURRENT_LANGUAGE]
+                    console.print(f"[cyan]Language set to {info['name']} ({info['native']}).[/]")
+                continue
+            if cmd == "/voice":
+                audio_path: str | None = None
+                try:
+                    audio_path = record_voice()
+                    if not audio_path:
+                        console.print("[yellow]Recording cancelled or no audio captured.[/]")
+                        continue
+                    with console.status("[cyan]Transcribing speech...[/]", spinner="dots"):
+                        task = speech_to_text(audio_path, CURRENT_LANGUAGE)
+                except KeyboardInterrupt:
+                    console.print("\n[yellow]Voice input cancelled.[/]")
+                    continue
+                except Exception as exc:
+                    console.print(f"[red]Voice input failed:[/] {escape(_redact_secret_text(str(exc)))}")
+                    continue
+                finally:
+                    cleanup_temp_audio(audio_path)
+
+                if not task:
+                    console.print("[yellow]No speech detected.[/]")
+                    continue
+                console.print(f"[bold]You said:[/] {escape(task)}")
+            else:
+                console.print(
+                    f"[yellow]Unknown command:[/] {escape(cmd)}. "
+                    "Type [bold]/help[/] to list supported commands."
+                )
+                continue
+
         prompt_text = task if CURRENT_LANGUAGE == "en" else f"[Respond in {lang_name}] {task}"
-        result = claude_code.invoke(
-            {"messages": [HumanMessage(content=prompt_text)]}, config)
-        shown = show_messages(result["messages"], shown)
-        while "__interrupt__" in result:
-            answer = ask_permission(result["__interrupt__"][0].value)
-            result = claude_code.invoke(Command(resume=answer), config)
-            shown = show_messages(result["messages"], shown)
-        final_msg = result["messages"][-1]
-        if tts_enabled and isinstance(final_msg, AIMessage) and final_msg.text and not final_msg.tool_calls:
-            speak(final_msg.text, CURRENT_LANGUAGE)
+        result, shown = _run_agent_turn(prompt_text, config, shown)
+        if result is None:
+            continue
+
+        messages = result["messages"]
+        if messages:
+            final_msg = messages[-1]
+            if tts_enabled and isinstance(final_msg, AIMessage) and final_msg.text and not final_msg.tool_calls:
+                speak(final_msg.text, CURRENT_LANGUAGE)
+
 
 if __name__ == "__main__":
     chat()

@@ -1,0 +1,414 @@
+from __future__ import annotations
+
+import importlib
+import os
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import numpy as np
+import pytest
+from langchain_core.messages import AIMessage, HumanMessage
+
+from voice.audio import cleanup_temp_audio, record_voice, speech_to_text
+
+
+def _setup_agent(
+    tmp_path: Path,
+    monkeypatch,
+    side_effect,
+    *,
+    google_secret: str = "FAKE_GOOGLE_KEY_999",
+    tavily_secret: str = "",
+    aai_secret: str = "FAKE_AAI_KEY_999",
+):
+    import config as cfg_mod
+    import langchain.chat_models as lcm
+
+    workdir = tmp_path / "my_project"
+    fake_cfg = cfg_mod.AppConfig(
+        base_dir=tmp_path,
+        workdir=workdir,
+        google_api_key=google_secret,
+        tavily_api_key=tavily_secret,
+        assemblyai_api_key=aai_secret,
+    )
+    monkeypatch.setattr(cfg_mod, "load_config", lambda *_a, **_kw: fake_cfg)
+
+    fake_model = MagicMock()
+    bound_model = MagicMock()
+    bound_model.invoke.side_effect = side_effect
+    fake_model.bind_tools.return_value = bound_model
+    monkeypatch.setattr(lcm, "init_chat_model", lambda *_a, **_kw: fake_model)
+
+    import CodingAgent
+
+    importlib.reload(CodingAgent)
+    CodingAgent.CURRENT_LANGUAGE = "en"
+    CodingAgent.PERMISSION_STORE.clear()
+    return CodingAgent, workdir, bound_model
+
+
+def test_slash_commands_help_status_lang_tts_unknown_and_exit(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    orig_cwd = Path.cwd()
+    try:
+        agent, _wd, bound_model = _setup_agent(
+            tmp_path,
+            monkeypatch,
+            [AIMessage(content="Should not be called")],
+            google_secret="SECRET_GOOGLE_SHOULD_NOT_SHOW",
+            aai_secret="SECRET_AAI_SHOULD_NOT_SHOW",
+        )
+
+        inputs = iter(
+            [
+                "/help",
+                "/status",
+                "/tts",
+                "/lang te",
+                "/lang hi",
+                "/lang en",
+                "/lang",
+                "2",
+                "/unknown_cmd",
+                "/exit",
+            ]
+        )
+        monkeypatch.setattr(agent.console, "input", lambda *_a, **_kw: next(inputs))
+
+        agent.chat(thread_id="cli-test")
+        out = capsys.readouterr().out
+
+        # None of the slash commands or unknown commands invoked the LLM
+        assert bound_model.invoke.call_count == 0
+        assert "/help" in out and "/status" in out and "/clear" in out
+        assert "Text-to-speech muted." in out
+        assert "Language set to Telugu" in out
+        assert "Language set to Hindi" in out
+        assert "Language set to English" in out
+        assert "Unknown command: /unknown_cmd" in out
+        assert "Goodbye!" in out
+        assert "SECRET_GOOGLE_SHOULD_NOT_SHOW" not in out
+        assert "SECRET_AAI_SHOULD_NOT_SHOW" not in out
+    finally:
+        os.chdir(orig_cwd)
+
+
+def test_clear_command_preserves_workspace_memory_and_other_threads(
+    tmp_path: Path, monkeypatch
+) -> None:
+    orig_cwd = Path.cwd()
+    try:
+        seen_history_lengths: list[int] = []
+
+        def fake_invoke(messages):
+            seen_history_lengths.append(len(messages))
+            return AIMessage(content="ok")
+
+        agent, workdir, _ = _setup_agent(tmp_path, monkeypatch, fake_invoke)
+        (workdir / "MEMORY.md").write_text("- Keep this memory\n", encoding="utf-8")
+        custom_claude = "# Custom Rules\n- Keep CLAUDE.md\n"
+        (workdir / "CLAUDE.md").write_text(custom_claude, encoding="utf-8")
+
+        other_key = agent.permission_key({"name": "write_file", "args": {"file_path": "x.txt", "text": "1"}})
+        this_key = agent.permission_key({"name": "write_file", "args": {"file_path": "y.txt", "text": "1"}})
+        agent.PERMISSION_STORE.allow("other-thread", other_key)
+        agent.PERMISSION_STORE.allow("active-thread", this_key)
+
+        inputs = iter(["First turn", "/clear", "Fresh turn", "/exit"])
+        monkeypatch.setattr(agent.console, "input", lambda *_a, **_kw: next(inputs))
+        monkeypatch.setattr(agent, "speak", lambda *_a, **_kw: None)
+
+        agent.chat(thread_id="active-thread")
+
+        # Turn 1: [System, Human]; Turn 2 after /clear: [System, Human] (history reset)
+        assert seen_history_lengths == [2, 2]
+        assert (workdir / "MEMORY.md").read_text(encoding="utf-8") == "- Keep this memory\n"
+        assert (workdir / "CLAUDE.md").read_text(encoding="utf-8") == custom_claude
+        assert (workdir / "hello.py").exists()
+        assert agent.PERMISSION_STORE.is_allowed("active-thread", this_key) is False
+        assert agent.PERMISSION_STORE.is_allowed("other-thread", other_key) is True
+    finally:
+        os.chdir(orig_cwd)
+
+
+def test_runtime_error_recovery_and_secret_redaction(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    orig_cwd = Path.cwd()
+    try:
+        agent, _wd, bound_model = _setup_agent(
+            tmp_path,
+            monkeypatch,
+            [
+                ConnectionError("DNS failed with AIzaFakeSecretValue1234567890abcd"),
+                TimeoutError("timed out after 30s"),
+                RuntimeError("429 ResourceExhausted quota exceeded SECRET_G_999"),
+                ValueError("Invalid model output"),
+                AIMessage(content="Recovered cleanly!"),
+            ],
+            google_secret="SECRET_G_999",
+        )
+
+        inputs = iter(["t1", "t2", "t3", "t4", "t5", "/exit"])
+        monkeypatch.setattr(agent.console, "input", lambda *_a, **_kw: next(inputs))
+        monkeypatch.setattr(agent, "speak", lambda *_a, **_kw: None)
+
+        agent.chat(thread_id="err-recovery")
+        out = capsys.readouterr().out
+
+        # Each turn called once (no automatic retries) and recovered on turn 5
+        assert bound_model.invoke.call_count == 5
+        assert "Network connection error" in out
+        assert "Request timed out" in out
+        assert "API rate limit or quota reached" in out
+        assert "Invalid response or input" in out
+        assert "Recovered cleanly!" in out
+        assert "SECRET_G_999" not in out
+        assert "AIzaFakeSecretValue1234567890abcd" not in out
+    finally:
+        os.chdir(orig_cwd)
+
+
+def test_recursion_limit_handled_gracefully(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    orig_cwd = Path.cwd()
+    try:
+        counter = {"n": 0}
+
+        def fake_invoke(messages):
+            last_human = next(
+                (m for m in reversed(messages) if isinstance(m, HumanMessage)),
+                None,
+            )
+            if last_human and last_human.content == "loop forever":
+                counter["n"] += 1
+                return AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "glob_search",
+                            "args": {"pattern": "*.py"},
+                            "id": f"id_{counter['n']}",
+                        }
+                    ],
+                )
+            return AIMessage(content="Normal reply after recursion error.")
+
+        agent, _wd, _ = _setup_agent(tmp_path, monkeypatch, fake_invoke)
+
+        inputs = iter(["loop forever", "normal question", "/exit"])
+        monkeypatch.setattr(agent.console, "input", lambda *_a, **_kw: next(inputs))
+        monkeypatch.setattr(agent, "speak", lambda *_a, **_kw: None)
+
+        # Force low recursion limit so graph triggers real GraphRecursionError
+        agent.chat(thread_id="rec-limit", recursion_limit=4)
+        out = capsys.readouterr().out
+
+        assert "recursion limit" in out.lower()
+        assert "Normal reply after recursion error." in out
+    finally:
+        os.chdir(orig_cwd)
+
+
+def test_keyboard_interruption_at_prompt_and_during_turn(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    orig_cwd = Path.cwd()
+    try:
+        def interrupt_turn(_messages):
+            raise KeyboardInterrupt
+
+        agent, _wd, _ = _setup_agent(tmp_path, monkeypatch, interrupt_turn)
+
+        # First: KeyboardInterrupt during model turn, then KeyboardInterrupt at prompt
+        prompt_calls = {"n": 0}
+
+        def prompt_fn(*_a, **_kw):
+            prompt_calls["n"] += 1
+            if prompt_calls["n"] == 1:
+                return "do work"
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(agent.console, "input", prompt_fn)
+        agent.chat(thread_id="kbd-test")
+        out = capsys.readouterr().out
+
+        assert "Turn interrupted by user." in out
+        assert "Goodbye!" in out
+    finally:
+        os.chdir(orig_cwd)
+
+
+def test_voice_transcription_mocked_and_error_cases(
+    tmp_path: Path, monkeypatch
+) -> None:
+    audio_file = tmp_path / "sample.wav"
+    audio_file.write_bytes(b"RIFF0000WAVE")
+
+    # Missing API key
+    import voice.audio as va
+
+    monkeypatch.setattr(va.aai.settings, "api_key", "")
+    with pytest.raises(ValueError, match="ASSEMBLYAI_API_KEY"):
+        speech_to_text(str(audio_file), "en", api_key="")
+
+    # Empty transcript
+    fake_transcriber = MagicMock()
+    fake_transcriber.transcribe.return_value = SimpleNamespace(
+        status=va.aai.TranscriptStatus.completed,
+        text="   ",
+        error=None,
+    )
+    monkeypatch.setattr(va.aai, "Transcriber", lambda: fake_transcriber)
+    assert speech_to_text(str(audio_file), "te", api_key="fake-aai") == ""
+
+    # Error transcript
+    fake_transcriber.transcribe.return_value = SimpleNamespace(
+        status=va.aai.TranscriptStatus.error,
+        text=None,
+        error="Upstream ASR failure",
+    )
+    with pytest.raises(RuntimeError, match="Upstream ASR failure"):
+        speech_to_text(str(audio_file), "hi", api_key="fake-aai")
+
+    # Successful transcription passes selected language code
+    captured_configs = []
+
+    def ok_transcribe(path, config=None):
+        captured_configs.append((path, config))
+        return SimpleNamespace(
+            status=va.aai.TranscriptStatus.completed,
+            text="Fix add.py",
+            error=None,
+        )
+
+    fake_transcriber.transcribe.side_effect = ok_transcribe
+    assert speech_to_text(str(audio_file), "hi", api_key="fake-aai") == "Fix add.py"
+    assert captured_configs[0][1].language_code == "hi"
+    # User-owned audio file must never be deleted by cleanup_temp_audio
+    assert cleanup_temp_audio(audio_file) is False
+    assert audio_file.exists()
+
+
+def test_voice_temp_file_cleanup_and_hitl_compatibility(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    orig_cwd = Path.cwd()
+    try:
+        agent, workdir, _ = _setup_agent(
+            tmp_path,
+            monkeypatch,
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "write_file",
+                            "args": {"file_path": "voice_out.txt", "text": "from voice"},
+                            "id": "v_write",
+                        }
+                    ],
+                ),
+                AIMessage(content="Denied voice write."),
+            ],
+        )
+
+        temp_dir = tmp_path / "audio_tmp"
+        temp_dir.mkdir()
+
+        # Test record_voice temp creation + cleanup on mic error
+        import voice.audio as va
+
+        class FakeStreamSuccess:
+            def __init__(self, samplerate, channels, callback):
+                self._cb = callback
+
+            def __enter__(self):
+                self._cb(np.zeros((160, 1), dtype=np.float32), 160, None, None)
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        class FakeStreamError:
+            def __init__(self, **_kw):
+                pass
+
+            def __enter__(self):
+                raise RuntimeError("No microphone available")
+
+            def __exit__(self, *_args):
+                return False
+
+        monkeypatch.setattr(va.sd, "InputStream", FakeStreamError)
+        with pytest.raises(RuntimeError, match="No microphone available"):
+            record_voice(agent.console, temp_dir=temp_dir)
+        assert list(temp_dir.iterdir()) == []
+
+        # Test /voice -> transcription -> HITL permission (denied) -> temp cleanup
+        monkeypatch.setattr(va.sd, "InputStream", FakeStreamSuccess)
+        created_audio_paths: list[Path] = []
+
+        def fake_record_voice():
+            p = record_voice(agent.console, temp_dir=temp_dir)
+            if p:
+                created_audio_paths.append(Path(p))
+            return p
+
+        monkeypatch.setattr(agent, "record_voice", fake_record_voice)
+        monkeypatch.setattr(agent, "speech_to_text", lambda p, lang: "Create voice_out.txt")
+        monkeypatch.setattr(agent, "speak", lambda *_a, **_kw: None)
+
+        # Prompt sequence: /voice, Enter to stop recording, 3 to deny HITL write_file, /exit
+        inputs = iter(["/voice", "", "3", "/exit"])
+        monkeypatch.setattr(agent.console, "input", lambda *_a, **_kw: next(inputs))
+
+        agent.chat(thread_id="voice-hitl")
+        out = capsys.readouterr().out
+
+        assert "You said: Create voice_out.txt" in out
+        assert not (workdir / "voice_out.txt").exists()
+        assert len(created_audio_paths) == 1
+        assert created_audio_paths[0].parent == temp_dir
+        assert not created_audio_paths[0].exists()
+        # No voice.wav left inside workspace
+        assert not (workdir / "voice.wav").exists()
+
+        # Also verify temp file is cleaned up when transcription fails
+        monkeypatch.setattr(
+            agent,
+            "speech_to_text",
+            lambda *_a: (_ for _ in ()).throw(RuntimeError("AssemblyAI down")),
+        )
+        inputs2 = iter(["/voice", "", "/exit"])
+        monkeypatch.setattr(agent.console, "input", lambda *_a, **_kw: next(inputs2))
+        agent.chat(thread_id="voice-err-cleanup")
+        assert list(temp_dir.iterdir()) == []
+    finally:
+        os.chdir(orig_cwd)
+
+
+def test_ask_permission_interrupt_denies_safely(
+    tmp_path: Path, monkeypatch
+) -> None:
+    orig_cwd = Path.cwd()
+    try:
+        agent, _wd, _ = _setup_agent(tmp_path, monkeypatch, [AIMessage(content="ok")])
+
+        def interrupt_prompt(*_a, **_kw):
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(agent.console, "input", interrupt_prompt)
+        decisions = agent.ask_permission(
+            [
+                {"tool": "write_file", "args": {"file_path": "a.txt", "text": "1"}},
+                {"tool": "terminal", "args": {"commands": "echo hi"}},
+            ]
+        )
+        assert decisions == ["no", "no"]
+    finally:
+        os.chdir(orig_cwd)
