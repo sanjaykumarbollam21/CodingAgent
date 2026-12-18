@@ -4,9 +4,10 @@ import ast
 import os
 import re
 import sys
+import threading
 import time
 import tomllib
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,6 +30,7 @@ from tools.filesystem import (
 
 DEFAULT_MAX_INDEX_FILES = 600
 MAX_INDEX_FILES_LIMIT = 2000
+MAX_PARSED_CACHE_ENTRIES = MAX_INDEX_FILES_LIMIT
 DEFAULT_MAX_GRAPH_NODES = 600
 DEFAULT_MAX_GRAPH_EDGES = 3000
 MAX_GRAPH_EDGES_INDEX_LIMIT = 10000
@@ -244,6 +246,7 @@ class RepoIndexSnapshot:
     symbols_by_id: dict[str, SymbolRecord]
     symbols_truncated: bool = False
     per_file_symbols_truncated: bool = False
+    nodes_truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -1879,6 +1882,7 @@ def create_repo_intelligence_tools(
     max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
     scan_deadline_seconds: float = DEFAULT_SCAN_DEADLINE_SECONDS,
     ignored_dirs: frozenset[str] = DEFAULT_IGNORED_DIRS,
+    max_parsed_cache_entries: int = MAX_PARSED_CACHE_ENTRIES,
 ) -> list[Any]:
     """Create strictly read-only, static cross-file Python repository intelligence tools."""
     resolved_workdir = workdir.resolve()
@@ -1893,9 +1897,58 @@ def create_repo_intelligence_tools(
     eff_index_refs = max(1, min(int(max_index_references), MAX_INDEX_REFERENCES))
     eff_output_cap = max(300, min(int(max_output_chars), DEFAULT_MAX_OUTPUT_CHARS))
     eff_deadline = max(0.0, float(scan_deadline_seconds))
+    eff_cache_cap = max(1, min(int(max_parsed_cache_entries), MAX_PARSED_CACHE_ENTRIES))
 
-    # Closure-scoped in-memory parse cache keyed strictly by canonical rel_path and validated stat metadata.
-    parsed_cache: dict[str, _ParsedRawFile] = {}
+    # Closure-scoped bounded LRU parse cache keyed by canonical rel_path and stat metadata.
+    parsed_cache: OrderedDict[str, _ParsedRawFile] = OrderedDict()
+    cache_lock = threading.RLock()
+    max_cache_reconcile_attempts = 3
+
+    def _stat_fingerprint(stat_res: os.stat_result) -> tuple[int, int, int]:
+        return (stat_res.st_mtime_ns, stat_res.st_ctime_ns, stat_res.st_size)
+
+    def _entry_fingerprint(entry: _ParsedRawFile) -> tuple[int, int, int]:
+        return (entry.mtime_ns, entry.ctime_ns, entry.size)
+
+    def _reconcile_cache_insert(
+        fpath: Path,
+        rel_path: str,
+        parsed: _ParsedRawFile,
+        seen_cached: _ParsedRawFile | None,
+    ) -> None:
+        """Commit a parse only when validated against the live file without stale overwrite."""
+        parsed_fp = _entry_fingerprint(parsed)
+        current_seen = seen_cached
+        for _ in range(max_cache_reconcile_attempts):
+            try:
+                live_fp: tuple[int, int, int] | None = _stat_fingerprint(fpath.stat())
+            except OSError:
+                live_fp = None
+
+            with cache_lock:
+                existing = parsed_cache.get(rel_path)
+                if live_fp != parsed_fp:
+                    if existing is not None:
+                        if live_fp is not None and _entry_fingerprint(existing) == live_fp:
+                            parsed_cache.move_to_end(rel_path)
+                        else:
+                            parsed_cache.pop(rel_path, None)
+                    return
+
+                if existing is None or existing is current_seen:
+                    parsed_cache[rel_path] = parsed
+                    parsed_cache.move_to_end(rel_path)
+                    while len(parsed_cache) > eff_cache_cap:
+                        parsed_cache.popitem(last=False)
+                    return
+
+                if _entry_fingerprint(existing) == live_fp:
+                    parsed_cache.move_to_end(rel_path)
+                    return
+
+                # Another thread replaced the entry while `live_fp` was being observed;
+                # update `current_seen` and re-stat outside `cache_lock`.
+                current_seen = existing
 
     def _format_error_text(raw_msg: str) -> str:
         return _bound_output(_apply_redaction(raw_msg, redact_fn), eff_output_cap)
@@ -1917,6 +1970,95 @@ def create_repo_intelligence_tools(
                 f"Error [path_security]: path '{raw_path}' is inside an ignored directory."
             )
 
+    def _partial_reasons(
+        snap: RepoIndexSnapshot,
+        *,
+        include_edges: bool = False,
+        include_symbols: bool = False,
+        include_skipped_unreadable: bool = False,
+        include_parse_errors: bool = False,
+        target_rel_path: str | None = None,
+    ) -> list[str]:
+        """Collect bounded, target-relevant partial-scan or incompleteness flags."""
+        reasons: list[str] = []
+        if target_rel_path is not None:
+            indexed_mod = snap.modules_by_path.get(target_rel_path)
+            if indexed_mod is not None:
+                if include_symbols and indexed_mod.symbols_truncated:
+                    if snap.symbols_truncated:
+                        reasons.append(f"symbol_limit={eff_index_symbols}")
+                    if snap.per_file_symbols_truncated or not snap.symbols_truncated:
+                        reasons.append(f"per_file_symbol_limit={eff_symbols_per_file}")
+                if include_parse_errors and indexed_mod.parse_error:
+                    reasons.append("parse_errors=1")
+                return reasons
+            if snap.files_truncated:
+                reasons.append(f"file_limit={eff_file_cap}")
+            if snap.nodes_truncated:
+                reasons.append(f"graph_node_limit={eff_node_cap}")
+            if snap.deadline_reached:
+                reasons.append(f"deadline={eff_deadline}s")
+            if include_skipped_unreadable and any(
+                p == target_rel_path for p, _ in snap.skipped_unreadable
+            ):
+                reasons.append("skipped_files=1")
+            return reasons
+
+        if snap.files_truncated:
+            reasons.append(f"file_limit={eff_file_cap}")
+        if snap.nodes_truncated:
+            reasons.append(f"graph_node_limit={eff_node_cap}")
+        if include_edges and snap.edges_truncated:
+            reasons.append(f"graph_edge_limit={eff_edge_cap}")
+        if include_symbols and snap.symbols_truncated:
+            reasons.append(f"symbol_limit={eff_index_symbols}")
+        if include_symbols and snap.per_file_symbols_truncated:
+            reasons.append(f"per_file_symbol_limit={eff_symbols_per_file}")
+        if snap.deadline_reached:
+            reasons.append(f"deadline={eff_deadline}s")
+        if include_skipped_unreadable and snap.skipped_unreadable:
+            reasons.append(f"skipped_files={len(snap.skipped_unreadable)}")
+        if include_parse_errors:
+            parse_err_count = sum(1 for m in snap.modules_by_path.values() if m.parse_error)
+            if parse_err_count:
+                reasons.append(f"parse_errors={parse_err_count}")
+        return reasons
+
+    def _resolve_optional_rel_file(raw_file_part: str) -> str | None:
+        cleaned = raw_file_part.strip()
+        if not cleaned:
+            return None
+        try:
+            resolved = resolve_workspace_path(resolved_workdir, cleaned)
+            return _to_rel_posix(resolved, resolved_workdir)
+        except (PathSecurityError, OSError, ValueError):
+            return None
+
+    def _format_not_found_error(
+        exc: FileNotFoundError,
+        snap: RepoIndexSnapshot | None,
+        *,
+        include_symbols: bool,
+        target_rel_path: str | None = None,
+    ) -> str:
+        if snap is None:
+            return _safe_error(exc, "not_found")
+        reasons = _partial_reasons(
+            snap,
+            include_symbols=include_symbols,
+            include_skipped_unreadable=True,
+            include_parse_errors=include_symbols,
+            target_rel_path=target_rel_path,
+        )
+        if not reasons:
+            return _safe_error(exc, "not_found")
+        base = str(exc).strip()
+        kind_label = "symbol" if include_symbols else "target"
+        return _format_error_text(
+            f"{base} Incomplete index scan ({', '.join(reasons)}); "
+            f"the requested {kind_label} may have been omitted from the index."
+        )
+
     def _build_index_with_context(
         search_root: Path,
         *,
@@ -1935,6 +2077,7 @@ def create_repo_intelligence_tools(
 
         py_candidates: list[Path] = []
         files_truncated = False
+        nodes_truncated = False
         deadline_reached = False
 
         if only_file is not None:
@@ -1959,7 +2102,7 @@ def create_repo_intelligence_tools(
         total_discovered = len(py_candidates)
         if len(py_candidates) > eff_node_cap:
             py_candidates = py_candidates[:eff_node_cap]
-            files_truncated = True
+            nodes_truncated = True
 
         source_roots = _detect_source_roots(resolved_workdir, py_candidates, ignored_dirs)
         source_root_rels = tuple(_to_rel_posix(sr, resolved_workdir) for sr in source_roots)
@@ -1978,29 +2121,33 @@ def create_repo_intelligence_tools(
                 st = fpath.stat()
             except OSError as exc:
                 skipped_unreadable.append((rel_path, f"unreadable ({type(exc).__name__})"))
-                parsed_cache.pop(rel_path, None)
+                with cache_lock:
+                    parsed_cache.pop(rel_path, None)
                 continue
 
             if st.st_size > eff_bytes_cap:
                 skipped_unreadable.append((rel_path, f"oversized (>{eff_bytes_cap} bytes)"))
-                parsed_cache.pop(rel_path, None)
+                with cache_lock:
+                    parsed_cache.pop(rel_path, None)
                 continue
 
-            cached = parsed_cache.get(rel_path)
-            if (
-                cached is not None
-                and cached.mtime_ns == st.st_mtime_ns
-                and cached.ctime_ns == st.st_ctime_ns
-                and cached.size == st.st_size
-            ):
-                parsed = cached
-            else:
+            parsed: _ParsedRawFile | None = None
+            seen_cached: _ParsedRawFile | None = None
+            initial_fp = _stat_fingerprint(st)
+            with cache_lock:
+                seen_cached = parsed_cache.get(rel_path)
+                if seen_cached is not None and _entry_fingerprint(seen_cached) == initial_fp:
+                    parsed_cache.move_to_end(rel_path)
+                    parsed = seen_cached
+
+            if parsed is None:
                 try:
                     source = _read_text_safely(fpath, rel_path, resolved_workdir, eff_bytes_cap)
                 except (PathSecurityError, FileNotFoundError, IsADirectoryError, ValueError, OSError) as exc:
                     reason = "binary_or_encoding_error" if isinstance(exc, ValueError) else type(exc).__name__
                     skipped_unreadable.append((rel_path, reason))
-                    parsed_cache.pop(rel_path, None)
+                    with cache_lock:
+                        parsed_cache.pop(rel_path, None)
                     continue
 
                 (
@@ -2039,7 +2186,7 @@ def create_repo_intelligence_tools(
                     refs_truncated=file_refs_trunc,
                     bindings_truncated=file_binds_trunc,
                 )
-                parsed_cache[rel_path] = parsed
+                _reconcile_cache_insert(fpath, rel_path, parsed, seen_cached)
 
             mod_name, pkg_name, sr_rel, is_pkg, pkg_kind = _classify_module_location(
                 fpath, source_roots, resolved_workdir
@@ -2050,10 +2197,11 @@ def create_repo_intelligence_tools(
         live_set = set(preliminary_modules)
         if only_file is None:
             prefix = "" if search_root_rel == "." else f"{search_root_rel}/"
-            for stale_key in list(parsed_cache):
-                in_scope = True if not prefix else stale_key.startswith(prefix)
-                if in_scope and stale_key not in live_set:
-                    parsed_cache.pop(stale_key, None)
+            with cache_lock:
+                for stale_key in list(parsed_cache):
+                    in_scope = True if not prefix else stale_key.startswith(prefix)
+                    if in_scope and stale_key not in live_set:
+                        parsed_cache.pop(stale_key, None)
 
         # Build module name lookup preferring .py over .pyi for duplicate same-stem stub+source pairs
         mod_paths_mut: dict[str, list[str]] = {}
@@ -2397,6 +2545,7 @@ def create_repo_intelligence_tools(
             symbols_by_id=symbols_by_id,
             symbols_truncated=symbols_truncated,
             per_file_symbols_truncated=per_file_symbols_truncated,
+            nodes_truncated=nodes_truncated,
         )
         return snap, parsed_by_path, id_by_key_by_path
 
@@ -3699,19 +3848,18 @@ def create_repo_intelligence_tools(
 
         parse_errors = [m for m in snap.modules_by_path.values() if m.parse_error]
         total_mods = len(snap.modules_by_path)
-        partial_flags: list[str] = []
-        if snap.files_truncated:
-            partial_flags.append(f"file_limit={eff_file_cap}")
-        if snap.edges_truncated:
-            partial_flags.append(f"graph_edge_limit={eff_edge_cap}")
-        if include_symbols and snap.symbols_truncated:
-            partial_flags.append(f"symbol_limit={eff_index_symbols}")
-        if include_symbols and snap.per_file_symbols_truncated:
-            partial_flags.append(f"per_file_symbol_limit={eff_symbols_per_file}")
-        if snap.deadline_reached:
-            partial_flags.append(f"deadline={eff_deadline}s")
+        partial_flags = _partial_reasons(
+            snap,
+            include_edges=True,
+            include_symbols=include_symbols,
+        )
 
-        graph_incomplete = snap.files_truncated or snap.edges_truncated or snap.deadline_reached
+        graph_incomplete = (
+            snap.files_truncated
+            or snap.nodes_truncated
+            or snap.edges_truncated
+            or snap.deadline_reached
+        )
         header_status = (
             f"partial ({', '.join(partial_flags)})" if partial_flags else "complete"
         )
@@ -3811,6 +3959,7 @@ def create_repo_intelligence_tools(
         max_edges: int = DEFAULT_GRAPH_MAX_EDGES,
     ) -> str:
         """Inspect static AST import relationships, cycles, and external/unresolved imports for `target` or workspace `path`, bounded by `depth` and `max_edges`. Reports partial-graph truncation honestly."""
+        snap: RepoIndexSnapshot | None = None
         try:
             if not isinstance(direction, str) or direction not in _VALID_DIRECTIONS:
                 return _format_error_text(
@@ -3841,18 +3990,33 @@ def create_repo_intelligence_tools(
         except PathSecurityError as exc:
             return _safe_error(exc, "path_security")
         except FileNotFoundError as exc:
-            return _safe_error(exc, "not_found")
+            target_rel: str | None = None
+            if isinstance(target, str):
+                cleaned_t = target.strip()
+                if cleaned_t and (
+                    "/" in cleaned_t
+                    or "\\" in cleaned_t
+                    or ".." in cleaned_t
+                    or cleaned_t.endswith((".py", ".pyi"))
+                    or cleaned_t.startswith(".")
+                ):
+                    target_rel = _resolve_optional_rel_file(cleaned_t)
+            return _format_not_found_error(
+                exc,
+                snap,
+                include_symbols=False,
+                target_rel_path=target_rel,
+            )
         except (ValueError, OSError) as exc:
             return _safe_error(exc, "invalid_arguments" if isinstance(exc, ValueError) else "internal_error")
 
-        partial_notes: list[str] = []
-        if snap.files_truncated:
-            partial_notes.append(f"file_limit={eff_file_cap}")
-        if snap.edges_truncated:
-            partial_notes.append(f"graph_edge_limit={eff_edge_cap}")
-        if snap.deadline_reached:
-            partial_notes.append(f"deadline={eff_deadline}s")
-        graph_incomplete = snap.files_truncated or snap.edges_truncated or snap.deadline_reached
+        partial_notes = _partial_reasons(snap, include_edges=True)
+        graph_incomplete = (
+            snap.files_truncated
+            or snap.nodes_truncated
+            or snap.edges_truncated
+            or snap.deadline_reached
+        )
         scan_label = f"partial ({', '.join(partial_notes)})" if partial_notes else "complete"
 
         lines: list[str] = []
@@ -4099,15 +4263,7 @@ def create_repo_intelligence_tools(
         except (ValueError, OSError) as exc:
             return _safe_error(exc, "invalid_arguments" if isinstance(exc, ValueError) else "internal_error")
 
-        partial_notes: list[str] = []
-        if snap.files_truncated:
-            partial_notes.append(f"file_limit={eff_file_cap}")
-        if snap.symbols_truncated:
-            partial_notes.append(f"symbol_limit={eff_index_symbols}")
-        if snap.per_file_symbols_truncated:
-            partial_notes.append(f"per_file_symbol_limit={eff_symbols_per_file}")
-        if snap.deadline_reached:
-            partial_notes.append(f"deadline={eff_deadline}s")
+        partial_notes = _partial_reasons(snap, include_symbols=True)
         scan_label = f"partial ({', '.join(partial_notes)})" if partial_notes else "complete"
 
         q_lower = cleaned_query.lower()
@@ -4206,6 +4362,7 @@ def create_repo_intelligence_tools(
         max_results: int = DEFAULT_SYMBOL_REF_RESULTS,
     ) -> str:
         """Find static AST-only references for `symbol` (ID, canonical name, or name) across callers in `path`, ranked with confirmed hits first and bounded by `max_results`. Classifies confidence as confirmed, ambiguous, heuristic_attr, or unresolved; check Scan header for partial/truncated scans."""
+        full_snap: RepoIndexSnapshot | None = None
         try:
             if not isinstance(include_ambiguous, bool):
                 return _format_error_text(
@@ -4243,7 +4400,17 @@ def create_repo_intelligence_tools(
         except PathSecurityError as exc:
             return _safe_error(exc, "path_security")
         except FileNotFoundError as exc:
-            return _safe_error(exc, "not_found")
+            target_rel = (
+                _resolve_optional_rel_file(symbol.split("::", 1)[0])
+                if isinstance(symbol, str) and "::" in symbol
+                else None
+            )
+            return _format_not_found_error(
+                exc,
+                full_snap,
+                include_symbols=True,
+                target_rel_path=target_rel,
+            )
         except (ValueError, OSError) as exc:
             return _safe_error(exc, "invalid_arguments" if isinstance(exc, ValueError) else "internal_error")
 
@@ -4275,20 +4442,14 @@ def create_repo_intelligence_tools(
             caller_paths,
         )
 
-        partial_notes: list[str] = []
-        if full_snap.files_truncated:
-            partial_notes.append(f"file_limit={eff_file_cap}")
-        if full_snap.symbols_truncated:
-            partial_notes.append(f"symbol_limit={eff_index_symbols}")
-        if full_snap.per_file_symbols_truncated:
-            partial_notes.append(f"per_file_symbol_limit={eff_symbols_per_file}")
+        partial_notes = _partial_reasons(full_snap, include_symbols=True)
         if refs_trunc:
             partial_notes.append(f"ref_limit={eff_index_refs}")
         if per_file_refs_trunc:
             partial_notes.append(f"per_file_ref_limit={eff_refs_per_file}")
         if per_file_bindings_trunc:
             partial_notes.append(f"per_file_binding_limit={eff_bindings_per_file}")
-        if full_snap.deadline_reached or ref_deadline:
+        if ref_deadline and not full_snap.deadline_reached:
             partial_notes.append(f"deadline={eff_deadline}s")
         scan_label = f"partial ({', '.join(partial_notes)})" if partial_notes else "complete"
 

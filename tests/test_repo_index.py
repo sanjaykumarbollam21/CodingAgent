@@ -7,9 +7,11 @@ from tools.repo_index import (
     DEFAULT_MAX_OUTPUT_CHARS,
     MAX_BINDINGS_PER_FILE,
     MAX_GRAPH_EDGES_INDEX_LIMIT,
+    MAX_INDEX_FILES_LIMIT,
     MAX_INDEX_REFERENCES,
     MAX_INDEX_SYMBOLS,
     MAX_MRO_HOPS,
+    MAX_PARSED_CACHE_ENTRIES,
     MAX_REEXPORT_HOPS,
     MAX_REFS_PER_FILE,
     MAX_SYMBOL_META_CHARS,
@@ -1192,7 +1194,7 @@ def test_symbol_references_bounds_priority_security_cache_and_isolation(
 
     deadlined = _index_map(ws, scan_deadline_seconds=0.0)
     dl_out = deadlined["symbol_references"].invoke({"symbol": "op"})
-    assert "deadline=" in dl_out or "not_found" in dl_out
+    assert "deadline=" in dl_out
 
     # Output cap enforcement
     tiny_out = _index_map(ws, max_output_chars=350)["symbol_references"].invoke({"symbol": "op"})
@@ -2058,3 +2060,451 @@ def test_match_pattern_bindings_references_and_scope_isolation(tmp_path: Path) -
     )
     assert "trunc_match.py:L9:" not in trunc_out.split("Ambiguous/Heuristic Candidates:")[0]
     assert "per_file_binding_limit=4" in trunc_out
+
+
+def test_partial_scan_not_found_honesty_and_node_cap_metadata(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from agent.errors import classify_tool_output
+
+    secret = "super_secret_token_8b32"
+    ws = tmp_path / "partial_honesty_ws"
+    ws.mkdir()
+    (ws / "a_first.py").write_text(
+        "def a1() -> int:\n    return 1\n\ndef a2() -> int:\n    return 2\n",
+        encoding="utf-8",
+    )
+    (ws / "b_syms.py").write_text(
+        "".join(f"def sym_{i}() -> int:\n    return {i}\n" for i in range(6)),
+        encoding="utf-8",
+    )
+    (ws / "c_clean.py").write_text("def clean_fn() -> int:\n    return 9\n", encoding="utf-8")
+    (ws / "d_edge.py").write_text("import a_first\nimport z_last\n", encoding="utf-8")
+    (ws / "z_last.py").write_text("def zeta() -> int:\n    return 99\n", encoding="utf-8")
+
+    # Complete scan keeps concise Error [not_found] without partial-scan noise
+    full_tools = _index_map(ws, redact_fn=lambda text: text.replace(secret, "[REDACTED]"))
+    comp_sr = full_tools["symbol_references"].invoke({"symbol": f"missing_{secret}"})
+    comp_ig = full_tools["import_graph"].invoke({"target": f"missing_{secret}"})
+    assert comp_sr.startswith("Error [not_found]:")
+    assert comp_ig.startswith("Error [not_found]:")
+    assert "Incomplete index scan" not in comp_sr
+    assert "Incomplete index scan" not in comp_ig
+    assert secret not in comp_sr
+    assert secret not in comp_ig
+
+    # 1. File limit truncation affects both import_graph and symbol_references
+    file_limited = _index_map(ws, max_index_files=1, max_output_chars=450)
+    ig_fl = file_limited["import_graph"].invoke({"target": "z_last"})
+    sr_fl = file_limited["symbol_references"].invoke({"symbol": "zeta"})
+    assert ig_fl.startswith("Error [not_found]:")
+    assert sr_fl.startswith("Error [not_found]:")
+    assert "file_limit=1" in ig_fl and "may have been omitted from the index" in ig_fl
+    assert "file_limit=1" in sr_fl and "may have been omitted from the index" in sr_fl
+    assert len(sr_fl) <= 450
+    sr_err = classify_tool_output(sr_fl, tool_name="symbol_references")
+    ig_err = classify_tool_output(ig_fl, tool_name="import_graph")
+    assert sr_err is not None and sr_err.category == "not_found"
+    assert ig_err is not None and ig_err.category == "not_found"
+
+    # 2. Node-cap truncation reports graph_node_limit (not file_limit) in repo_map, import_graph, & symbol_references
+    node_limited = _index_map(ws, max_index_files=50, max_graph_nodes=1)
+    rm_nl = node_limited["repo_map"].invoke({})
+    ig_nl = node_limited["import_graph"].invoke({"target": "z_last"})
+    sr_nl = node_limited["symbol_references"].invoke({"symbol": "zeta"})
+    assert "graph_node_limit=1" in rm_nl and "file_limit=" not in rm_nl
+    assert "graph_node_limit=1" in ig_nl and "file_limit=" not in ig_nl
+    assert "graph_node_limit=1" in sr_nl and "file_limit=" not in sr_nl
+
+    # 3. Symbol-limit and per-file-symbol-limit only apply to symbol_references, NOT import_graph(target=...)
+    sym_limited = _index_map(ws, max_index_symbols=3)
+    sr_sl = sym_limited["symbol_references"].invoke({"symbol": "zeta"})
+    ig_sl_missing = sym_limited["import_graph"].invoke({"target": "never_existed"})
+    assert sr_sl.startswith("Error [not_found]:") and "symbol_limit=3" in sr_sl
+    assert ig_sl_missing.startswith("Error [not_found]:")
+    assert "Incomplete index scan" not in ig_sl_missing
+
+    per_file_limited = _index_map(ws, max_symbols_per_file=2)
+    sr_pfl = per_file_limited["symbol_references"].invoke({"symbol": "sym_5"})
+    assert sr_pfl.startswith("Error [not_found]:") and "per_file_symbol_limit=2" in sr_pfl
+
+    # 4. Edges truncated alone does NOT make import_graph(target=missing) claim missing-module uncertainty
+    edge_limited = _index_map(ws, max_graph_edges=1)
+    ig_el = edge_limited["import_graph"].invoke({"target": "never_existed"})
+    assert ig_el.startswith("Error [not_found]:")
+    assert "Incomplete index scan" not in ig_el
+    assert "graph_edge_limit" not in ig_el
+
+    # 5. Deterministic deadline truncation produces partial-scan not_found for both tools
+    ticks = iter([100.0, 100.01, 101.0, 200.0, 200.01, 201.0])
+    monkeypatch.setattr("tools.repo_index.time.monotonic", lambda: next(ticks, 999.0))
+    dl_tools = _index_map(ws, scan_deadline_seconds=0.5)
+    ig_dl = dl_tools["import_graph"].invoke({"target": "z_last"})
+    sr_dl = dl_tools["symbol_references"].invoke({"symbol": "zeta"})
+    assert ig_dl.startswith("Error [not_found]:") and "deadline=0.5s" in ig_dl
+    assert sr_dl.startswith("Error [not_found]:") and "deadline=0.5s" in sr_dl
+    monkeypatch.undo()
+
+    # 6. Oversized / unreadable file and syntax parse failure honesty
+    (ws / "o_big.py").write_text("# " + ("y" * 260) + "\ndef huge_fn() -> int:\n    return 0\n", encoding="utf-8")
+    (ws / "p_bad.py").write_text("def broken(:\n    pass\n", encoding="utf-8")
+    tight_ws_tools = _index_map(
+        ws,
+        max_file_bytes=250,
+        redact_fn=lambda text: text.replace(secret, "[REDACTED]"),
+    )
+    ig_skip = tight_ws_tools["import_graph"].invoke({"target": "o_big.py"})
+    ig_skip_mod = tight_ws_tools["import_graph"].invoke({"target": "o_big"})
+    ig_unrelated_path = tight_ws_tools["import_graph"].invoke({"target": "nonexistent_mod.py"})
+    sr_skip = tight_ws_tools["symbol_references"].invoke({"symbol": "huge_fn"})
+    sr_parse = tight_ws_tools["symbol_references"].invoke({"symbol": "broken"})
+    sr_clean_qual = tight_ws_tools["symbol_references"].invoke({"symbol": "c_clean.py::truly_missing"})
+
+    assert ig_skip.startswith("Error [not_found]:") and "skipped_files=1" in ig_skip
+    assert ig_skip_mod.startswith("Error [not_found]:") and "skipped_files=1" in ig_skip_mod
+    assert "Incomplete index scan" not in ig_unrelated_path
+    assert sr_skip.startswith("Error [not_found]:")
+    assert "skipped_files=1" in sr_skip and "parse_errors=1" in sr_skip
+    assert sr_parse.startswith("Error [not_found]:") and "parse_errors=1" in sr_parse
+    assert "Incomplete index scan" not in sr_clean_qual
+
+
+def test_parsed_cache_lru_bounds_invalidation_isolation_and_concurrency(tmp_path: Path) -> None:
+    from collections import OrderedDict
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _get_cache(tool: object) -> OrderedDict:
+        seen: set[int] = set()
+
+        def _walk(obj: object) -> OrderedDict | None:
+            if id(obj) in seen:
+                return None
+            seen.add(id(obj))
+            func_obj = getattr(obj, "func", obj)
+            closure = getattr(func_obj, "__closure__", None)
+            code = getattr(func_obj, "__code__", None)
+            if closure and code:
+                for fname, cell in zip(code.co_freevars, closure):
+                    val = cell.cell_contents
+                    if fname == "parsed_cache" and isinstance(val, OrderedDict):
+                        return val
+                    hit = _walk(val)
+                    if hit is not None:
+                        return hit
+            return None
+
+        found = _walk(tool)
+        assert found is not None
+        return found
+
+    assert MAX_PARSED_CACHE_ENTRIES == MAX_INDEX_FILES_LIMIT == 2000
+
+    # 1. Exact LRU retention, eviction, deleted-file eviction, and reparse correctness
+    ws = tmp_path / "lru_ws"
+    ws.mkdir()
+    for name in ("a", "b", "c", "d", "e"):
+        (ws / f"{name}.py").write_text(f"def fn_{name}() -> int:\n    return 1\n", encoding="utf-8")
+
+    lru_tools = _index_map(ws, max_parsed_cache_entries=3)
+    cache = _get_cache(lru_tools["repo_map"])
+    assert isinstance(cache, OrderedDict)
+
+    for name in ("a", "b", "c"):
+        assert f"fn_{name}" in lru_tools["symbol_search"].invoke({"path": f"{name}.py", "query": f"fn_{name}"})
+    assert list(cache.keys()) == ["a.py", "b.py", "c.py"]
+
+    # Touch a.py so it becomes MRU, then insert d.py -> evicts b.py (oldest)
+    assert "fn_a" in lru_tools["symbol_search"].invoke({"path": "a.py", "query": "fn_a"})
+    assert list(cache.keys()) == ["b.py", "c.py", "a.py"]
+    assert "fn_d" in lru_tools["symbol_search"].invoke({"path": "d.py", "query": "fn_d"})
+    assert list(cache.keys()) == ["c.py", "a.py", "d.py"]
+    assert len(cache) == 3
+
+    # Delete c.py (outside subsequent single-file scans) and scan e.py -> c.py is LRU-evicted
+    (ws / "c.py").unlink()
+    assert "fn_a" in lru_tools["symbol_search"].invoke({"path": "a.py", "query": "fn_a"})
+    assert "fn_e" in lru_tools["symbol_search"].invoke({"path": "e.py", "query": "fn_e"})
+    assert "c.py" not in cache
+    assert len(cache) == 3
+
+    # Modify evicted b.py and rescan -> reparses fresh AST
+    (ws / "b.py").write_text("def fn_b_v2() -> int:\n    return 2\n", encoding="utf-8")
+    assert "b.py::fn_b_v2" in lru_tools["symbol_search"].invoke({"path": "b.py", "query": "fn_b_v2"})
+    assert len(cache) == 3
+
+    # Delete and recreate e.py + verify multi-scope consistency & root pruning
+    (ws / "e.py").unlink()
+    (ws / "e.py").write_text("def fn_e_recreated() -> int:\n    return 3\n", encoding="utf-8")
+    assert "e.py::fn_e_recreated" in lru_tools["symbol_search"].invoke({"path": "e.py", "query": "fn_e_recreated"})
+    assert "e.py::fn_e_recreated" in lru_tools["symbol_search"].invoke({"query": "fn_e_recreated"})
+    # Root directory scan prunes any deleted entries if present
+    (ws / "d.py").unlink()
+    assert "d.py" not in lru_tools["repo_map"].invoke({})
+    assert "d.py" not in cache
+
+    # 2. Workspace isolation across distinct tool closures
+    other_ws = tmp_path / "other_lru_ws"
+    other_ws.mkdir()
+    (other_ws / "only_other.py").write_text("def other_fn(): pass\n", encoding="utf-8")
+    other_tools = _index_map(other_ws, max_parsed_cache_entries=3)
+    other_cache = _get_cache(other_tools["repo_map"])
+    assert "other_fn" in other_tools["symbol_search"].invoke({})
+    assert list(other_cache.keys()) == ["only_other.py"]
+    assert "only_other.py" not in cache
+
+    # 3. Concurrent scans with LRU eviction and file updates must not corrupt cache or snapshots
+    conc_ws = tmp_path / "conc_lru_ws"
+    for d in range(4):
+        sub = conc_ws / f"p_{d}"
+        sub.mkdir(parents=True)
+        for j in range(4):
+            (sub / f"m_{j}.py").write_text(
+                f"def c_{d}_{j}() -> int:\n    return {d + j}\n",
+                encoding="utf-8",
+            )
+    conc_tools = _index_map(conc_ws, max_parsed_cache_entries=6)
+    conc_cache = _get_cache(conc_tools["repo_map"])
+
+    def _worker(idx: int) -> str:
+        sub_name = f"p_{idx % 4}"
+        mod_file = conc_ws / sub_name / "m_0.py"
+        if idx % 5 == 0:
+            mod_file.write_text(
+                f"def c_{idx % 4}_0() -> int:\n    return {idx}\n",
+                encoding="utf-8",
+            )
+        rm = conc_tools["repo_map"].invoke({"path": sub_name})
+        ss = conc_tools["symbol_search"].invoke({"path": sub_name, "query": f"c_{idx % 4}_"})
+        assert "Repository Python Map" in rm
+        assert f"c_{idx % 4}_0" in ss
+        return ss
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(_worker, range(24)))
+    assert len(results) == 24
+    assert len(conc_cache) <= 6
+
+    # 4. Default cache limit (MAX_PARSED_CACHE_ENTRIES=2000) stays bounded over >2,000 narrowed-scope files
+    bulk_ws = tmp_path / "bulk_default_cache_ws"
+    bulk_tools = _index_map(bulk_ws)
+    bulk_cache = _get_cache(bulk_tools["repo_map"])
+    for d in range(25):
+        sub = bulk_ws / f"d_{d:02d}"
+        sub.mkdir(parents=True)
+        for j in range(85):
+            (sub / f"f_{j:02d}.py").write_text(f"X = {j}\n", encoding="utf-8")
+        out = bulk_tools["repo_map"].invoke({"path": f"d_{d:02d}"})
+        assert "Indexed Modules: 85" in out
+        assert len(bulk_cache) <= MAX_PARSED_CACHE_ENTRIES
+    assert len(bulk_cache) == MAX_PARSED_CACHE_ENTRIES
+
+
+def _inspect_parsed_cache(tool: object):
+    from collections import OrderedDict
+
+    seen: set[int] = set()
+
+    def _walk(obj: object) -> OrderedDict | None:
+        if id(obj) in seen:
+            return None
+        seen.add(id(obj))
+        func_obj = getattr(obj, "func", obj)
+        closure = getattr(func_obj, "__closure__", None)
+        code = getattr(func_obj, "__code__", None)
+        if closure and code:
+            for fname, cell in zip(code.co_freevars, closure):
+                val = cell.cell_contents
+                if fname == "parsed_cache" and isinstance(val, OrderedDict):
+                    return val
+                hit = _walk(val)
+                if hit is not None:
+                    return hit
+        return None
+
+    found = _walk(tool)
+    assert found is not None
+    return found
+
+
+def test_parsed_cache_backward_mtime_refresh(tmp_path: Path, monkeypatch) -> None:
+    import tools.repo_index as repo_index_mod
+
+    ws = tmp_path / "backward_mtime_ws"
+    ws.mkdir()
+    mod_file = ws / "mod.py"
+    mod_file.write_text("def sym_v1() -> int:\n    return 1\n", encoding="utf-8")
+    st1 = mod_file.stat()
+    future_ns = st1.st_mtime_ns + 60_000_000_000
+    os.utime(mod_file, ns=(future_ns, future_ns))
+
+    tools = _index_map(ws)
+    cache = _inspect_parsed_cache(tools["repo_map"])
+    out1 = tools["symbol_search"].invoke({"path": "mod.py"})
+    assert "mod.py::sym_v1" in out1
+    cached_v1 = cache["mod.py"]
+    assert [s.name for s in cached_v1.raw_symbols] == ["sym_v1"]
+
+    # Rewrite with new symbol and move mtime backward below cached_v1.mtime_ns
+    mod_file.write_text("def sym_v2_refreshed() -> int:\n    return 2\n", encoding="utf-8")
+    backward_ns = st1.st_mtime_ns + 10_000_000_000
+    os.utime(mod_file, ns=(backward_ns, backward_ns))
+    st2 = mod_file.stat()
+    assert st2.st_mtime_ns < cached_v1.mtime_ns
+
+    out2 = tools["symbol_search"].invoke({"path": "mod.py"})
+    assert "mod.py::sym_v2_refreshed" in out2
+    assert "sym_v1" not in out2
+    cached_v2 = cache["mod.py"]
+    assert cached_v2 is not cached_v1
+    assert [s.name for s in cached_v2.raw_symbols] == ["sym_v2_refreshed"]
+    assert cached_v2.mtime_ns == st2.st_mtime_ns
+    assert cached_v2.size == st2.st_size
+
+    # Subsequent scan must reuse cached_v2 without re-parsing
+    parse_calls = 0
+    orig_extract = repo_index_mod._extract_raw_file_ast
+
+    def _counting_extract(*args, **kwargs):
+        nonlocal parse_calls
+        parse_calls += 1
+        return orig_extract(*args, **kwargs)
+
+    monkeypatch.setattr(repo_index_mod, "_extract_raw_file_ast", _counting_extract)
+    out3 = tools["symbol_search"].invoke({"path": "mod.py"})
+    assert "mod.py::sym_v2_refreshed" in out3
+    assert parse_calls == 0
+
+
+def test_parsed_cache_concurrent_stale_vs_new_insertion_race(tmp_path: Path, monkeypatch) -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    import tools.repo_index as repo_index_mod
+
+    ws = tmp_path / "race_ws"
+    ws.mkdir()
+    race_file = ws / "race_mod.py"
+    race_file.write_text("def race_v1() -> int:\n    return 1\n", encoding="utf-8")
+
+    tools = _index_map(ws)
+    cache = _inspect_parsed_cache(tools["repo_map"])
+
+    # Sequence 1: Thread A finishes parsing v1 after Thread B writes & caches v2
+    a_entered_parse = threading.Event()
+    a_may_finish_parse = threading.Event()
+    orig_extract = repo_index_mod._extract_raw_file_ast
+
+    def _hooked_extract(source: str, rel_path: str, *args, **kwargs):
+        res = orig_extract(source, rel_path, *args, **kwargs)
+        if rel_path == "race_mod.py" and "race_v1" in source:
+            a_entered_parse.set()
+            assert a_may_finish_parse.wait(timeout=5.0)
+        return res
+
+    monkeypatch.setattr(repo_index_mod, "_extract_raw_file_ast", _hooked_extract)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_a = pool.submit(tools["symbol_search"].invoke, {"path": "race_mod.py"})
+        assert a_entered_parse.wait(timeout=5.0)
+
+        race_file.write_text("def race_v2_live_content() -> int:\n    return 2\n", encoding="utf-8")
+        out_b = tools["symbol_search"].invoke({"path": "race_mod.py"})
+        assert "race_mod.py::race_v2_live_content" in out_b
+        assert [s.name for s in cache["race_mod.py"].raw_symbols] == ["race_v2_live_content"]
+
+        a_may_finish_parse.set()
+        _out_a = fut_a.result(timeout=5.0)
+
+    live_st = race_file.stat()
+    assert [s.name for s in cache["race_mod.py"].raw_symbols] == ["race_v2_live_content"]
+    assert cache["race_mod.py"].mtime_ns == live_st.st_mtime_ns
+    assert cache["race_mod.py"].ctime_ns == live_st.st_ctime_ns
+    assert cache["race_mod.py"].size == live_st.st_size
+    monkeypatch.undo()
+
+    # Sequence 2: Thread A checks post-parse stat for v2 BEFORE Thread B updates file to v3 & caches v3
+    # (exercises reconciliation retry loop when `existing` changed between Thread A's post-stat & cache_lock).
+    a_checked_post_stat = threading.Event()
+    a_may_acquire_lock = threading.Event()
+    orig_stat = Path.stat
+    race_stat_calls = 0
+    stat_call_lock = threading.Lock()
+
+    def _hooked_stat(self: Path, *args, **kwargs):
+        nonlocal race_stat_calls
+        res = orig_stat(self, *args, **kwargs)
+        if self.name == "race_mod.py" and threading.current_thread().name.startswith("ThreadPoolExecutor"):
+            with stat_call_lock:
+                race_stat_calls += 1
+                idx = race_stat_calls
+            # Call 1 = Thread A initial lookup stat; Call 2 = Thread A post-parse live stat
+            if idx == 2:
+                a_checked_post_stat.set()
+                assert a_may_acquire_lock.wait(timeout=5.0)
+        return res
+
+    # Clear cache first so both Thread A and Thread B start from cache miss cleanly
+    race_file.unlink()
+    tools["repo_map"].invoke({})
+    race_file.write_text("def race_v2_old() -> int:\n    return 20\n", encoding="utf-8")
+
+    monkeypatch.setattr(Path, "stat", _hooked_stat)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_a2 = pool.submit(tools["symbol_search"].invoke, {"path": "race_mod.py"})
+        assert a_checked_post_stat.wait(timeout=5.0)
+
+        # On main thread, replace file with v3 (backward mtime_ns as well!) and cache v3
+        v2_st = orig_stat(race_file)
+        race_file.write_text("def race_v3_final_winner() -> int:\n    return 30\n", encoding="utf-8")
+        older_v3_ns = v2_st.st_mtime_ns - 5_000_000_000
+        os.utime(race_file, ns=(older_v3_ns, older_v3_ns))
+        out_v3 = tools["symbol_search"].invoke({"path": "race_mod.py"})
+        assert "race_mod.py::race_v3_final_winner" in out_v3
+
+        a_may_acquire_lock.set()
+        _out_a2 = fut_a2.result(timeout=5.0)
+
+    monkeypatch.undo()
+    final_st = race_file.stat()
+    assert [s.name for s in cache["race_mod.py"].raw_symbols] == ["race_v3_final_winner"]
+    assert cache["race_mod.py"].mtime_ns == final_st.st_mtime_ns
+    assert cache["race_mod.py"].size == final_st.st_size
+    assert "race_mod.py::race_v3_final_winner" in tools["symbol_search"].invoke({"path": "race_mod.py"})
+
+
+def test_parsed_cache_file_modified_during_parse_not_cached(tmp_path: Path, monkeypatch) -> None:
+    import tools.repo_index as repo_index_mod
+
+    ws = tmp_path / "during_parse_ws"
+    ws.mkdir()
+    target = ws / "during.py"
+    target.write_text("def cached_v0() -> int:\n    return 0\n", encoding="utf-8")
+
+    tools = _index_map(ws)
+    cache = _inspect_parsed_cache(tools["repo_map"])
+    assert "during.py::cached_v0" in tools["symbol_search"].invoke({"path": "during.py"})
+    assert "during.py" in cache
+
+    # Advance file to v1 (larger size), then mutate again to v2 during v1's AST parse
+    target.write_text("def transient_v1_being_parsed() -> int:\n    return 1\n", encoding="utf-8")
+    orig_extract = repo_index_mod._extract_raw_file_ast
+
+    def _mutate_during_parse(source: str, rel_path: str, *args, **kwargs):
+        res = orig_extract(source, rel_path, *args, **kwargs)
+        if rel_path == "during.py":
+            target.write_text(
+                "def recovered_v2_after_mid_parse_edit() -> int:\n    return 222\n",
+                encoding="utf-8",
+            )
+        return res
+
+    monkeypatch.setattr(repo_index_mod, "_extract_raw_file_ast", _mutate_during_parse)
+    _mid_out = tools["symbol_search"].invoke({"path": "during.py"})
+    # Neither stale cached_v0 nor stale transient_v1 may remain cached as current
+    assert "during.py" not in cache
+
+    monkeypatch.undo()
+    recovered = tools["symbol_search"].invoke({"path": "during.py"})
+    assert "during.py::recovered_v2_after_mid_parse_edit" in recovered
+    assert [s.name for s in cache["during.py"].raw_symbols] == [
+        "recovered_v2_after_mid_parse_edit"
+    ]
