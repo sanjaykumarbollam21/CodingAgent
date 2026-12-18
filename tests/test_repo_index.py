@@ -1857,3 +1857,204 @@ def test_recovery_canonicalization_distinguishes_rooted_and_relative_paths() -> 
             compute_action_signature(tool_name, {"symbol": "foo", "path": "/pkg"})
             != compute_action_signature(tool_name, {"symbol": "foo", "path": "//pkg"})
         )
+
+
+def test_explicit_ignored_dir_scopes_rejected_consistently(tmp_path: Path) -> None:
+    ws = tmp_path / "ignored_scope_ws"
+    (ws / ".venv" / "lib").mkdir(parents=True)
+    (ws / ".git" / "hooks").mkdir(parents=True)
+    (ws / "node_modules" / "pkg").mkdir(parents=True)
+    (ws / "__pycache__").mkdir(parents=True)
+    (ws / "src" / "valid_pkg" / "sub" / "__pycache__").mkdir(parents=True)
+
+    (ws / ".venv" / "lib" / "secret_op.py").write_text("def venv_op():\n    return 1\n", encoding="utf-8")
+    (ws / ".git" / "hooks" / "git_mod.py").write_text("def git_op():\n    return 2\n", encoding="utf-8")
+    (ws / "node_modules" / "pkg" / "js_py.py").write_text("def nm_op():\n    return 3\n", encoding="utf-8")
+    (ws / "__pycache__" / "cached.py").write_text("def cache_op():\n    return 4\n", encoding="utf-8")
+    (ws / "src" / "valid_pkg" / "sub" / "__pycache__" / "nested_cached.py").write_text(
+        "def nested_cache_op():\n    return 5\n",
+        encoding="utf-8",
+    )
+    (ws / "src" / "valid_pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (ws / "src" / "valid_pkg" / "real_mod.py").write_text(
+        "def real_fn() -> int:\n    return 42\n\ndef caller() -> int:\n    return real_fn()\n",
+        encoding="utf-8",
+    )
+    (ws / ".env").write_text("SECRET_TOKEN=topsecret\n", encoding="utf-8")
+
+    tools = _index_map(ws)
+    ignored_dir_targets = (
+        ".venv",
+        ".venv/lib",
+        ".git",
+        ".git/hooks",
+        "node_modules",
+        "node_modules/pkg",
+        "__pycache__",
+        "src/valid_pkg/sub/__pycache__",
+    )
+    for target in ignored_dir_targets:
+        for out in (
+            tools["repo_map"].invoke({"path": target}),
+            tools["import_graph"].invoke({"path": target}),
+            tools["symbol_search"].invoke({"path": target}),
+            tools["symbol_references"].invoke({"symbol": "real_fn", "path": target}),
+        ):
+            assert out.startswith("Error [path_security]:"), f"{target} was not rejected: {out}"
+            assert "venv_op" not in out
+            assert "git_op" not in out
+            assert "nm_op" not in out
+            assert "cache_op" not in out
+
+    # Files inside ignored directories and .env remain blocked too
+    for file_target in (
+        ".venv/lib/secret_op.py",
+        "src/valid_pkg/sub/__pycache__/nested_cached.py",
+        ".env",
+    ):
+        for out in (
+            tools["symbol_search"].invoke({"path": file_target}),
+            tools["symbol_references"].invoke({"symbol": "real_fn", "path": file_target}),
+        ):
+            assert out.startswith("Error [path_security]:"), f"{file_target} was not rejected: {out}"
+
+    for out in (
+        tools["repo_map"].invoke({"path": ".env"}),
+        tools["import_graph"].invoke({"path": ".env"}),
+    ):
+        assert out.startswith("Error [path_security]:")
+
+    # Normal non-ignored directories and valid Python file targets continue working
+    assert "real_mod.py" in tools["repo_map"].invoke({"path": "src/valid_pkg"})
+    ig_dir = tools["import_graph"].invoke({"path": "src/valid_pkg"})
+    assert "scope=src/valid_pkg" in ig_dir
+    assert "Modules: 2" in ig_dir
+    assert "Import Graph for src/valid_pkg/real_mod.py" in tools["import_graph"].invoke(
+        {"path": "src/valid_pkg", "target": "src/valid_pkg/real_mod.py"}
+    )
+    assert "real_fn" in tools["symbol_search"].invoke({"path": "src/valid_pkg"})
+    assert "real_fn" in tools["symbol_search"].invoke({"path": "src/valid_pkg/real_mod.py"})
+    ref_dir = tools["symbol_references"].invoke({"symbol": "real_fn", "path": "src/valid_pkg"})
+    ref_file = tools["symbol_references"].invoke(
+        {"symbol": "real_fn", "path": "src/valid_pkg/real_mod.py"}
+    )
+    assert "Confirmed References (1 of 1):" in ref_dir
+    assert "real_mod.py:L5:" in ref_file
+
+
+def test_match_pattern_bindings_references_and_scope_isolation(tmp_path: Path) -> None:
+    ws = tmp_path / "match_ws"
+    ws.mkdir()
+
+    (ws / "match_mod.py").write_text(
+        "def case_fn() -> int:\n"
+        "    return 1\n\n"
+        "def star_fn() -> int:\n"
+        "    return 2\n\n"
+        "def map_fn() -> int:\n"
+        "    return 3\n\n"
+        "def as_fn() -> int:\n"
+        "    return 4\n",
+        encoding="utf-8",
+    )
+    (ws / "model_mod.py").write_text(
+        "class TargetClass:\n"
+        "    pass\n\n"
+        "CONST_VAL = 99\n"
+        "MAP_KEY = 'item'\n",
+        encoding="utf-8",
+    )
+    (ws / "match_user.py").write_text(
+        "from match_mod import as_fn, case_fn, map_fn, star_fn\n\n"
+        "def f(value):\n"
+        "    match value:\n"
+        "        case case_fn:\n"
+        "            return case_fn()\n"
+        "    return 0\n\n"
+        "def nested_captures(seq, mapping):\n"
+        "    match seq:\n"
+        "        case [1, *star_fn] as as_fn:\n"
+        "            return star_fn() + as_fn()\n"
+        "    match mapping:\n"
+        "        case {'k': (x, as_fn), **map_fn}:\n"
+        "            return map_fn() + as_fn()\n"
+        "    return 0\n\n"
+        "def g():\n"
+        "    match 1:\n"
+        "        case _:\n"
+        "            return case_fn()\n",
+        encoding="utf-8",
+    )
+    (ws / "pattern_refs.py").write_text(
+        "import model_mod\n"
+        "from model_mod import TargetClass\n\n"
+        "def inspect_unqual(value) -> bool:\n"
+        "    match value:\n"
+        "        case TargetClass():\n"
+        "            return True\n"
+        "    return False\n\n"
+        "def inspect_qual(value, mapping) -> int:\n"
+        "    match value:\n"
+        "        case model_mod.TargetClass():\n"
+        "            return 1\n"
+        "        case model_mod.CONST_VAL:\n"
+        "            return model_mod.CONST_VAL\n"
+        "    match mapping:\n"
+        "        case {model_mod.MAP_KEY: captured}:\n"
+        "            return 2\n"
+        "    return 0\n",
+        encoding="utf-8",
+    )
+
+    tools = _index_map(ws)
+
+    # A & F: Capture shadowing inside `f` does not produce confirmed call,
+    # while `g()` and import statement remain confirmed.
+    case_refs = tools["symbol_references"].invoke({"symbol": "match_mod.py::case_fn"})
+    assert "Confirmed References (2 of 2):" in case_refs
+    assert "match_user.py:L1:" in case_refs
+    assert "match_user.py:L21:" in case_refs
+    assert "match_user.py:L6:" not in case_refs
+
+    # B: Nested MatchAs, MatchStar, and MatchMapping captures shadow imported symbols.
+    for sym_name in ("star_fn", "map_fn", "as_fn"):
+        out = tools["symbol_references"].invoke({"symbol": f"match_mod.py::{sym_name}"})
+        assert "Confirmed References (1 of 1):" in out, out
+        assert "match_user.py:L1:" in out
+
+    # C: Class-pattern references (unqualified and qualified)
+    cls_refs = tools["symbol_references"].invoke({"symbol": "model_mod.py::TargetClass"})
+    assert "Confirmed References (3 of 3):" in cls_refs
+    assert "pattern_refs.py:L2:" in cls_refs
+    assert "pattern_refs.py:L6:" in cls_refs
+    assert "pattern_refs.py:L12:" in cls_refs
+
+    # D: Value-pattern and mapping-key value references (without creating local capture bindings)
+    const_refs = tools["symbol_references"].invoke({"symbol": "model_mod.py::CONST_VAL"})
+    assert "Confirmed References (2 of 2):" in const_refs
+    assert "pattern_refs.py:L14:" in const_refs
+    assert "pattern_refs.py:L15:" in const_refs
+
+    map_key_refs = tools["symbol_references"].invoke({"symbol": "model_mod.py::MAP_KEY"})
+    assert "Confirmed References (1 of 1):" in map_key_refs
+    assert "pattern_refs.py:L17:" in map_key_refs
+
+    # E: Binding truncation prevents missed pattern captures from causing false confirmed refs
+    (ws / "trunc_match.py").write_text(
+        "from match_mod import case_fn\n\n"
+        "def h(value):\n"
+        "    b1 = 1\n"
+        "    b2 = 2\n"
+        "    b3 = 3\n"
+        "    match value:\n"
+        "        case case_fn:\n"
+        "            return case_fn()\n"
+        "    return 0\n",
+        encoding="utf-8",
+    )
+    trunc_tools = _index_map(ws, max_bindings_per_file=4)
+    trunc_out = trunc_tools["symbol_references"].invoke(
+        {"symbol": "match_mod.py::case_fn", "path": "trunc_match.py"}
+    )
+    assert "trunc_match.py:L9:" not in trunc_out.split("Ambiguous/Heuristic Candidates:")[0]
+    assert "per_file_binding_limit=4" in trunc_out

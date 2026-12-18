@@ -1102,6 +1102,84 @@ def _extract_raw_file_ast(
                 elif tail is not None:
                     _collect_expr_refs(t.value, scope_id, "name_read")
 
+    def _collect_match_pattern_effects(
+        pattern: ast.AST,
+        scope_id: int,
+        default_lineno: int,
+        default_col: int,
+    ) -> None:
+        """Iteratively capture local bindings and symbol refs inside a match case pattern."""
+        pattern_stack: list[ast.AST] = [pattern]
+        while pattern_stack:
+            pat = pattern_stack.pop()
+            p_ln = getattr(pat, "lineno", default_lineno)
+            p_col = getattr(pat, "col_offset", default_col) or 0
+            p_name = type(pat).__name__
+
+            if p_name == "MatchAs":
+                cap_name = getattr(pat, "name", None)
+                if isinstance(cap_name, str) and cap_name:
+                    _add_binding(
+                        _RawScopeBinding(
+                            scope_id=scope_id,
+                            name=cap_name,
+                            kind="local",
+                            lineno=p_ln,
+                            col_offset=p_col,
+                        )
+                    )
+                sub_pat = getattr(pat, "pattern", None)
+                if sub_pat is not None:
+                    pattern_stack.append(sub_pat)
+            elif p_name == "MatchStar":
+                star_name = getattr(pat, "name", None)
+                if isinstance(star_name, str) and star_name:
+                    _add_binding(
+                        _RawScopeBinding(
+                            scope_id=scope_id,
+                            name=star_name,
+                            kind="local",
+                            lineno=p_ln,
+                            col_offset=p_col,
+                        )
+                    )
+            elif p_name == "MatchMapping":
+                rest_name = getattr(pat, "rest", None)
+                if isinstance(rest_name, str) and rest_name:
+                    _add_binding(
+                        _RawScopeBinding(
+                            scope_id=scope_id,
+                            name=rest_name,
+                            kind="local",
+                            lineno=p_ln,
+                            col_offset=p_col,
+                        )
+                    )
+                for key_expr in getattr(pat, "keys", ()):
+                    if key_expr is not None:
+                        _collect_expr_refs(key_expr, scope_id, "name_read")
+                for sub_pat in reversed(list(getattr(pat, "patterns", ()))):
+                    if sub_pat is not None:
+                        pattern_stack.append(sub_pat)
+            elif p_name == "MatchClass":
+                cls_expr = getattr(pat, "cls", None)
+                if cls_expr is not None:
+                    _collect_expr_refs(cls_expr, scope_id, "name_read")
+                for kwd_pat in reversed(list(getattr(pat, "kwd_patterns", ()))):
+                    if kwd_pat is not None:
+                        pattern_stack.append(kwd_pat)
+                for pos_pat in reversed(list(getattr(pat, "patterns", ()))):
+                    if pos_pat is not None:
+                        pattern_stack.append(pos_pat)
+            elif p_name == "MatchValue":
+                val_expr = getattr(pat, "value", None)
+                if val_expr is not None:
+                    _collect_expr_refs(val_expr, scope_id, "name_read")
+            elif p_name in {"MatchSequence", "MatchOr"}:
+                for sub_pat in reversed(list(getattr(pat, "patterns", ()))):
+                    if sub_pat is not None:
+                        pattern_stack.append(sub_pat)
+
     def _iter_block_statements(stmt: ast.stmt) -> list[tuple[list[ast.stmt], bool]]:
         """Return child control-flow blocks under a non-definition compound statement."""
         blocks: list[tuple[list[ast.stmt], bool]] = []
@@ -1614,6 +1692,9 @@ def _extract_raw_file_ast(
                     if subj is not None:
                         _collect_expr_refs(subj, cur_sid, "name_read")
                     for case in getattr(stmt, "cases", ()):
+                        case_pat = getattr(case, "pattern", None)
+                        if case_pat is not None:
+                            _collect_match_pattern_effects(case_pat, cur_sid, lineno, col_offset)
                         guard = getattr(case, "guard", None)
                         if guard is not None:
                             _collect_expr_refs(guard, cur_sid, "name_read")
@@ -1826,6 +1907,15 @@ def create_repo_intelligence_tools(
         if msg.startswith("Error:"):
             return _format_error_text(f"Error [{category}]: {msg[len('Error:'):].strip()}")
         return _format_error_text(f"Error [{category}]: {msg or type(exc).__name__}")
+
+    def _ensure_not_ignored_scope(target: Path, raw_path: str, *, is_dir: bool) -> None:
+        """Reject explicit workspace scopes inside ignored directories."""
+        rel_parts = target.relative_to(resolved_workdir).parts
+        dir_parts = rel_parts if is_dir else rel_parts[:-1]
+        if any(part in ignored_dirs for part in dir_parts):
+            raise PathSecurityError(
+                f"Error [path_security]: path '{raw_path}' is inside an ignored directory."
+            )
 
     def _build_index_with_context(
         search_root: Path,
@@ -3599,6 +3689,7 @@ def create_repo_intelligence_tools(
                 return _format_error_text(
                     f"Error [invalid_arguments]: path '{path}' is not a directory."
                 )
+            _ensure_not_ignored_scope(search_root, path, is_dir=True)
 
             snap = _build_index(search_root)
         except PathSecurityError as exc:
@@ -3743,6 +3834,7 @@ def create_repo_intelligence_tools(
                 return _format_error_text(
                     f"Error [invalid_arguments]: path '{path}' is not a directory."
                 )
+            _ensure_not_ignored_scope(search_root, path, is_dir=True)
 
             snap = _build_index(search_root)
             resolved_target = _resolve_target_path(snap, target) if target is not None else None
@@ -3989,17 +4081,14 @@ def create_repo_intelligence_tools(
                 return _format_error_text(f"Error [not_found]: path '{path}' does not exist.")
 
             if target_path.is_dir():
+                _ensure_not_ignored_scope(target_path, path, is_dir=True)
                 snap = _build_index(target_path)
             elif target_path.is_file():
                 if target_path.suffix.lower() not in {".py", ".pyi"}:
                     return _format_error_text(
                         f"Error [invalid_arguments]: file '{path}' is not a Python (.py/.pyi) file."
                     )
-                rel_parent_parts = target_path.relative_to(resolved_workdir).parts[:-1]
-                if any(part in ignored_dirs for part in rel_parent_parts):
-                    return _format_error_text(
-                        f"Error [path_security]: path '{path}' is inside an ignored directory."
-                    )
+                _ensure_not_ignored_scope(target_path, path, is_dir=False)
                 snap = _build_index(target_path.parent, only_file=target_path)
             else:
                 return _format_error_text(
@@ -4137,18 +4226,10 @@ def create_repo_intelligence_tools(
                     return _format_error_text(
                         f"Error [invalid_arguments]: file '{path}' is not a Python (.py/.pyi) file."
                     )
-                rel_parent_parts = scope_target.relative_to(resolved_workdir).parts[:-1]
-                if any(part in ignored_dirs for part in rel_parent_parts):
-                    return _format_error_text(
-                        f"Error [path_security]: path '{path}' is inside an ignored directory."
-                    )
+                _ensure_not_ignored_scope(scope_target, path, is_dir=False)
                 scope_is_file = True
             elif scope_target.is_dir():
-                rel_dir_parts = scope_target.relative_to(resolved_workdir).parts
-                if any(part in ignored_dirs for part in rel_dir_parts):
-                    return _format_error_text(
-                        f"Error [path_security]: path '{path}' is inside an ignored directory."
-                    )
+                _ensure_not_ignored_scope(scope_target, path, is_dir=True)
                 scope_is_file = False
             else:
                 return _format_error_text(
