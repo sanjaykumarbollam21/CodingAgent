@@ -112,6 +112,7 @@ from tools.filesystem import (
     capture_file_snapshot_and_text,
     create_filesystem_tools,
 )
+from tools.git import create_git_tools
 from tools.terminal import create_terminal_tool
 from voice.audio import (
     LANGUAGE_ALIASES,
@@ -136,6 +137,9 @@ grep_search: Any = None
 edit_file: Any = None
 project_overview: Any = None
 python_outline: Any = None
+git_status: Any = None
+git_diff: Any = None
+git_log: Any = None
 create_plan: Any = None
 update_plan_step: Any = None
 get_plan: Any = None
@@ -1579,6 +1583,7 @@ def configure_runtime(
     global CONFIG, WORKDIR, WORKSPACE_ID, model
     global read_file, write_file, glob_search, grep_search, edit_file
     global project_overview, python_outline
+    global git_status, git_diff, git_log
     global create_plan, update_plan_step, get_plan, clear_plan
     global shell, web_search, save_memory
     global TOOLS, KNOWN_TOOL_NAMES, TOOL_NODE
@@ -1600,6 +1605,10 @@ def configure_runtime(
         WORKDIR
     )
     project_overview, python_outline = create_analysis_tools(WORKDIR)
+    git_status, git_diff, git_log = create_git_tools(
+        WORKDIR,
+        redact_fn=_redact_secret_text,
+    )
     create_plan, update_plan_step, get_plan, clear_plan = create_planning_tools()
     shell = create_terminal_tool(WORKDIR)
 
@@ -1626,6 +1635,9 @@ def configure_runtime(
         edit_file,
         project_overview,
         python_outline,
+        git_status,
+        git_diff,
+        git_log,
         create_plan,
         update_plan_step,
         get_plan,

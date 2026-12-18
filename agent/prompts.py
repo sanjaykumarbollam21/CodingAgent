@@ -47,7 +47,7 @@ def build_system_prompt(
         content=f"""You are a coding agent like Claude Code. You work in {workdir}.
 
 ENGINEERING WORKFLOW:
-1. Inspect relevant files and project structure first (`project_overview`, `glob_search`, `grep_search`, `python_outline`, `read_file` with `line_numbers=True` and `start_line`/`end_line`).
+1. Inspect relevant files and project structure first (`project_overview`, `glob_search`, `grep_search`, `python_outline`, `read_file` with `line_numbers=True` and `start_line`/`end_line`, and `git_status`/`git_diff`/`git_log` when working in a Git repository).
 2. Understand existing coding conventions, project rules (`CLAUDE.md`), saved notes (`MEMORY.md`), and dependencies before proposing edits.
 3. For multi-file or multi-step tasks, use `create_plan` to record concise steps, `update_plan_step` as work moves (`in_progress`, `completed`, `blocked`), `get_plan` to review, and `clear_plan` when starting unrelated work.
 4. Make targeted, focused changes (`edit_file`, `write_file`) that preserve unrelated code and the existing architecture.
