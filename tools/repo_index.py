@@ -42,6 +42,42 @@ DEFAULT_MAX_OUTPUT_CHARS = 16000
 DEFAULT_SCAN_DEADLINE_SECONDS = 10.0
 _MANIFEST_MAX_BYTES = 64 * 1024
 
+MAX_SYMBOLS_PER_FILE = 500
+MAX_INDEX_SYMBOLS = 20000
+MAX_SYMBOL_META_CHARS = 160
+DEFAULT_SYMBOL_SEARCH_RESULTS = 50
+MAX_SYMBOL_QUERY_CHARS = 200
+
+SymbolKind = Literal[
+    "class",
+    "function",
+    "async_function",
+    "method",
+    "async_method",
+    "nested_function",
+    "nested_async_function",
+    "constant",
+    "variable",
+    "class_attribute",
+    "type_alias",
+]
+
+_VALID_SYMBOL_KINDS: frozenset[str] = frozenset(
+    {
+        "class",
+        "function",
+        "async_function",
+        "method",
+        "async_method",
+        "nested_function",
+        "nested_async_function",
+        "constant",
+        "variable",
+        "class_attribute",
+        "type_alias",
+    }
+)
+
 ImportClassification = Literal[
     "local",
     "stdlib",
@@ -87,6 +123,50 @@ class ImportRecord:
 
 
 @dataclass(frozen=True)
+class _RawSymbolDef:
+    """Cached raw AST symbol definition prior to module/path identity resolution."""
+
+    name: str
+    qualname: str
+    parent_qualname: str | None
+    parent_lineno: int | None
+    parent_col: int | None
+    kind: SymbolKind
+    lineno: int
+    end_lineno: int
+    col_offset: int
+    decorators: tuple[str, ...] = ()
+    signature: str = ""
+    return_annotation: str = ""
+    annotation: str = ""
+    bases: tuple[str, ...] = ()
+    is_conditional: bool = False
+
+
+@dataclass(frozen=True)
+class SymbolRecord:
+    """Indexed Python symbol inside a validated workspace module."""
+
+    symbol_id: str
+    canonical_qname: str
+    name: str
+    qualname: str
+    module_name: str
+    rel_path: str
+    kind: SymbolKind
+    lineno: int
+    end_lineno: int
+    parent_symbol_id: str | None = None
+    decorators: tuple[str, ...] = ()
+    signature: str = ""
+    return_annotation: str = ""
+    annotation: str = ""
+    bases: tuple[str, ...] = ()
+    is_conditional: bool = False
+    is_duplicate_in_scope: bool = False
+
+
+@dataclass(frozen=True)
 class ModuleRecord:
     """Indexed Python source or stub module inside the validated workspace."""
 
@@ -97,6 +177,8 @@ class ModuleRecord:
     is_package: bool
     package_kind: Literal["regular", "namespace", "root_module", "non_package"]
     imports: tuple[ImportRecord, ...] = ()
+    symbols: tuple[SymbolRecord, ...] = ()
+    symbols_truncated: bool = False
     parse_error: str | None = None
 
 
@@ -131,17 +213,22 @@ class RepoIndexSnapshot:
     edges_truncated: bool
     deadline_reached: bool
     skipped_unreadable: tuple[tuple[str, str], ...]
+    symbols_by_id: dict[str, SymbolRecord]
+    symbols_truncated: bool = False
+    per_file_symbols_truncated: bool = False
 
 
 @dataclass(frozen=True)
 class _ParsedRawFile:
-    """Cached raw AST import tuples before cross-file resolution."""
+    """Cached raw AST import and symbol tuples before cross-file resolution."""
 
     rel_path: str
     mtime_ns: int
     ctime_ns: int
     size: int
     raw_imports: tuple[tuple[int, Literal["import", "from"], int, str, str, str | None], ...]
+    raw_symbols: tuple[_RawSymbolDef, ...]
+    symbols_truncated: bool
     parse_error: str | None
 
 
@@ -346,38 +433,415 @@ def _classify_module_location(
     return stem, pkg_dotted, source_root_rel, False, pkg_kind
 
 
-def _extract_raw_imports_from_source(
+def _truncate_meta(text: str, max_chars: int = MAX_SYMBOL_META_CHARS) -> str:
+    """Collapse whitespace and bound symbol metadata fields safely."""
+    collapsed = " ".join(text.split())
+    if len(collapsed) <= max_chars:
+        return collapsed
+    if max_chars <= 3:
+        return collapsed[:max_chars]
+    return collapsed[: max_chars - 3].rstrip() + "..."
+
+
+def _safe_unparse(node: ast.AST, max_chars: int = MAX_SYMBOL_META_CHARS) -> str:
+    """Unparse an AST expression safely without crashes or unbounded output."""
+    try:
+        raw = ast.unparse(node)
+    except (RecursionError, ValueError, TypeError):
+        return "<unparseable>"
+    return _truncate_meta(raw, max_chars)
+
+
+def _format_symbol_signature(
+    args: ast.arguments,
+    max_chars: int = MAX_SYMBOL_META_CHARS,
+) -> str:
+    """Format a Python function parameter list with bounded annotations and defaults."""
+    parts: list[str] = []
+
+    def _fmt_arg(a: ast.arg, default: ast.expr | None = None, prefix: str = "") -> str:
+        ann = f": {_safe_unparse(a.annotation, 64)}" if a.annotation is not None else ""
+        if default is not None:
+            dflt = _safe_unparse(default, 40)
+            eq = " = " if ann else "="
+            return f"{prefix}{a.arg}{ann}{eq}{dflt}"
+        return f"{prefix}{a.arg}{ann}"
+
+    pos_and_reg = list(args.posonlyargs) + list(args.args)
+    num_pos_reg = len(pos_and_reg)
+    defaults = list(args.defaults)
+    first_default_idx = num_pos_reg - len(defaults)
+
+    for idx, a in enumerate(pos_and_reg):
+        if args.posonlyargs and idx == len(args.posonlyargs):
+            parts.append("/")
+        dflt = defaults[idx - first_default_idx] if idx >= first_default_idx else None
+        parts.append(_fmt_arg(a, dflt))
+    if args.posonlyargs and not args.args:
+        parts.append("/")
+
+    if args.vararg is not None:
+        parts.append(_fmt_arg(args.vararg, prefix="*"))
+    elif args.kwonlyargs:
+        parts.append("*")
+
+    for a, kw_dflt in zip(args.kwonlyargs, args.kw_defaults):
+        parts.append(_fmt_arg(a, kw_dflt))
+
+    if args.kwarg is not None:
+        parts.append(_fmt_arg(args.kwarg, prefix="**"))
+
+    return _truncate_meta(f"({', '.join(parts)})", max_chars)
+
+
+def _is_constant_name(name: str) -> bool:
+    """Return True if a module-level identifier follows UPPER_CASE constant convention."""
+    return bool(name) and name.isupper() and any(ch.isalpha() for ch in name)
+
+
+def _extract_assign_names(targets: list[ast.expr]) -> list[str]:
+    """Extract bound variable names from Assign targets, skipping attributes/subscripts."""
+    names: list[str] = []
+    stack: list[ast.expr] = list(reversed(targets))
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.Name):
+            if node.id != "_":
+                names.append(node.id)
+        elif isinstance(node, (ast.Tuple, ast.List)):
+            for elt in reversed(node.elts):
+                stack.append(elt)
+        elif isinstance(node, ast.Starred):
+            stack.append(node.value)
+    return names
+
+
+def _extract_raw_file_ast(
     source: str,
     rel_path: str,
-) -> tuple[tuple[tuple[int, Literal["import", "from"], int, str, str, str | None], ...], str | None]:
-    """Parse Python AST safely without executing code and extract import statements."""
+    *,
+    max_symbols_per_file: int = MAX_SYMBOLS_PER_FILE,
+) -> tuple[
+    tuple[tuple[int, Literal["import", "from"], int, str, str, str | None], ...],
+    tuple[_RawSymbolDef, ...],
+    bool,
+    str | None,
+]:
+    """Parse Python AST safely without executing code; extract imports and bounded symbol definitions."""
     try:
         tree = ast.parse(source, filename=rel_path)
     except SyntaxError as exc:
         loc = f"L{exc.lineno}" if exc.lineno else "unknown location"
-        return (), f"SyntaxError at {loc}: {exc.msg}"
+        return (), (), False, f"SyntaxError at {loc}: {exc.msg}"
     except RecursionError:
-        return (), "RecursionError: AST nesting depth exceeded Python limit"
+        return (), (), False, "RecursionError: AST nesting depth exceeded Python limit"
 
-    extracted: list[tuple[int, Literal["import", "from"], int, str, str, str | None]] = []
-    try:
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    extracted.append(
-                        (node.lineno, "import", 0, alias.name, "", alias.asname)
-                    )
-            elif isinstance(node, ast.ImportFrom):
-                mod = node.module or ""
-                for alias in node.names:
-                    extracted.append(
-                        (node.lineno, "from", int(node.level or 0), mod, alias.name, alias.asname)
-                    )
-    except RecursionError:
-        return (), "RecursionError: AST walk depth exceeded Python limit"
+    extracted_imports: list[tuple[int, Literal["import", "from"], int, str, str, str | None]] = []
+    raw_symbols: list[_RawSymbolDef] = []
+    symbols_truncated = False
 
-    extracted.sort(key=lambda item: (item[0], item[1], item[3], item[4]))
-    return tuple(extracted), None
+    type_alias_cls = getattr(ast, "TypeAlias", None)
+
+    def _add_symbol(sym: _RawSymbolDef) -> bool:
+        nonlocal symbols_truncated
+        if len(raw_symbols) >= max_symbols_per_file:
+            symbols_truncated = True
+            return False
+        raw_symbols.append(sym)
+        return True
+
+    def _iter_block_statements(stmt: ast.stmt) -> list[tuple[list[ast.stmt], bool]]:
+        """Return child control-flow blocks under a non-definition compound statement."""
+        blocks: list[tuple[list[ast.stmt], bool]] = []
+        if isinstance(stmt, ast.If):
+            blocks.append((stmt.body, True))
+            if stmt.orelse:
+                blocks.append((stmt.orelse, True))
+        elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+            blocks.append((stmt.body, True))
+            if stmt.orelse:
+                blocks.append((stmt.orelse, True))
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            blocks.append((stmt.body, False))
+        elif isinstance(stmt, ast.Try):
+            blocks.append((stmt.body, True))
+            for h in stmt.handlers:
+                blocks.append((h.body, True))
+            if stmt.orelse:
+                blocks.append((stmt.orelse, True))
+            if stmt.finalbody:
+                blocks.append((stmt.finalbody, False))
+        elif type(stmt).__name__ == "TryStar":
+            ts_body: list[ast.stmt] = list(getattr(stmt, "body", ()))
+            if ts_body:
+                blocks.append((ts_body, True))
+            for h in getattr(stmt, "handlers", ()):
+                h_body: list[ast.stmt] = list(getattr(h, "body", ()))
+                if h_body:
+                    blocks.append((h_body, True))
+            ts_orelse: list[ast.stmt] = list(getattr(stmt, "orelse", ()))
+            if ts_orelse:
+                blocks.append((ts_orelse, True))
+            ts_final: list[ast.stmt] = list(getattr(stmt, "finalbody", ()))
+            if ts_final:
+                blocks.append((ts_final, False))
+        elif type(stmt).__name__ == "Match":
+            for case in getattr(stmt, "cases", ()):
+                case_body: list[ast.stmt] = list(getattr(case, "body", ()))
+                if case_body:
+                    blocks.append((case_body, True))
+        return blocks
+
+    # Explicit iterative work stack:
+    # (stmts, scope_parts, scope_kind, parent_qualname, parent_lineno, parent_col, is_conditional)
+    # where scope_kind is "module" | "class" | "function"
+    work_stack: list[
+        tuple[
+            list[ast.stmt],
+            tuple[str, ...],
+            Literal["module", "class", "function"],
+            str | None,
+            int | None,
+            int | None,
+            bool,
+        ]
+    ] = [(list(tree.body), (), "module", None, None, None, False)]
+
+    while work_stack:
+        stmts, scope_parts, scope_kind, p_qual, p_lineno, p_col, is_cond = work_stack.pop()
+        for stmt in stmts:
+            lineno = getattr(stmt, "lineno", 1)
+            end_lineno = getattr(stmt, "end_lineno", lineno) or lineno
+            col_offset = getattr(stmt, "col_offset", 0) or 0
+
+            if isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    extracted_imports.append(
+                        (lineno, "import", 0, alias.name, "", alias.asname)
+                    )
+            elif isinstance(stmt, ast.ImportFrom):
+                mod = stmt.module or ""
+                for alias in stmt.names:
+                    extracted_imports.append(
+                        (lineno, "from", int(stmt.level or 0), mod, alias.name, alias.asname)
+                    )
+            elif isinstance(stmt, ast.ClassDef):
+                qual = ".".join((*scope_parts, stmt.name))
+                decs = tuple(_safe_unparse(d) for d in stmt.decorator_list[:10])
+                bases = tuple(_safe_unparse(b) for b in stmt.bases[:10])
+                _add_symbol(
+                    _RawSymbolDef(
+                        name=stmt.name,
+                        qualname=qual,
+                        parent_qualname=p_qual,
+                        parent_lineno=p_lineno,
+                        parent_col=p_col,
+                        kind="class",
+                        lineno=lineno,
+                        end_lineno=end_lineno,
+                        col_offset=col_offset,
+                        decorators=decs,
+                        bases=bases,
+                        is_conditional=is_cond,
+                    )
+                )
+                child_parts = (*scope_parts, stmt.name)
+                work_stack.append(
+                    (list(stmt.body), child_parts, "class", qual, lineno, col_offset, is_cond)
+                )
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                is_async = isinstance(stmt, ast.AsyncFunctionDef)
+                if scope_kind == "class":
+                    kind: SymbolKind = "async_method" if is_async else "method"
+                elif scope_kind == "function":
+                    kind = "nested_async_function" if is_async else "nested_function"
+                else:
+                    kind = "async_function" if is_async else "function"
+
+                qual = ".".join((*scope_parts, stmt.name))
+                decs = tuple(_safe_unparse(d) for d in stmt.decorator_list[:10])
+                sig = _format_symbol_signature(stmt.args)
+                ret = _safe_unparse(stmt.returns) if stmt.returns is not None else ""
+                _add_symbol(
+                    _RawSymbolDef(
+                        name=stmt.name,
+                        qualname=qual,
+                        parent_qualname=p_qual,
+                        parent_lineno=p_lineno,
+                        parent_col=p_col,
+                        kind=kind,
+                        lineno=lineno,
+                        end_lineno=end_lineno,
+                        col_offset=col_offset,
+                        decorators=decs,
+                        signature=sig,
+                        return_annotation=ret,
+                        is_conditional=is_cond,
+                    )
+                )
+                child_parts = (*scope_parts, stmt.name, "<locals>")
+                work_stack.append(
+                    (list(stmt.body), child_parts, "function", qual, lineno, col_offset, is_cond)
+                )
+            elif type_alias_cls is not None and isinstance(stmt, type_alias_cls):
+                if scope_kind in {"module", "class"}:
+                    alias_name_node = getattr(stmt, "name", None)
+                    alias_val_node = getattr(stmt, "value", None)
+                    if isinstance(alias_name_node, ast.Name) and alias_val_node is not None:
+                        qual = ".".join((*scope_parts, alias_name_node.id))
+                        _add_symbol(
+                            _RawSymbolDef(
+                                name=alias_name_node.id,
+                                qualname=qual,
+                                parent_qualname=p_qual,
+                                parent_lineno=p_lineno,
+                                parent_col=p_col,
+                                kind="type_alias",
+                                lineno=lineno,
+                                end_lineno=end_lineno,
+                                col_offset=col_offset,
+                                annotation=_safe_unparse(alias_val_node),
+                                is_conditional=is_cond,
+                            )
+                        )
+            elif isinstance(stmt, ast.AnnAssign):
+                if scope_kind in {"module", "class"} and isinstance(stmt.target, ast.Name):
+                    tname = stmt.target.id
+                    if tname != "_":
+                        ann_str = _safe_unparse(stmt.annotation)
+                        if scope_kind == "class":
+                            var_kind: SymbolKind = "class_attribute"
+                        elif ann_str in {"TypeAlias", "typing.TypeAlias"}:
+                            var_kind = "type_alias"
+                        elif _is_constant_name(tname):
+                            var_kind = "constant"
+                        else:
+                            var_kind = "variable"
+                        qual = ".".join((*scope_parts, tname))
+                        _add_symbol(
+                            _RawSymbolDef(
+                                name=tname,
+                                qualname=qual,
+                                parent_qualname=p_qual,
+                                parent_lineno=p_lineno,
+                                parent_col=p_col,
+                                kind=var_kind,
+                                lineno=lineno,
+                                end_lineno=end_lineno,
+                                col_offset=col_offset,
+                                annotation=ann_str,
+                                is_conditional=is_cond,
+                            )
+                        )
+            elif isinstance(stmt, ast.Assign):
+                if scope_kind in {"module", "class"}:
+                    for idx, tname in enumerate(_extract_assign_names(stmt.targets)):
+                        if scope_kind == "class":
+                            assign_kind: SymbolKind = "class_attribute"
+                        elif _is_constant_name(tname):
+                            assign_kind = "constant"
+                        else:
+                            assign_kind = "variable"
+                        qual = ".".join((*scope_parts, tname))
+                        _add_symbol(
+                            _RawSymbolDef(
+                                name=tname,
+                                qualname=qual,
+                                parent_qualname=p_qual,
+                                parent_lineno=p_lineno,
+                                parent_col=p_col,
+                                kind=assign_kind,
+                                lineno=lineno,
+                                end_lineno=end_lineno,
+                                col_offset=col_offset + idx,
+                                is_conditional=is_cond,
+                            )
+                        )
+            else:
+                # Recurse iteratively into compound statements while keeping parent symbol context.
+                child_blocks = _iter_block_statements(stmt)
+                for block_stmts, makes_cond in reversed(child_blocks):
+                    work_stack.append(
+                        (
+                            block_stmts,
+                            scope_parts,
+                            scope_kind,
+                            p_qual,
+                            p_lineno,
+                            p_col,
+                            is_cond or makes_cond,
+                        )
+                    )
+
+    extracted_imports.sort(key=lambda item: (item[0], item[1], item[3], item[4]))
+    raw_symbols.sort(key=lambda s: (s.lineno, s.col_offset, s.qualname))
+    return tuple(extracted_imports), tuple(raw_symbols), symbols_truncated, None
+
+
+def _build_module_symbols(
+    raw_symbols: tuple[_RawSymbolDef, ...],
+    rel_path: str,
+    module_name: str,
+    package_kind: Literal["regular", "namespace", "root_module", "non_package"],
+) -> tuple[SymbolRecord, ...]:
+    """Assign deterministic collision-safe canonical symbol IDs and parent links."""
+    qual_counts: dict[str, int] = {}
+    for raw in raw_symbols:
+        qual_counts[raw.qualname] = qual_counts.get(raw.qualname, 0) + 1
+
+    def _compute_symbol_id(qualname: str, lineno: int, col: int, same_line_dup: bool) -> str:
+        if qual_counts.get(qualname, 0) > 1:
+            if same_line_dup:
+                return f"{rel_path}::{qualname}#L{lineno}:{col}"
+            return f"{rel_path}::{qualname}#L{lineno}"
+        return f"{rel_path}::{qualname}"
+
+    qual_line_counts: dict[tuple[str, int], int] = {}
+    for raw in raw_symbols:
+        key = (raw.qualname, raw.lineno)
+        qual_line_counts[key] = qual_line_counts.get(key, 0) + 1
+
+    id_by_key: dict[tuple[str, int, int], str] = {}
+    for raw in raw_symbols:
+        same_line_dup = qual_line_counts.get((raw.qualname, raw.lineno), 0) > 1
+        id_by_key[(raw.qualname, raw.lineno, raw.col_offset)] = _compute_symbol_id(
+            raw.qualname, raw.lineno, raw.col_offset, same_line_dup
+        )
+
+    out: list[SymbolRecord] = []
+    for raw in raw_symbols:
+        sid = id_by_key[(raw.qualname, raw.lineno, raw.col_offset)]
+        parent_id: str | None = None
+        if raw.parent_qualname is not None and raw.parent_lineno is not None and raw.parent_col is not None:
+            parent_id = id_by_key.get((raw.parent_qualname, raw.parent_lineno, raw.parent_col))
+        qname = (
+            f"{rel_path}::{raw.qualname}"
+            if package_kind == "non_package" or not module_name
+            else f"{module_name}.{raw.qualname}"
+        )
+        is_dup = qual_counts.get(raw.qualname, 0) > 1
+        out.append(
+            SymbolRecord(
+                symbol_id=sid,
+                canonical_qname=qname,
+                name=raw.name,
+                qualname=raw.qualname,
+                module_name=module_name,
+                rel_path=rel_path,
+                kind=raw.kind,
+                lineno=raw.lineno,
+                end_lineno=raw.end_lineno,
+                parent_symbol_id=parent_id,
+                decorators=raw.decorators,
+                signature=raw.signature,
+                return_annotation=raw.return_annotation,
+                annotation=raw.annotation,
+                bases=raw.bases,
+                is_conditional=raw.is_conditional,
+                is_duplicate_in_scope=is_dup,
+            )
+        )
+    return tuple(out)
 
 
 def _compute_tarjan_cycles(
@@ -452,6 +916,8 @@ def create_repo_intelligence_tools(
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     max_graph_nodes: int = DEFAULT_MAX_GRAPH_NODES,
     max_graph_edges: int = DEFAULT_MAX_GRAPH_EDGES,
+    max_symbols_per_file: int = MAX_SYMBOLS_PER_FILE,
+    max_index_symbols: int = MAX_INDEX_SYMBOLS,
     max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
     scan_deadline_seconds: float = DEFAULT_SCAN_DEADLINE_SECONDS,
     ignored_dirs: frozenset[str] = DEFAULT_IGNORED_DIRS,
@@ -462,6 +928,8 @@ def create_repo_intelligence_tools(
     eff_bytes_cap = max(128, int(max_file_bytes))
     eff_node_cap = max(1, min(int(max_graph_nodes), MAX_INDEX_FILES_LIMIT))
     eff_edge_cap = max(1, min(int(max_graph_edges), MAX_GRAPH_EDGES_INDEX_LIMIT))
+    eff_symbols_per_file = max(1, min(int(max_symbols_per_file), MAX_SYMBOLS_PER_FILE))
+    eff_index_symbols = max(1, min(int(max_index_symbols), MAX_INDEX_SYMBOLS))
     eff_output_cap = max(300, min(int(max_output_chars), DEFAULT_MAX_OUTPUT_CHARS))
     eff_deadline = max(0.0, float(scan_deadline_seconds))
 
@@ -479,26 +947,36 @@ def create_repo_intelligence_tools(
             return _format_error_text(f"Error [{category}]: {msg[len('Error:'):].strip()}")
         return _format_error_text(f"Error [{category}]: {msg or type(exc).__name__}")
 
-    def _build_index(search_root: Path) -> RepoIndexSnapshot:
+    def _build_index(search_root: Path, *, only_file: Path | None = None) -> RepoIndexSnapshot:
         started = time.monotonic()
-        search_root_rel = _to_rel_posix(search_root, resolved_workdir)
+        search_root_rel = (
+            _to_rel_posix(only_file, resolved_workdir)
+            if only_file is not None
+            else _to_rel_posix(search_root, resolved_workdir)
+        )
 
         py_candidates: list[Path] = []
         files_truncated = False
         deadline_reached = False
 
-        for kind, entry in _iter_safe_workspace_entries(search_root, resolved_workdir, ignored_dirs):
+        if only_file is not None:
             if (time.monotonic() - started) > eff_deadline:
                 deadline_reached = True
-                break
-            if kind != "file":
-                continue
-            if entry.suffix.lower() not in {".py", ".pyi"}:
-                continue
-            if len(py_candidates) >= eff_file_cap:
-                files_truncated = True
-                break
-            py_candidates.append(entry)
+            else:
+                py_candidates.append(only_file)
+        else:
+            for kind, entry in _iter_safe_workspace_entries(search_root, resolved_workdir, ignored_dirs):
+                if (time.monotonic() - started) > eff_deadline:
+                    deadline_reached = True
+                    break
+                if kind != "file":
+                    continue
+                if entry.suffix.lower() not in {".py", ".pyi"}:
+                    continue
+                if len(py_candidates) >= eff_file_cap:
+                    files_truncated = True
+                    break
+                py_candidates.append(entry)
 
         total_discovered = len(py_candidates)
         if len(py_candidates) > eff_node_cap:
@@ -547,13 +1025,19 @@ def create_repo_intelligence_tools(
                     parsed_cache.pop(rel_path, None)
                     continue
 
-                raw_imps, parse_err = _extract_raw_imports_from_source(source, rel_path)
+                raw_imps, raw_syms, file_syms_trunc, parse_err = _extract_raw_file_ast(
+                    source,
+                    rel_path,
+                    max_symbols_per_file=eff_symbols_per_file,
+                )
                 parsed = _ParsedRawFile(
                     rel_path=rel_path,
                     mtime_ns=st.st_mtime_ns,
                     ctime_ns=st.st_ctime_ns,
                     size=st.st_size,
                     raw_imports=raw_imps,
+                    raw_symbols=raw_syms,
+                    symbols_truncated=file_syms_trunc,
                     parse_error=parse_err,
                 )
                 parsed_cache[rel_path] = parsed
@@ -563,13 +1047,14 @@ def create_repo_intelligence_tools(
             )
             preliminary_modules[rel_path] = (mod_name, pkg_name, sr_rel, is_pkg, pkg_kind, parsed)
 
-        # Prune stale cache entries belonging to deleted files under search_root
-        prefix = "" if search_root_rel == "." else f"{search_root_rel}/"
+        # Prune stale cache entries belonging to deleted files under scope
         live_set = set(preliminary_modules)
-        for stale_key in list(parsed_cache):
-            in_scope = True if not prefix else stale_key.startswith(prefix)
-            if in_scope and stale_key not in live_set:
-                parsed_cache.pop(stale_key, None)
+        if only_file is None:
+            prefix = "" if search_root_rel == "." else f"{search_root_rel}/"
+            for stale_key in list(parsed_cache):
+                in_scope = True if not prefix else stale_key.startswith(prefix)
+                if in_scope and stale_key not in live_set:
+                    parsed_cache.pop(stale_key, None)
 
         # Build module name lookup preferring .py over .pyi for duplicate same-stem stub+source pairs
         mod_paths_mut: dict[str, list[str]] = {}
@@ -636,8 +1121,11 @@ def create_repo_intelligence_tools(
             return "external", declared, ("declared_external" if declared else "")
 
         modules_by_path: dict[str, ModuleRecord] = {}
+        symbols_by_id: dict[str, SymbolRecord] = {}
         raw_edge_map: dict[tuple[str, str], tuple[Literal["local", "ambiguous"], str]] = {}
         edges_truncated = False
+        symbols_truncated = False
+        per_file_symbols_truncated = False
 
         for rel_path in sorted(preliminary_modules):
             mod_name, pkg_name, sr_rel, is_pkg, pkg_kind, parsed = preliminary_modules[rel_path]
@@ -839,6 +1327,25 @@ def create_repo_intelligence_tools(
                             else:
                                 raw_edge_map[key] = (edge_cls, last_rec.detail)
 
+            if parsed.symbols_truncated:
+                per_file_symbols_truncated = True
+
+            all_mod_symbols = _build_module_symbols(
+                parsed.raw_symbols,
+                rel_path,
+                mod_name,
+                pkg_kind,
+            )
+            kept_mod_symbols: list[SymbolRecord] = []
+            mod_syms_trunc = parsed.symbols_truncated
+            for sym in all_mod_symbols:
+                if len(symbols_by_id) >= eff_index_symbols:
+                    symbols_truncated = True
+                    mod_syms_trunc = True
+                    break
+                symbols_by_id[sym.symbol_id] = sym
+                kept_mod_symbols.append(sym)
+
             modules_by_path[rel_path] = ModuleRecord(
                 rel_path=rel_path,
                 module_name=mod_name,
@@ -847,6 +1354,8 @@ def create_repo_intelligence_tools(
                 is_package=is_pkg,
                 package_kind=pkg_kind,
                 imports=tuple(resolved_imports),
+                symbols=tuple(kept_mod_symbols),
+                symbols_truncated=mod_syms_trunc,
                 parse_error=parsed.parse_error,
             )
 
@@ -882,6 +1391,9 @@ def create_repo_intelligence_tools(
             edges_truncated=edges_truncated,
             deadline_reached=deadline_reached,
             skipped_unreadable=tuple(skipped_unreadable),
+            symbols_by_id=symbols_by_id,
+            symbols_truncated=symbols_truncated,
+            per_file_symbols_truncated=per_file_symbols_truncated,
         )
 
     def _resolve_target_path(
@@ -971,6 +1483,10 @@ def create_repo_intelligence_tools(
             partial_flags.append(f"file_limit={eff_file_cap}")
         if snap.edges_truncated:
             partial_flags.append(f"graph_edge_limit={eff_edge_cap}")
+        if include_symbols and snap.symbols_truncated:
+            partial_flags.append(f"symbol_limit={eff_index_symbols}")
+        if include_symbols and snap.per_file_symbols_truncated:
+            partial_flags.append(f"per_file_symbol_limit={eff_symbols_per_file}")
         if snap.deadline_reached:
             partial_flags.append(f"deadline={eff_deadline}s")
 
@@ -988,19 +1504,20 @@ def create_repo_intelligence_tools(
         else:
             cycle_label = str(len(snap.cycles))
 
+        sym_summary = ""
+        if include_symbols:
+            sym_trunc_tag = " (truncated)" if (snap.symbols_truncated or snap.per_file_symbols_truncated) else ""
+            sym_summary = f" | Indexed Symbols: {len(snap.symbols_by_id)}{sym_trunc_tag}"
+
         lines: list[str] = [
             f"Repository Python Map (scope: {snap.search_root_rel}, scan: {header_status})",
             f"Source Roots: {', '.join(snap.source_roots)}",
             (
                 f"Indexed Modules: {total_mods} | Regular Packages: {len(snap.regular_packages)} | "
                 f"Namespace Packages: {len(snap.namespace_packages)} | Local Edges: {edge_label} | "
-                f"Cycles: {cycle_label}"
+                f"Cycles: {cycle_label}{sym_summary}"
             ),
         ]
-        if include_symbols:
-            lines.append(
-                "Note: symbol indexing is reserved for Phase 8B.2; displaying module/package structure only."
-            )
 
         if snap.skipped_unreadable or parse_errors:
             lines.append(
@@ -1029,6 +1546,28 @@ def create_repo_intelligence_tools(
                     f"  {mod.rel_path} -> {mod.module_name} ({pkg_tag}, root={mod.source_root}, "
                     f"imports={fwd_cnt}, imported_by={rev_cnt}){err_tag}"
                 )
+                if include_symbols:
+                    if mod.symbols:
+                        mod_syms = mod.symbols[:8]
+                        for sym in mod_syms:
+                            sig_or_type = (
+                                sym.signature
+                                if sym.signature
+                                else (f": {sym.annotation}" if sym.annotation else "")
+                            )
+                            bases_str = f"({', '.join(sym.bases)})" if sym.bases else ""
+                            cond_tag = " [conditional]" if sym.is_conditional else ""
+                            lines.append(
+                                f"    sym: {sym.qualname}{bases_str}{sig_or_type} [{sym.kind}] L{sym.lineno}-L{sym.end_lineno}{cond_tag}"
+                            )
+                        if len(mod.symbols) > len(mod_syms) or mod.symbols_truncated:
+                            rem = len(mod.symbols) - len(mod_syms)
+                            extra_note = f"+{rem} more" if rem > 0 else ""
+                            if mod.symbols_truncated:
+                                extra_note = f"{extra_note}; truncated" if extra_note else "truncated"
+                            lines.append(f"    ... ({extra_note})")
+                    elif mod.symbols_truncated:
+                        lines.append("    ... (symbols omitted; truncated)")
             if total_mods > eff_max:
                 lines.append(f"  ... ({total_mods - eff_max} additional module(s) omitted; max_modules={eff_max})")
 
@@ -1270,4 +1809,174 @@ def create_repo_intelligence_tools(
 
         return _bound_output(_apply_redaction("\n".join(lines), redact_fn), eff_output_cap)
 
-    return [repo_map, import_graph]
+    @tool
+    def symbol_search(
+        query: str = "",
+        path: str = "/",
+        kind: str | None = None,
+        max_results: int = DEFAULT_SYMBOL_SEARCH_RESULTS,
+    ) -> str:
+        """Search statically indexed Python symbols (classes, functions, methods, attributes, constants)."""
+        try:
+            if not isinstance(query, str):
+                return _format_error_text("Error [invalid_arguments]: query must be a string.")
+            if "\x00" in query or any(ord(ch) < 32 or ord(ch) == 127 for ch in query):
+                return _format_error_text(
+                    "Error [invalid_arguments]: query contains invalid control characters."
+                )
+            cleaned_query = query.strip()
+            if len(cleaned_query) > MAX_SYMBOL_QUERY_CHARS:
+                return _format_error_text(
+                    f"Error [invalid_arguments]: query exceeds maximum length of {MAX_SYMBOL_QUERY_CHARS} characters."
+                )
+
+            cleaned_kind: str | None = None
+            if kind is not None:
+                if not isinstance(kind, str):
+                    return _format_error_text(
+                        "Error [invalid_arguments]: kind must be a string or None."
+                    )
+                if "\x00" in kind or any(ord(ch) < 32 or ord(ch) == 127 for ch in kind):
+                    return _format_error_text(
+                        "Error [invalid_arguments]: kind contains invalid control characters."
+                    )
+                cleaned_kind = kind.strip().lower()
+                if cleaned_kind not in _VALID_SYMBOL_KINDS:
+                    valid_list = ", ".join(sorted(_VALID_SYMBOL_KINDS))
+                    return _format_error_text(
+                        f"Error [invalid_arguments]: invalid symbol kind '{kind}'. Valid kinds: {valid_list}."
+                    )
+
+            eff_max = _validate_int_param(
+                max_results,
+                "max_results",
+                min_value=1,
+                max_value=DEFAULT_MAX_RESULTS,
+            )
+
+            target_path = resolve_workspace_path(resolved_workdir, path, allow_root=True)
+            if not target_path.exists():
+                return _format_error_text(f"Error [not_found]: path '{path}' does not exist.")
+
+            if target_path.is_dir():
+                snap = _build_index(target_path)
+            elif target_path.is_file():
+                if target_path.suffix.lower() not in {".py", ".pyi"}:
+                    return _format_error_text(
+                        f"Error [invalid_arguments]: file '{path}' is not a Python (.py/.pyi) file."
+                    )
+                rel_parent_parts = target_path.relative_to(resolved_workdir).parts[:-1]
+                if any(part in ignored_dirs for part in rel_parent_parts):
+                    return _format_error_text(
+                        f"Error [path_security]: path '{path}' is inside an ignored directory."
+                    )
+                snap = _build_index(target_path.parent, only_file=target_path)
+            else:
+                return _format_error_text(
+                    f"Error [invalid_arguments]: path '{path}' is not a valid directory or Python file."
+                )
+        except PathSecurityError as exc:
+            return _safe_error(exc, "path_security")
+        except (ValueError, OSError) as exc:
+            return _safe_error(exc, "invalid_arguments" if isinstance(exc, ValueError) else "internal_error")
+
+        partial_notes: list[str] = []
+        if snap.files_truncated:
+            partial_notes.append(f"file_limit={eff_file_cap}")
+        if snap.symbols_truncated:
+            partial_notes.append(f"symbol_limit={eff_index_symbols}")
+        if snap.per_file_symbols_truncated:
+            partial_notes.append(f"per_file_symbol_limit={eff_symbols_per_file}")
+        if snap.deadline_reached:
+            partial_notes.append(f"deadline={eff_deadline}s")
+        scan_label = f"partial ({', '.join(partial_notes)})" if partial_notes else "complete"
+
+        q_lower = cleaned_query.lower()
+        scored_matches: list[tuple[tuple[int, str, int, str, str], SymbolRecord]] = []
+        for sym in snap.symbols_by_id.values():
+            if cleaned_kind is not None and sym.kind != cleaned_kind:
+                continue
+            if not q_lower:
+                rank = 0
+            else:
+                name_l = sym.name.lower()
+                qual_l = sym.qualname.lower()
+                qname_l = sym.canonical_qname.lower()
+                sid_l = sym.symbol_id.lower()
+                if name_l == q_lower:
+                    rank = 0
+                elif qual_l == q_lower or qname_l == q_lower or sid_l == q_lower:
+                    rank = 1
+                elif name_l.startswith(q_lower):
+                    rank = 2
+                elif qual_l.startswith(q_lower) or qname_l.startswith(q_lower):
+                    rank = 3
+                elif q_lower in name_l:
+                    rank = 4
+                elif q_lower in qual_l or q_lower in qname_l or q_lower in sid_l:
+                    rank = 5
+                else:
+                    continue
+            scored_matches.append(((rank, sym.rel_path, sym.lineno, sym.qualname, sym.symbol_id), sym))
+
+        scored_matches.sort(key=lambda item: item[0])
+        matched_syms = [item[1] for item in scored_matches]
+        shown_syms = matched_syms[:eff_max]
+
+        query_desc = repr(cleaned_query) if cleaned_query else "(all)"
+        kind_desc = cleaned_kind or "any"
+        lines: list[str] = [
+            f"Symbol Search (scope: {snap.search_root_rel}, query: {query_desc}, kind: {kind_desc}, scan: {scan_label})",
+            (
+                f"Matched Symbols: {len(matched_syms)} (showing {len(shown_syms)}) | "
+                f"Indexed Modules: {len(snap.modules_by_path)} | Indexed Symbols: {len(snap.symbols_by_id)}"
+            ),
+        ]
+
+        parse_errors = [m for m in snap.modules_by_path.values() if m.parse_error]
+        if snap.skipped_unreadable or parse_errors:
+            lines.append(
+                f"Diagnostics: {len(parse_errors)} syntax/parse failure(s), "
+                f"{len(snap.skipped_unreadable)} skipped/unreadable file(s)"
+            )
+
+        if not shown_syms:
+            lines.append("Results: (no matching symbols found)")
+        else:
+            lines.append("Results:")
+            for sym in shown_syms:
+                tags: list[str] = [sym.kind]
+                if sym.is_conditional:
+                    tags.append("conditional")
+                if sym.is_duplicate_in_scope:
+                    tags.append("duplicate_in_scope")
+
+                meta_parts: list[str] = []
+                if sym.signature:
+                    sig_text = (
+                        f"{sym.signature} -> {sym.return_annotation}"
+                        if sym.return_annotation
+                        else sym.signature
+                    )
+                    meta_parts.append(f"sig={sig_text}")
+                elif sym.annotation:
+                    meta_parts.append(f"type={sym.annotation}")
+                if sym.bases:
+                    meta_parts.append(f"bases=({', '.join(sym.bases)})")
+                if sym.decorators:
+                    meta_parts.append(f"decorators=@{', @'.join(sym.decorators)}")
+                if sym.parent_symbol_id:
+                    meta_parts.append(f"parent={sym.parent_symbol_id}")
+                meta_suffix = f" | {'; '.join(meta_parts)}" if meta_parts else ""
+                lines.append(
+                    f"  {sym.symbol_id} [{', '.join(tags)}] L{sym.lineno}-L{sym.end_lineno}{meta_suffix}"
+                )
+
+            if len(matched_syms) > len(shown_syms):
+                lines.append(
+                    f"  ... ({len(matched_syms) - len(shown_syms)} additional symbol(s) omitted; max_results={eff_max})"
+                )
+
+        return _bound_output(_apply_redaction("\n".join(lines), redact_fn), eff_output_cap)
+
+    return [repo_map, import_graph, symbol_search]

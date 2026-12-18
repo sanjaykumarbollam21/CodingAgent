@@ -6,6 +6,9 @@ from pathlib import Path
 from tools.repo_index import (
     DEFAULT_MAX_OUTPUT_CHARS,
     MAX_GRAPH_EDGES_INDEX_LIMIT,
+    MAX_INDEX_SYMBOLS,
+    MAX_SYMBOL_META_CHARS,
+    MAX_SYMBOLS_PER_FILE,
     create_repo_intelligence_tools,
 )
 
@@ -39,7 +42,9 @@ def test_flat_src_namespace_packages_and_non_package_dirs(tmp_path: Path) -> Non
     assert "ns/inner/leaf.py -> ns.inner.leaf (namespace" in rmap
     assert "my-scripts/app.py -> app (non_package" in rmap
     assert "stubs.pyi -> stubs" in rmap
-    assert "Phase 8B.2" in rmap
+    assert "Indexed Symbols:" in rmap
+    assert "sym: f(x: int) [function]" in rmap
+    assert "Phase 8B.2" not in rmap
 
     # Deterministic repeated invocations match byte-for-byte
     assert tools["repo_map"].invoke({}) == tools["repo_map"].invoke({})
@@ -492,3 +497,329 @@ def test_remediation_error_redaction_and_boundedness_improvements(tmp_path: Path
     assert "Error [invalid_arguments]:" in dup_err
     assert "ambiguous module target 'dup.mod'" in dup_err
     assert "dup/mod.py" in dup_err and "src/dup/mod.py" in dup_err
+
+
+def test_symbol_extraction_kinds_scopes_and_identities(tmp_path: Path) -> None:
+    ws = tmp_path / "sym_ws"
+    (ws / "pkg").mkdir(parents=True)
+    (ws / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (ws / "pkg" / "models.py").write_text(
+        "from typing import TypeAlias\n"
+        "\n"
+        "MAX_RETRIES: int = 3\n"
+        "default_timeout = 30\n"
+        "LegacyAlias: TypeAlias = list[str]\n"
+        "type UserId = int | str\n"
+        "\n"
+        "class BaseEntity:\n"
+        "    table_name: str = 'base'\n"
+        "\n"
+        "@dec_outer\n"
+        "@dec_inner(flag=True)\n"
+        "class UserService(BaseEntity, Mixin):\n"
+        "    kind_tag = 'service'\n"
+        "\n"
+        "    class Config:\n"
+        "        strict = True\n"
+        "\n"
+        "    def __init__(self, user_id: UserId) -> None:\n"
+        "        self.instance_only = user_id\n"
+        "        local_tmp = 1\n"
+        "\n"
+        "    @property\n"
+        "    async def fetch_user(self, active: bool = True) -> dict[str, str]:\n"
+        "        async def inner_loader(step: int) -> int:\n"
+        "            return step\n"
+        "        def sync_helper() -> None:\n"
+        "            pass\n"
+        "        return {}\n"
+        "\n"
+        "def run(x: int) -> int:\n"
+        "    return x\n"
+        "\n"
+        "async def arun() -> None:\n"
+        "    pass\n"
+        "\n"
+        "if MAX_RETRIES > 1:\n"
+        "    def pick_mode() -> str:\n"
+        "        return 'a'\n"
+        "else:\n"
+        "    def pick_mode() -> str:\n"
+        "        return 'b'\n",
+        encoding="utf-8",
+    )
+    (ws / "other.py").write_text("def run() -> None:\n    pass\n", encoding="utf-8")
+
+    tools = _index_map(ws)
+
+    # All classes & inheritance / decorators / nested class
+    cls_res = tools["symbol_search"].invoke({"kind": "class"})
+    assert "pkg/models.py::BaseEntity [class]" in cls_res
+    assert "pkg/models.py::UserService [class]" in cls_res
+    assert "bases=(BaseEntity, Mixin)" in cls_res
+    assert "decorators=@dec_outer, @dec_inner(flag=True)" in cls_res
+    assert "pkg/models.py::UserService.Config [class]" in cls_res
+    assert "parent=pkg/models.py::UserService" in cls_res
+
+    # Methods vs async methods vs functions vs async functions vs nested <locals>
+    all_res = tools["symbol_search"].invoke({"path": "pkg/models.py", "max_results": 50})
+    assert "pkg/models.py::MAX_RETRIES [constant]" in all_res
+    assert "pkg/models.py::default_timeout [variable]" in all_res
+    assert "pkg/models.py::LegacyAlias [type_alias]" in all_res
+    assert "pkg/models.py::UserId [type_alias]" in all_res
+    assert "pkg/models.py::BaseEntity.table_name [class_attribute]" in all_res
+    assert "pkg/models.py::UserService.kind_tag [class_attribute]" in all_res
+    assert "pkg/models.py::UserService.Config.strict [class_attribute]" in all_res
+    assert "pkg/models.py::UserService.__init__ [method]" in all_res
+    assert "pkg/models.py::UserService.fetch_user [async_method]" in all_res
+    assert "decorators=@property" in all_res
+    assert "pkg/models.py::UserService.fetch_user.<locals>.inner_loader [nested_async_function]" in all_res
+    assert "pkg/models.py::UserService.fetch_user.<locals>.sync_helper [nested_function]" in all_res
+    assert "pkg/models.py::arun [async_function]" in all_res
+
+    # Instance attributes and local variables inside functions MUST NOT be misclassified as class/module attributes
+    assert "instance_only" not in all_res
+    assert "local_tmp" not in all_res
+
+    # Conditional duplicate definitions get distinct collision-safe IDs
+    dup_res = tools["symbol_search"].invoke({"query": "pick_mode"})
+    assert "pkg/models.py::pick_mode#L" in dup_res
+    assert "conditional, duplicate_in_scope" in dup_res
+    assert "Matched Symbols: 2" in dup_res
+
+    # Cross-file duplicate function names retain distinct file-anchored IDs
+    run_res = tools["symbol_search"].invoke({"query": "run"})
+    assert "other.py::run [function]" in run_res
+    assert "pkg/models.py::run [function]" in run_res
+    assert "pkg/models.py::arun [async_function]" in run_res
+
+    # repo_map(include_symbols=True) displays real symbols, whereas include_symbols=False omits them
+    rmap_with = tools["repo_map"].invoke({"include_symbols": True})
+    assert "Indexed Symbols:" in rmap_with
+    assert "sym: UserService(BaseEntity, Mixin) [class]" in rmap_with
+    rmap_without = tools["repo_map"].invoke({"include_symbols": False})
+    assert "sym:" not in rmap_without
+    assert "Indexed Symbols:" not in rmap_without
+
+
+def test_symbol_search_ranking_validation_bounds_security_and_cache(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    ws = tmp_path / "search_ws"
+    other_ws = tmp_path / "other_ws"
+    ws.mkdir()
+    other_ws.mkdir()
+    (ws / "sub").mkdir()
+    (ws / ".venv").mkdir()
+    (ws / ".venv" / "hidden_mod.py").write_text("def should_ignore(): pass\n", encoding="utf-8")
+
+    secret = "AIzaSySecretSymbolMarker987654"
+    (ws / ".env").write_text(f"API_KEY={secret}\n", encoding="utf-8")
+    (ws / ".env.local").write_text("SECRET=1\n", encoding="utf-8")
+    (ws / "alpha.py").write_text(
+        f"SECRET_VAR: str = '{secret}'\n"
+        "@tag('" + secret + "')\n"
+        "def process():\n    return 1\n"
+        "def process_batch():\n    return 2\n"
+        "def helper_process_all():\n    return 3\n",
+        encoding="utf-8",
+    )
+    (ws / "sub" / "nested.py").write_text(
+        "class SubProcessor:\n"
+        "    def run(self):\n"
+        "        return 1\n",
+        encoding="utf-8",
+    )
+    (ws / "broken.py").write_text("def bad(:\n    pass\n", encoding="utf-8")
+    (ws / "deep_ast.py").write_text("v = " + "(" * 1500 + "1" + ")" * 1500 + "\n", encoding="utf-8")
+    (ws / "notes.txt").write_text("not python\n", encoding="utf-8")
+    (ws / f"missing_{secret}.py").write_text("DUMMY = 1\n", encoding="utf-8")
+
+    outside = tmp_path / "outside_sym.py"
+    outside.write_text("def outside_fn(): pass\n", encoding="utf-8")
+    try:
+        (ws / "ext_link.py").symlink_to(outside)
+    except OSError:
+        link = ws / "ext_link.py"
+        link.write_text("placeholder = 1\n", encoding="utf-8")
+        orig_is_symlink = Path.is_symlink
+        orig_resolve = Path.resolve
+        monkeypatch.setattr(
+            Path,
+            "is_symlink",
+            lambda self: True if self.name == "ext_link.py" else orig_is_symlink(self),
+        )
+        monkeypatch.setattr(
+            Path,
+            "resolve",
+            lambda self, strict=False: outside if self.name == "ext_link.py" else orig_resolve(self, strict=strict),
+        )
+
+    tools = _index_map(
+        ws,
+        max_symbols_per_file=50,
+        max_index_symbols=100,
+        max_output_chars=16000,
+        redact_fn=lambda s: s.replace(secret, "[REDACTED]"),
+    )
+
+    # Ranking: exact name > prefix > substring
+    ranked = tools["symbol_search"].invoke({"query": "process"})
+    pos_exact = ranked.index("alpha.py::process [")
+    pos_prefix = ranked.index("alpha.py::process_batch [")
+    pos_sub = ranked.index("alpha.py::helper_process_all [")
+    assert pos_exact < pos_prefix < pos_sub
+
+    # Redaction, dotenv, ignored dirs, symlink exclusion, malformed files don't break scan
+    assert secret not in ranked
+    assert "should_ignore" not in ranked
+    assert "outside_fn" not in ranked
+    assert "broken.py" not in ranked or "syntax/parse failure" in ranked
+
+    all_symbols = tools["symbol_search"].invoke({"query": ""})
+    assert "syntax/parse failure" in all_symbols
+    assert ".env" not in all_symbols.lower()
+    assert secret not in all_symbols
+    assert len(all_symbols) <= DEFAULT_MAX_OUTPUT_CHARS
+
+    # Single-file and directory path scopes
+    dir_scoped = tools["symbol_search"].invoke({"path": "sub"})
+    assert "SubProcessor" in dir_scoped
+    assert "process_batch" not in dir_scoped
+    file_scoped = tools["symbol_search"].invoke({"path": "sub/nested.py", "kind": "method"})
+    assert "sub/nested.py::SubProcessor.run [method]" in file_scoped
+    assert "SubProcessor [class]" not in file_scoped
+
+    # Argument validation, traversal, ignored dirs, and error redaction
+    errs = [
+        tools["symbol_search"].func(query=123),  # type: ignore[arg-type]
+        tools["symbol_search"].invoke({"query": f"bad\n{secret}"}),
+        tools["symbol_search"].invoke({"query": "x" * 205}),
+        tools["symbol_search"].func(kind=True),  # type: ignore[arg-type]
+        tools["symbol_search"].invoke({"kind": f"bad_{secret}"}),
+        tools["symbol_search"].invoke({"max_results": 0}),
+        tools["symbol_search"].func(max_results=True),
+        tools["symbol_search"].invoke({"path": f"../{secret}"}),
+        tools["symbol_search"].invoke({"path": ".env"}),
+        tools["symbol_search"].invoke({"path": ".venv/hidden_mod.py"}),
+        tools["symbol_search"].invoke({"path": "notes.txt"}),
+        tools["symbol_search"].invoke({"path": f"no_such_{secret}.py"}),
+    ]
+    for err in errs:
+        assert err.startswith("Error [")
+        assert secret not in err
+
+    # Cache invalidation on modify, add, and delete
+    assert "alpha.py::process" in tools["symbol_search"].invoke({"query": "process", "path": "alpha.py"})
+    (ws / "alpha.py").write_text("def brand_new_symbol() -> int:\n    return 9\n", encoding="utf-8")
+    assert "alpha.py::brand_new_symbol" in tools["symbol_search"].invoke({"query": "brand_new_symbol"})
+    assert "alpha.py::process" not in tools["symbol_search"].invoke({"query": "process"})
+    (ws / "alpha.py").unlink()
+    deleted_res = tools["symbol_search"].invoke({"query": "brand_new_symbol"})
+    assert "Matched Symbols: 0" in deleted_res
+    assert "alpha.py::brand_new_symbol" not in deleted_res
+
+    # Workspace isolation across factories
+    (other_ws / "only_other.py").write_text("def other_only_fn(): pass\n", encoding="utf-8")
+    other_tools = _index_map(other_ws)
+    other_res = other_tools["symbol_search"].invoke({})
+    assert "other_only_fn" in other_res
+    assert "SubProcessor" not in other_res
+
+    # Symbol truncation limits (per-file and repo-wide) + metadata field cap
+    trunc_ws = tmp_path / "trunc_sym_ws"
+    trunc_ws.mkdir()
+    (trunc_ws / "big.py").write_text(
+        "".join(f"def fn_{i:02d}(arg_{'x' * 200}: int = 1) -> None:\n    pass\n" for i in range(12)),
+        encoding="utf-8",
+    )
+    (trunc_ws / "extra.py").write_text("def e1(): pass\ndef e2(): pass\n", encoding="utf-8")
+    assert MAX_SYMBOLS_PER_FILE == 500
+    assert MAX_INDEX_SYMBOLS == 20000
+    assert MAX_SYMBOL_META_CHARS == 160
+    capped_tools = _index_map(trunc_ws, max_symbols_per_file=5, max_index_symbols=6, max_output_chars=900)
+    capped_res = capped_tools["symbol_search"].invoke({"max_results": 20})
+    assert "per_file_symbol_limit=5" in capped_res
+    assert "symbol_limit=6" in capped_res
+    assert "Indexed Symbols: 6" in capped_res
+    assert len(capped_res) <= 900
+    # Signature field stays bounded even with huge parameter names
+    assert "arg_" + "x" * 200 not in capped_res
+
+
+def test_polish_unconditional_duplicates_vs_conditional_and_zero_symbol_truncation(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "polish_ws"
+    ws.mkdir()
+    (ws / "a_first.py").write_text(
+        "from typing import overload\n"
+        "\n"
+        "class PropHolder:\n"
+        "    @property\n"
+        "    def value(self) -> int:\n"
+        "        return 1\n"
+        "\n"
+        "    @value.setter\n"
+        "    def value(self, v: int) -> None:\n"
+        "        self._v = v\n"
+        "\n"
+        "@overload\n"
+        "def convert(x: int) -> int: ...\n"
+        "def convert(x):\n"
+        "    return x\n"
+        "\n"
+        "def plain_dup():\n"
+        "    return 1\n"
+        "def plain_dup():\n"
+        "    return 2\n"
+        "\n"
+        "if PropHolder:\n"
+        "    def branch_fn():\n"
+        "        return 1\n"
+        "else:\n"
+        "    def branch_fn():\n"
+        "        return 2\n",
+        encoding="utf-8",
+    )
+
+    tools = _index_map(ws)
+    prop_res = tools["symbol_search"].invoke({"query": "value", "kind": "method"})
+    assert "a_first.py::PropHolder.value#L5 [method, duplicate_in_scope]" in prop_res
+    assert "a_first.py::PropHolder.value#L9 [method, duplicate_in_scope]" in prop_res
+    assert "conditional" not in prop_res
+
+    overload_res = tools["symbol_search"].invoke({"query": "convert"})
+    assert "a_first.py::convert#L13 [function, duplicate_in_scope]" in overload_res
+    assert "a_first.py::convert#L14 [function, duplicate_in_scope]" in overload_res
+    assert "conditional" not in overload_res
+
+    plain_dup_res = tools["symbol_search"].invoke({"query": "plain_dup"})
+    assert "a_first.py::plain_dup#L17 [function, duplicate_in_scope]" in plain_dup_res
+    assert "a_first.py::plain_dup#L19 [function, duplicate_in_scope]" in plain_dup_res
+    assert "conditional" not in plain_dup_res
+
+    cond_res = tools["symbol_search"].invoke({"query": "branch_fn"})
+    assert "a_first.py::branch_fn#L23 [function, conditional, duplicate_in_scope]" in cond_res
+    assert "a_first.py::branch_fn#L26 [function, conditional, duplicate_in_scope]" in cond_res
+
+    # Exhaust repo-wide symbol cap in a_first.py so b_later.py has zero kept symbols
+    trunc_ws = tmp_path / "zero_sym_trunc_ws"
+    trunc_ws.mkdir()
+    (trunc_ws / "a_first.py").write_text("def s1(): pass\ndef s2(): pass\n", encoding="utf-8")
+    (trunc_ws / "b_later.py").write_text("def s3(): pass\ndef s4(): pass\n", encoding="utf-8")
+    (trunc_ws / "c_empty.py").write_text("", encoding="utf-8")
+
+    capped_tools = _index_map(trunc_ws, max_index_symbols=2)
+    rmap_with = capped_tools["repo_map"].invoke({"include_symbols": True})
+    assert "scan: partial (symbol_limit=2)" in rmap_with
+    assert "Indexed Symbols: 2 (truncated)" in rmap_with
+    assert "b_later.py -> b_later" in rmap_with
+    assert "    ... (symbols omitted; truncated)" in rmap_with
+
+    # include_symbols=False behavior preserved unchanged
+    rmap_without = capped_tools["repo_map"].invoke({"include_symbols": False})
+    assert "scan: complete" in rmap_without
+    assert "symbols omitted" not in rmap_without
+    assert "Indexed Symbols:" not in rmap_without
