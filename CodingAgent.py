@@ -113,6 +113,7 @@ from tools.filesystem import (
     create_filesystem_tools,
 )
 from tools.git import create_git_tools
+from tools.repo_index import create_repo_intelligence_tools
 from tools.terminal import create_terminal_tool
 from voice.audio import (
     LANGUAGE_ALIASES,
@@ -137,6 +138,10 @@ grep_search: Any = None
 edit_file: Any = None
 project_overview: Any = None
 python_outline: Any = None
+repo_map: Any = None
+import_graph: Any = None
+symbol_search: Any = None
+symbol_references: Any = None
 git_status: Any = None
 git_diff: Any = None
 git_log: Any = None
@@ -1583,6 +1588,7 @@ def configure_runtime(
     global CONFIG, WORKDIR, WORKSPACE_ID, model
     global read_file, write_file, glob_search, grep_search, edit_file
     global project_overview, python_outline
+    global repo_map, import_graph, symbol_search, symbol_references
     global git_status, git_diff, git_log
     global create_plan, update_plan_step, get_plan, clear_plan
     global shell, web_search, save_memory
@@ -1605,6 +1611,10 @@ def configure_runtime(
         WORKDIR
     )
     project_overview, python_outline = create_analysis_tools(WORKDIR)
+    repo_map, import_graph, symbol_search, symbol_references = create_repo_intelligence_tools(
+        WORKDIR,
+        redact_fn=_redact_secret_text,
+    )
     git_status, git_diff, git_log = create_git_tools(
         WORKDIR,
         redact_fn=_redact_secret_text,
@@ -1635,6 +1645,10 @@ def configure_runtime(
         edit_file,
         project_overview,
         python_outline,
+        repo_map,
+        import_graph,
+        symbol_search,
+        symbol_references,
         git_status,
         git_diff,
         git_log,

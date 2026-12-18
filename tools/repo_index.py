@@ -3580,7 +3580,7 @@ def create_repo_intelligence_tools(
         max_modules: int = DEFAULT_MAX_MODULES_OUTPUT,
         include_symbols: bool = False,
     ) -> str:
-        """Map Python packages, source roots, and modules inside the active workspace without executing code."""
+        """Map workspace Python packages, source roots, modules, edges, and optional bounded symbol summaries via static AST without executing code. Check Scan header for partial limits."""
         try:
             eff_max = _validate_int_param(
                 max_modules,
@@ -3719,7 +3719,7 @@ def create_repo_intelligence_tools(
         include_external: bool = False,
         max_edges: int = DEFAULT_GRAPH_MAX_EDGES,
     ) -> str:
-        """Inspect static Python import relationships, cycles, and external/unresolved imports inside workspace."""
+        """Inspect static AST import relationships, cycles, and external/unresolved imports for `target` or workspace `path`, bounded by `depth` and `max_edges`. Reports partial-graph truncation honestly."""
         try:
             if not isinstance(direction, str) or direction not in _VALID_DIRECTIONS:
                 return _format_error_text(
@@ -3946,7 +3946,7 @@ def create_repo_intelligence_tools(
         kind: str | None = None,
         max_results: int = DEFAULT_SYMBOL_SEARCH_RESULTS,
     ) -> str:
-        """Search statically indexed Python symbols (classes, functions, methods, attributes, constants)."""
+        """Search statically indexed Python symbols (classes, functions, methods, attributes, constants) filtered by `query`, workspace `path`, optional `kind`, and bounded by `max_results`. Check Scan header for partial truncation."""
         try:
             if not isinstance(query, str):
                 return _format_error_text("Error [invalid_arguments]: query must be a string.")
@@ -4116,7 +4116,7 @@ def create_repo_intelligence_tools(
         include_ambiguous: bool = True,
         max_results: int = DEFAULT_SYMBOL_REF_RESULTS,
     ) -> str:
-        """Find static AST references (confirmed, ambiguous, heuristic attribute) to a Python symbol."""
+        """Find static AST-only references for `symbol` (ID, canonical name, or name) across callers in `path`, ranked with confirmed hits first and bounded by `max_results`. Classifies confidence as confirmed, ambiguous, heuristic_attr, or unresolved; check Scan header for partial/truncated scans."""
         try:
             if not isinstance(include_ambiguous, bool):
                 return _format_error_text(

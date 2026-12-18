@@ -194,9 +194,24 @@ def canonicalize_tool_args(tool_name: str, args: Any) -> dict[str, Any]:
             out["file_path"] = _normalize_rel_path(out["file_path"])
         return out
 
-    if tool_name in {"glob_search", "grep_search", "project_overview"}:
+    if tool_name in {
+        "glob_search",
+        "grep_search",
+        "project_overview",
+        "repo_map",
+        "import_graph",
+        "symbol_search",
+        "symbol_references",
+    }:
         out = {str(k): v for k, v in args.items()}
-        out["path"] = _normalize_rel_path(out.get("path") or ".")
+        raw_p = str(out.get("path") or "").strip().replace("\\", "/")
+        if raw_p in ("", "/", "."):
+            out["path"] = "."
+        else:
+            out["path"] = _normalize_rel_path(raw_p)
+        for str_key in ("symbol", "query", "target"):
+            if str_key in out and isinstance(out[str_key], str):
+                out[str_key] = out[str_key].strip()
         return out
 
     if tool_name == "tavily_search":

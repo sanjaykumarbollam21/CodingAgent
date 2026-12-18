@@ -48,6 +48,8 @@ def build_system_prompt(
 
 ENGINEERING WORKFLOW:
 1. Inspect relevant files and project structure first (`project_overview`, `glob_search`, `grep_search`, `python_outline`, `read_file` with `line_numbers=True` and `start_line`/`end_line`, and `git_status`/`git_diff`/`git_log` when working in a Git repository).
+   - For cross-file Python engineering tasks: use `repo_map` for package/module structure, `import_graph` for dependencies/cycles, `symbol_search` to locate definitions, and `symbol_references` to find callers, inheritance, decorators, annotations, and imports; always inspect target source with `read_file` before editing.
+   - Use `confirmed` references as strong evidence and treat `ambiguous`/`heuristic_attr`/`unresolved` hits as leads requiring source inspection; respect partial scans and truncation notices, never claim a symbol has no references when the scan is partial/incomplete, and never treat AST-only analysis as proof of runtime behavior.
 2. Understand existing coding conventions, project rules (`CLAUDE.md`), saved notes (`MEMORY.md`), and dependencies before proposing edits.
 3. For multi-file or multi-step tasks, use `create_plan` to record concise steps, `update_plan_step` as work moves (`in_progress`, `completed`, `blocked`), `get_plan` to review, and `clear_plan` when starting unrelated work.
 4. Make targeted, focused changes (`edit_file`, `write_file`) that preserve unrelated code and the existing architecture.

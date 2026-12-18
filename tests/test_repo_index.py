@@ -1566,3 +1566,294 @@ def test_remediation_mro_inheritance_uncertainty_propagation(tmp_path: Path) -> 
     sure_out = tools_amb["symbol_references"].invoke({"symbol": "sure.py::SureBase.ping", "path": "child.py"})
     assert "Confirmed References: (none)" in sure_out
     assert "child.py:L8:" in sure_out and "[call; ambiguous;" in sure_out
+
+
+def test_runtime_integration_registration_rebinding_workflow_recovery_and_hitl(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import importlib
+    from collections import Counter
+    from unittest.mock import MagicMock
+
+    import pytest
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+    from langgraph.types import Command
+
+    import config as cfg_mod
+    import langchain.chat_models as lcm
+    from agent.prompts import build_system_prompt
+
+    ws_default = tmp_path / "default_ws"
+    ws_a = tmp_path / "ws_alpha"
+    ws_b = tmp_path / "ws_beta"
+    for d in (ws_default, ws_a, ws_b):
+        d.mkdir()
+
+    secret = "AIzaSyFakeRepoIntelSecretKey987654"
+    (ws_a / "svc.py").write_text("def alpha_fn():\n    return 1\n", encoding="utf-8")
+    (ws_a / "pkg").mkdir()
+    (ws_a / "pkg" / "sub.py").write_text("def pkg_fn():\n    return 3\n", encoding="utf-8")
+    (ws_a / "pkg" / "use_pkg.py").write_text("from pkg.sub import pkg_fn\npkg_fn()\n", encoding="utf-8")
+    (ws_a / "dup1.py").write_text("def shared():\n    return 1\n", encoding="utf-8")
+    (ws_a / "dup2.py").write_text("def shared():\n    return 2\n", encoding="utf-8")
+    (ws_a / "caller_a.py").write_text(
+        f"from svc import alpha_fn\nTOKEN = '{secret}'\nalpha_fn()\n",
+        encoding="utf-8",
+    )
+    (ws_a / ".env").write_text(f"API_KEY={secret}\n", encoding="utf-8")
+
+    (ws_b / "svc_b.py").write_text("def beta_fn():\n    return 2\n", encoding="utf-8")
+    (ws_b / "caller_b.py").write_text("from svc_b import beta_fn\nbeta_fn()\n", encoding="utf-8")
+
+    fake_cfg = cfg_mod.AppConfig(
+        base_dir=tmp_path,
+        workdir=ws_default,
+        google_api_key=secret,
+        tavily_api_key="",
+        assemblyai_api_key="",
+    )
+    monkeypatch.setattr(cfg_mod, "load_config", lambda *_a, **_kw: fake_cfg)
+
+    fake_model = MagicMock()
+    bound_model = MagicMock()
+    fake_model.bind_tools.return_value = bound_model
+    monkeypatch.setattr(lcm, "init_chat_model", lambda *_a, **_kw: fake_model)
+
+    orig_cwd = Path.cwd()
+    try:
+        import CodingAgent
+
+        importlib.reload(CodingAgent)
+
+        # 1. Exact registration (once each, read-only, non-HITL) & schema checks
+        tool_names = [t.name for t in CodingAgent.TOOLS]
+        counts = Counter(tool_names)
+        expected_repo_tools = ("repo_map", "import_graph", "symbol_search", "symbol_references")
+        for tname in expected_repo_tools:
+            assert counts[tname] == 1
+            assert tname in CodingAgent.KNOWN_TOOL_NAMES
+            assert tname not in CodingAgent.NEEDS_PERMISSION
+            assert tname not in CodingAgent.FILESYSTEM_MUTATION_TOOLS
+
+        sr_tool = CodingAgent.symbol_references
+        sr_schema = sr_tool.args_schema.model_json_schema()
+        assert {"symbol", "path", "include_ambiguous", "max_results"}.issubset(
+            set(sr_schema.get("properties", {}))
+        )
+        assert "confirmed" in sr_tool.description.lower()
+        assert "partial" in sr_tool.description.lower()
+
+        # Prompt guidance covers repository-intelligence workflow cleanly
+        prompt_text = str(build_system_prompt(ws_a).content)
+        for keyword in ("repo_map", "import_graph", "symbol_search", "symbol_references"):
+            assert keyword in prompt_text
+        assert "never claim a symbol has no references when the scan is partial" in prompt_text.lower()
+
+        # 2. Workspace binding & switching isolation
+        CodingAgent.configure_workspace(ws_a)
+        assert CodingAgent.WORKDIR == ws_a.resolve()
+        ws_a_symbol_refs = CodingAgent.symbol_references
+        ws_a_repo_map = CodingAgent.repo_map
+        graph_a = CodingAgent.claude_code
+
+        assert "alpha_fn" in ws_a_symbol_refs.invoke({"symbol": "alpha_fn"})
+        assert "was not found" in ws_a_symbol_refs.invoke({"symbol": "beta_fn"})
+        assert "svc.py" in ws_a_repo_map.invoke({})
+
+        # Normal agent workflow + ambiguous/missing + partial scan + HITL write_file in ws_a
+        bound_model.invoke.side_effect = [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"name": "repo_map", "args": {"path": "/"}, "id": "rm_1"},
+                    {"name": "import_graph", "args": {"path": "/"}, "id": "ig_1"},
+                    {"name": "symbol_search", "args": {"query": "alpha_fn"}, "id": "ss_1"},
+                    {"name": "symbol_references", "args": {"symbol": "svc.py::alpha_fn"}, "id": "sr_ok"},
+                ],
+            ),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"name": "symbol_references", "args": {"symbol": "shared"}, "id": "sr_ambig"},
+                    {"name": "symbol_references", "args": {"symbol": "does_not_exist"}, "id": "sr_missing"},
+                ],
+            ),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"name": "write_file", "args": {"file_path": "note.txt", "text": "ok\n"}, "id": "wf_1"},
+                ],
+            ),
+            AIMessage(content="Completed cross-file inspection and guarded write."),
+        ]
+        cfg_a = CodingAgent.build_run_config(thread_id="repo-intel-a")
+        first_pause = graph_a.invoke(
+            {"messages": [HumanMessage(content="Inspect alpha_fn callers and write note.txt")]},
+            cfg_a,
+        )
+        # First two steps executed without HITL; third step paused on write_file HITL
+        assert "__interrupt__" in first_pause
+        tool_msgs = [m for m in first_pause["messages"] if isinstance(m, ToolMessage)]
+        by_id = {m.tool_call_id: m for m in tool_msgs}
+        assert "svc.py -> svc" in str(by_id["rm_1"].content)
+        assert "caller_a.py -> svc.py" in str(by_id["ig_1"].content)
+        assert "svc.py::alpha_fn" in str(by_id["ss_1"].content)
+        assert "Confirmed References (2 of 2):" in str(by_id["sr_ok"].content)
+        assert "caller_a.py:L3:" in str(by_id["sr_ok"].content)
+        assert by_id["sr_ambig"].status == "error"
+        assert "ambiguous symbol 'shared'" in str(by_id["sr_ambig"].content)
+        assert by_id["sr_missing"].status == "error"
+        assert "was not found" in str(by_id["sr_missing"].content)
+        for msg in tool_msgs:
+            assert secret not in str(msg.content)
+
+        # Deny write_file via normal HITL resume -> succeeds without editing disk
+        resumed = graph_a.invoke(
+            Command(resume=[{"decision": "no"}]),
+            cfg_a,
+        )
+        assert "__interrupt__" not in resumed
+        assert not (ws_a / "note.txt").exists()
+
+        # 3. Deterministic invalid query exhaustion, /pkg -> pkg recovery, & non-recoverable path_security
+        bound_model.invoke.side_effect = [
+            AIMessage(content="", tool_calls=[{"name": "symbol_references", "args": {"symbol": "missing_x", "path": "/"}, "id": "r1"}]),
+            AIMessage(content="", tool_calls=[{"name": "symbol_references", "args": {"symbol": " missing_x ", "path": "."}, "id": "r2"}]),
+            AIMessage(content="", tool_calls=[{"name": "symbol_references", "args": {"symbol": "missing_x", "path": "/"}, "id": "r3"}]),
+            AIMessage(content="", tool_calls=[{"name": "symbol_references", "args": {"symbol": "pkg_fn", "path": "/pkg"}, "id": "root_err"}]),
+            AIMessage(content="", tool_calls=[{"name": "symbol_references", "args": {"symbol": "pkg_fn", "path": "pkg"}, "id": "rel_ok"}]),
+            AIMessage(content="", tool_calls=[{"name": "symbol_references", "args": {"symbol": "pkg_fn", "path": "/pkg"}, "id": "root_repeat"}]),
+            AIMessage(content="", tool_calls=[{"name": "symbol_references", "args": {"symbol": "alpha_fn", "path": f"../{secret}"}, "id": "sec_1"}]),
+            AIMessage(content="", tool_calls=[{"name": "symbol_references", "args": {"symbol": "alpha_fn", "path": f"../{secret}"}, "id": "sec_2"}]),
+            AIMessage(content="Stopped cleanly after bounded errors."),
+        ]
+        cfg_rec = CodingAgent.build_run_config(thread_id="repo-intel-recovery")
+        rec_res = graph_a.invoke(
+            {"messages": [HumanMessage(content="Test bounded recovery")]},
+            cfg_rec,
+        )
+        rec_msgs = {
+            m.tool_call_id: m for m in rec_res["messages"] if isinstance(m, ToolMessage)
+        }
+        assert rec_msgs["r1"].status == "error" and "was not found" in str(rec_msgs["r1"].content)
+        assert rec_msgs["r2"].status == "error" and "was not found" in str(rec_msgs["r2"].content)
+        assert rec_msgs["r3"].status == "error" and "retry_exhausted" in str(rec_msgs["r3"].content)
+        assert rec_msgs["root_err"].status == "error" and "path_security" in str(rec_msgs["root_err"].content)
+        assert rec_msgs["rel_ok"].status == "success"
+        assert "pkg/use_pkg.py:L2:" in str(rec_msgs["rel_ok"].content)
+        assert rec_msgs["root_repeat"].status == "error" and "retry_exhausted" in str(rec_msgs["root_repeat"].content)
+        assert rec_msgs["sec_1"].status == "error" and "path_security" in str(rec_msgs["sec_1"].content)
+        assert rec_msgs["sec_2"].status == "error" and "retry_exhausted" in str(rec_msgs["sec_2"].content)
+        assert secret not in str(rec_msgs["sec_1"].content)
+
+        # 4. Partial-scan notice propagation through ToolMessage + unexpected exception sanitization
+        (ws_a / "many_calls.py").write_text(
+            "from svc import alpha_fn\n" + "\n".join("alpha_fn()" for _ in range(8)) + "\n",
+            encoding="utf-8",
+        )
+        bounded_tools = create_repo_intelligence_tools(
+            ws_a,
+            redact_fn=CodingAgent._redact_secret_text,
+            max_refs_per_file=2,
+        )
+        bounded_sr = next(t for t in bounded_tools if t.name == "symbol_references")
+        from langgraph.prebuilt import ToolNode
+        from agent.errors import build_tool_error_handler
+
+        tight_node = ToolNode(
+            [bounded_sr],
+            handle_tool_errors=build_tool_error_handler(redact_fn=CodingAgent._redact_secret_text),
+        )
+        orig_tool_node = CodingAgent.TOOL_NODE
+        try:
+            monkeypatch.setattr(CodingAgent, "TOOL_NODE", tight_node)
+            bound_model.invoke.side_effect = [
+                AIMessage(content="", tool_calls=[{"name": "symbol_references", "args": {"symbol": "svc.py::alpha_fn"}, "id": "part_1"}]),
+                AIMessage(content="Observed partial scan notice."),
+            ]
+            cfg_part = CodingAgent.build_run_config(thread_id="repo-intel-partial")
+            part_res = graph_a.invoke(
+                {"messages": [HumanMessage(content="Check partial scan")]},
+                cfg_part,
+            )
+            part_msg = next(m for m in part_res["messages"] if isinstance(m, ToolMessage) and m.tool_call_id == "part_1")
+            assert "Scan: partial (per_file_ref_limit=2)" in str(part_msg.content)
+
+            # Unexpected exception inside TOOL_NODE must never leak configured secret
+            def _boom(**_kwargs) -> str:
+                raise RuntimeError(f"boom with {secret}")
+
+            monkeypatch.setattr(bounded_sr, "func", _boom)
+            bound_model.invoke.side_effect = [
+                AIMessage(content="", tool_calls=[{"name": "symbol_references", "args": {"symbol": "alpha_fn"}, "id": "boom_1"}]),
+                AIMessage(content="Handled unexpected exception safely."),
+            ]
+            cfg_boom = CodingAgent.build_run_config(thread_id="repo-intel-boom")
+            boom_res = graph_a.invoke(
+                {"messages": [HumanMessage(content="Trigger unexpected error")]},
+                cfg_boom,
+            )
+            boom_msg = next(m for m in boom_res["messages"] if isinstance(m, ToolMessage) and m.tool_call_id == "boom_1")
+            assert boom_msg.status == "error"
+            assert "Error [internal_error]:" in str(boom_msg.content)
+            assert secret not in str(boom_msg.content)
+        finally:
+            monkeypatch.setattr(CodingAgent, "TOOL_NODE", orig_tool_node)
+
+        # 5. Switch to ws_b: tools rebind to ws_b, old graph fails closed, old ws_a tools cannot see ws_b
+        CodingAgent.configure_workspace(ws_b)
+        assert CodingAgent.WORKDIR == ws_b.resolve()
+        ws_b_refs = CodingAgent.symbol_references.invoke({"symbol": "beta_fn"})
+        assert "caller_b.py:L2:" in ws_b_refs
+        assert "caller_a.py" not in ws_b_refs
+        assert "was not found" in CodingAgent.symbol_references.invoke({"symbol": "alpha_fn"})
+        assert "was not found" in ws_a_symbol_refs.invoke({"symbol": "beta_fn"})
+
+        with pytest.raises(CodingAgent.WorkspaceIsolationError):
+            graph_a.invoke({"messages": [HumanMessage(content="stale")]}, cfg_a)
+    finally:
+        os.chdir(orig_cwd)
+
+
+def test_recovery_canonicalization_distinguishes_rooted_and_relative_paths() -> None:
+    from agent.recovery import canonicalize_tool_args, compute_action_signature
+
+    for tool_name in (
+        "glob_search",
+        "grep_search",
+        "project_overview",
+        "repo_map",
+        "import_graph",
+        "symbol_search",
+        "symbol_references",
+    ):
+        # Exact workspace-root aliases normalize identically to "."
+        sig_dot = compute_action_signature(tool_name, {"symbol": "foo", "path": "."})
+        for root_alias in ("", "   ", "/", "\\", "./"):
+            canon = canonicalize_tool_args(tool_name, {"symbol": "foo", "path": root_alias})
+            assert canon["path"] == "."
+            assert compute_action_signature(tool_name, {"symbol": "foo", "path": root_alias}) == sig_dot
+
+        # Rooted, drive-absolute, UNC, and traversal paths remain distinct from relative "pkg"
+        sig_rel = compute_action_signature(tool_name, {"symbol": "foo", "path": "pkg"})
+        assert compute_action_signature(tool_name, {"symbol": "foo", "path": "./pkg"}) == sig_rel
+        for non_rel in (
+            "/pkg",
+            "\\pkg",
+            "C:\\pkg",
+            "C:/pkg",
+            "\\\\server\\share\\pkg",
+            "//server/share/pkg",
+            "../pkg",
+        ):
+            assert compute_action_signature(tool_name, {"symbol": "foo", "path": non_rel}) != sig_rel
+
+        assert (
+            compute_action_signature(tool_name, {"symbol": "foo", "path": "/pkg"})
+            != compute_action_signature(tool_name, {"symbol": "foo", "path": "C:\\pkg"})
+        )
+        assert (
+            compute_action_signature(tool_name, {"symbol": "foo", "path": "/pkg"})
+            != compute_action_signature(tool_name, {"symbol": "foo", "path": "//pkg"})
+        )
