@@ -48,6 +48,34 @@ MAX_SYMBOL_META_CHARS = 160
 DEFAULT_SYMBOL_SEARCH_RESULTS = 50
 MAX_SYMBOL_QUERY_CHARS = 200
 
+DEFAULT_SYMBOL_REF_RESULTS = 100
+MAX_REFS_PER_FILE = 2000
+MAX_BINDINGS_PER_FILE = 2000
+MAX_INDEX_REFERENCES = 40000
+MAX_REEXPORT_HOPS = 4
+MAX_MRO_HOPS = 4
+MAX_REF_PREVIEW_CHARS = 120
+MAX_SYMBOL_TARGET_CHARS = 300
+
+ReferenceConfidence = Literal[
+    "confirmed",
+    "ambiguous",
+    "heuristic_attr",
+    "unresolved",
+]
+
+ReferenceKind = Literal[
+    "call",
+    "constructor",
+    "inheritance",
+    "attribute",
+    "decorator",
+    "annotation",
+    "import",
+    "reexport",
+    "name_read",
+]
+
 SymbolKind = Literal[
     "class",
     "function",
@@ -219,8 +247,71 @@ class RepoIndexSnapshot:
 
 
 @dataclass(frozen=True)
+class _RawScopeFrame:
+    """Lexical scope frame captured during static AST traversal."""
+
+    scope_id: int
+    parent_scope_id: int | None
+    scope_kind: Literal["module", "class", "function", "comprehension"]
+    qualname: str
+    is_class_scope: bool
+    lineno: int
+    col_offset: int
+    enclosing_sym_key: tuple[str, int, int] | None = None
+    first_param_name: str | None = None
+
+
+@dataclass(frozen=True)
+class _RawScopeBinding:
+    """Static binding declaration or import within a lexical scope."""
+
+    scope_id: int
+    name: str
+    kind: Literal["param", "local", "global", "nonlocal", "def", "import", "from_import"]
+    lineno: int
+    col_offset: int
+    level: int = 0
+    module: str = ""
+    import_name: str = ""
+    has_alias: bool = False
+
+
+@dataclass(frozen=True)
+class _RawRefSite:
+    """Bounded AST reference occurrence prior to cross-file symbol linking."""
+
+    scope_id: int
+    lineno: int
+    col_offset: int
+    expr_kind: ReferenceKind
+    root_name: str
+    attr_chain: tuple[str, ...]
+    expr_preview: str
+    is_monkeypatch_write: bool = False
+    dynamic_detail: str = ""
+    dynamic_name_hint: str = ""
+
+
+@dataclass(frozen=True)
+class SymbolReferenceRecord:
+    """Resolved cross-file reference targeting a statically indexed symbol."""
+
+    target_symbol_id: str | None
+    candidate_symbol_ids: tuple[str, ...]
+    source_path: str
+    source_module: str
+    enclosing_symbol_id: str | None
+    lineno: int
+    col_offset: int
+    ref_kind: ReferenceKind
+    confidence: ReferenceConfidence
+    expr_preview: str
+    detail: str = ""
+
+
+@dataclass(frozen=True)
 class _ParsedRawFile:
-    """Cached raw AST import and symbol tuples before cross-file resolution."""
+    """Cached raw AST import, symbol, scope, binding, and reference tuples."""
 
     rel_path: str
     mtime_ns: int
@@ -230,6 +321,13 @@ class _ParsedRawFile:
     raw_symbols: tuple[_RawSymbolDef, ...]
     symbols_truncated: bool
     parse_error: str | None
+    raw_scopes: tuple[_RawScopeFrame, ...] = ()
+    raw_bindings: tuple[_RawScopeBinding, ...] = ()
+    raw_refs: tuple[_RawRefSite, ...] = ()
+    literal_all: tuple[str, ...] | None = None
+    all_is_dynamic: bool = False
+    refs_truncated: bool = False
+    bindings_truncated: bool = False
 
 
 def _format_unresolved_import(rec: ImportRecord) -> str:
@@ -516,29 +614,133 @@ def _extract_assign_names(targets: list[ast.expr]) -> list[str]:
     return names
 
 
+def _unwind_attr_chain(node: ast.AST) -> tuple[str, tuple[str, ...], ast.AST | None]:
+    """Unwind `a.b.c` into (root_name, ('b', 'c'), None) or ('', ('c', ...), non_name_base)."""
+    attrs: list[str] = []
+    cur: ast.AST = node
+    while isinstance(cur, ast.Attribute):
+        attrs.append(cur.attr)
+        cur = cur.value
+    attrs.reverse()
+    if isinstance(cur, ast.Name):
+        return cur.id, tuple(attrs), None
+    return "", tuple(attrs), cur
+
+
+def _extract_target_names_recursive(target: ast.AST) -> list[str]:
+    """Extract all bound identifier names from any Python assignment/loop/with target."""
+    names: list[str] = []
+    stack: list[ast.AST] = [target]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.Name):
+            names.append(node.id)
+        elif isinstance(node, (ast.Tuple, ast.List)):
+            for elt in reversed(node.elts):
+                stack.append(elt)
+        elif isinstance(node, ast.Starred):
+            stack.append(node.value)
+    return names
+
+
+def _collect_all_param_names(args: ast.arguments) -> tuple[list[str], str | None]:
+    """Collect all bound parameter names and the first positional parameter name."""
+    params: list[str] = []
+    first_param: str | None = None
+    for a in args.posonlyargs:
+        if first_param is None:
+            first_param = a.arg
+        params.append(a.arg)
+    for a in args.args:
+        if first_param is None:
+            first_param = a.arg
+        params.append(a.arg)
+    if args.vararg is not None:
+        params.append(args.vararg.arg)
+    for a in args.kwonlyargs:
+        params.append(a.arg)
+    if args.kwarg is not None:
+        params.append(args.kwarg.arg)
+    return params, first_param
+
+
+def _extract_literal_string_seq(node: ast.AST) -> tuple[tuple[str, ...] | None, bool]:
+    """Extract literal string sequence for `__all__ = [...]`; returns (values, is_dynamic)."""
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        vals: list[str] = []
+        for elt in node.elts:
+            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                vals.append(elt.value)
+            else:
+                return None, True
+        return tuple(vals), False
+    return None, True
+
+
 def _extract_raw_file_ast(
     source: str,
     rel_path: str,
     *,
     max_symbols_per_file: int = MAX_SYMBOLS_PER_FILE,
+    max_refs_per_file: int = MAX_REFS_PER_FILE,
+    max_bindings_per_file: int = MAX_BINDINGS_PER_FILE,
 ) -> tuple[
     tuple[tuple[int, Literal["import", "from"], int, str, str, str | None], ...],
     tuple[_RawSymbolDef, ...],
     bool,
     str | None,
+    tuple[_RawScopeFrame, ...],
+    tuple[_RawScopeBinding, ...],
+    tuple[_RawRefSite, ...],
+    tuple[str, ...] | None,
+    bool,
+    bool,
+    bool,
 ]:
-    """Parse Python AST safely without executing code; extract imports and bounded symbol definitions."""
+    """Parse Python AST safely without executing code; extract imports, symbols, scopes, and refs."""
     try:
         tree = ast.parse(source, filename=rel_path)
     except SyntaxError as exc:
         loc = f"L{exc.lineno}" if exc.lineno else "unknown location"
-        return (), (), False, f"SyntaxError at {loc}: {exc.msg}"
+        return (), (), False, f"SyntaxError at {loc}: {exc.msg}", (), (), (), None, False, False, False
     except RecursionError:
-        return (), (), False, "RecursionError: AST nesting depth exceeded Python limit"
+        return (
+            (),
+            (),
+            False,
+            "RecursionError: AST nesting depth exceeded Python limit",
+            (),
+            (),
+            (),
+            None,
+            False,
+            False,
+            False,
+        )
 
     extracted_imports: list[tuple[int, Literal["import", "from"], int, str, str, str | None]] = []
     raw_symbols: list[_RawSymbolDef] = []
     symbols_truncated = False
+
+    raw_scopes: list[_RawScopeFrame] = [
+        _RawScopeFrame(
+            scope_id=0,
+            parent_scope_id=None,
+            scope_kind="module",
+            qualname="",
+            is_class_scope=False,
+            lineno=1,
+            col_offset=0,
+            enclosing_sym_key=None,
+        )
+    ]
+    raw_bindings: list[_RawScopeBinding] = []
+    raw_refs: list[_RawRefSite] = []
+    refs_truncated = False
+    bindings_truncated = False
+    literal_all: tuple[str, ...] | None = None
+    seen_literal_all = False
+    all_is_dynamic = False
 
     type_alias_cls = getattr(ast, "TypeAlias", None)
 
@@ -549,6 +751,356 @@ def _extract_raw_file_ast(
             return False
         raw_symbols.append(sym)
         return True
+
+    def _new_scope(
+        *,
+        parent_scope_id: int,
+        scope_kind: Literal["module", "class", "function", "comprehension"],
+        qualname: str,
+        is_class_scope: bool,
+        lineno: int,
+        col_offset: int,
+        enclosing_sym_key: tuple[str, int, int] | None = None,
+        first_param_name: str | None = None,
+    ) -> int:
+        sid = len(raw_scopes)
+        raw_scopes.append(
+            _RawScopeFrame(
+                scope_id=sid,
+                parent_scope_id=parent_scope_id,
+                scope_kind=scope_kind,
+                qualname=qualname,
+                is_class_scope=is_class_scope,
+                lineno=lineno,
+                col_offset=col_offset,
+                enclosing_sym_key=enclosing_sym_key,
+                first_param_name=first_param_name,
+            )
+        )
+        return sid
+
+    def _add_binding(binding: _RawScopeBinding) -> None:
+        nonlocal bindings_truncated
+        if len(raw_bindings) >= max_bindings_per_file:
+            bindings_truncated = True
+            return
+        raw_bindings.append(binding)
+
+    def _add_ref(ref: _RawRefSite) -> None:
+        nonlocal refs_truncated
+        if len(raw_refs) >= max_refs_per_file:
+            refs_truncated = True
+            return
+        raw_refs.append(ref)
+
+    def _enclosing_non_comp_scope(scope_id: int) -> int:
+        cur = scope_id
+        while cur > 0 and raw_scopes[cur].scope_kind == "comprehension":
+            parent = raw_scopes[cur].parent_scope_id
+            if parent is None:
+                break
+            cur = parent
+        return cur
+
+    def _collect_expr_refs(
+        root_expr: ast.AST,
+        base_scope_id: int,
+        base_kind: ReferenceKind = "name_read",
+    ) -> None:
+        """Iteratively walk expression AST to capture lexical refs, attributes, calls, and lambdas."""
+        nonlocal all_is_dynamic
+        expr_stack: list[tuple[ast.AST, int, ReferenceKind]] = [(root_expr, base_scope_id, base_kind)]
+        while expr_stack:
+            node, sid, kind_hint = expr_stack.pop()
+            ln = getattr(node, "lineno", 1)
+            col = getattr(node, "col_offset", 0) or 0
+
+            if isinstance(node, ast.Call):
+                # Check __all__.append / extend mutations
+                if (
+                    isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "__all__"
+                    and node.func.attr in {"append", "extend", "insert", "remove", "clear"}
+                    and sid == 0
+                ):
+                    all_is_dynamic = True
+
+                # Check dynamic builtins / import calls
+                if isinstance(node.func, ast.Name) and node.func.id == "getattr":
+                    hint = ""
+                    if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str):
+                        hint = node.args[1].value
+                    _add_ref(
+                        _RawRefSite(
+                            scope_id=sid,
+                            lineno=ln,
+                            col_offset=col,
+                            expr_kind="attribute",
+                            root_name="",
+                            attr_chain=(),
+                            expr_preview=_safe_unparse(node, MAX_REF_PREVIEW_CHARS),
+                            dynamic_detail="getattr_call",
+                            dynamic_name_hint=hint,
+                        )
+                    )
+                    for kw in reversed(node.keywords):
+                        expr_stack.append((kw.value, sid, "name_read"))
+                    for arg in reversed(node.args):
+                        expr_stack.append((arg, sid, "name_read"))
+                    continue
+
+                if (
+                    (isinstance(node.func, ast.Name) and node.func.id == "__import__")
+                    or (isinstance(node.func, ast.Attribute) and node.func.attr == "import_module")
+                ):
+                    hint = ""
+                    if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                        hint = node.args[0].value
+                    _add_ref(
+                        _RawRefSite(
+                            scope_id=sid,
+                            lineno=ln,
+                            col_offset=col,
+                            expr_kind="import",
+                            root_name="",
+                            attr_chain=(),
+                            expr_preview=_safe_unparse(node, MAX_REF_PREVIEW_CHARS),
+                            dynamic_detail="dynamic_import",
+                            dynamic_name_hint=hint,
+                        )
+                    )
+                    if isinstance(node.func, ast.Attribute):
+                        expr_stack.append((node.func, sid, "attribute"))
+                    for kw in reversed(node.keywords):
+                        expr_stack.append((kw.value, sid, "name_read"))
+                    for arg in reversed(node.args):
+                        expr_stack.append((arg, sid, "name_read"))
+                    continue
+
+                # Push arguments first (LIFO: visited after func)
+                for kw in reversed(node.keywords):
+                    expr_stack.append((kw.value, sid, "name_read"))
+                for arg in reversed(node.args):
+                    expr_stack.append((arg, sid, "name_read"))
+
+                r_name, chain, tail = _unwind_attr_chain(node.func)
+                call_kind: ReferenceKind = kind_hint if kind_hint == "decorator" else "call"
+                if tail is None and r_name:
+                    _add_ref(
+                        _RawRefSite(
+                            scope_id=sid,
+                            lineno=ln,
+                            col_offset=col,
+                            expr_kind=call_kind,
+                            root_name=r_name,
+                            attr_chain=chain,
+                            expr_preview=_safe_unparse(node.func, MAX_REF_PREVIEW_CHARS),
+                        )
+                    )
+                elif isinstance(node.func, ast.Attribute):
+                    _add_ref(
+                        _RawRefSite(
+                            scope_id=sid,
+                            lineno=ln,
+                            col_offset=col,
+                            expr_kind=call_kind,
+                            root_name="",
+                            attr_chain=(node.func.attr,),
+                            expr_preview=_safe_unparse(node.func, MAX_REF_PREVIEW_CHARS),
+                        )
+                    )
+                    expr_stack.append((node.func.value, sid, "name_read"))
+                else:
+                    expr_stack.append((node.func, sid, call_kind))
+                continue
+
+            if isinstance(node, ast.Attribute):
+                r_name, chain, tail = _unwind_attr_chain(node)
+                attr_kind: ReferenceKind = (
+                    kind_hint
+                    if kind_hint in {"inheritance", "decorator", "annotation"}
+                    else "attribute"
+                )
+                if tail is None and r_name:
+                    _add_ref(
+                        _RawRefSite(
+                            scope_id=sid,
+                            lineno=ln,
+                            col_offset=col,
+                            expr_kind=attr_kind,
+                            root_name=r_name,
+                            attr_chain=chain,
+                            expr_preview=_safe_unparse(node, MAX_REF_PREVIEW_CHARS),
+                        )
+                    )
+                else:
+                    _add_ref(
+                        _RawRefSite(
+                            scope_id=sid,
+                            lineno=ln,
+                            col_offset=col,
+                            expr_kind=attr_kind,
+                            root_name="",
+                            attr_chain=(node.attr,),
+                            expr_preview=_safe_unparse(node, MAX_REF_PREVIEW_CHARS),
+                        )
+                    )
+                    expr_stack.append((node.value, sid, "name_read"))
+                continue
+
+            if isinstance(node, ast.Name):
+                if isinstance(node.ctx, ast.Load):
+                    _add_ref(
+                        _RawRefSite(
+                            scope_id=sid,
+                            lineno=ln,
+                            col_offset=col,
+                            expr_kind=kind_hint,
+                            root_name=node.id,
+                            attr_chain=(),
+                            expr_preview=node.id[:MAX_REF_PREVIEW_CHARS],
+                        )
+                    )
+                continue
+
+            if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                comp_sid = _new_scope(
+                    parent_scope_id=sid,
+                    scope_kind="comprehension",
+                    qualname=f"{raw_scopes[sid].qualname}.<comp>",
+                    is_class_scope=False,
+                    lineno=ln,
+                    col_offset=col,
+                    enclosing_sym_key=raw_scopes[sid].enclosing_sym_key,
+                )
+                generators = node.generators
+                if generators:
+                    expr_stack.append((generators[0].iter, sid, "name_read"))
+                for g_idx, gen in enumerate(generators):
+                    for tname in _extract_target_names_recursive(gen.target):
+                        _add_binding(
+                            _RawScopeBinding(
+                                scope_id=comp_sid,
+                                name=tname,
+                                kind="local",
+                                lineno=getattr(gen.target, "lineno", ln),
+                                col_offset=getattr(gen.target, "col_offset", col) or 0,
+                            )
+                        )
+                    if g_idx > 0:
+                        expr_stack.append((gen.iter, comp_sid, "name_read"))
+                    for if_expr in reversed(gen.ifs):
+                        expr_stack.append((if_expr, comp_sid, "name_read"))
+                if isinstance(node, ast.DictComp):
+                    if node.value is not None:
+                        expr_stack.append((node.value, comp_sid, "name_read"))
+                    expr_stack.append((node.key, comp_sid, "name_read"))
+                else:
+                    expr_stack.append((node.elt, comp_sid, "name_read"))
+                continue
+
+            if isinstance(node, ast.Lambda):
+                for dflt in reversed(node.args.defaults):
+                    expr_stack.append((dflt, sid, "name_read"))
+                for kdflt in reversed(node.args.kw_defaults):
+                    if kdflt is not None:
+                        expr_stack.append((kdflt, sid, "name_read"))
+                lam_params, _ = _collect_all_param_names(node.args)
+                lam_sid = _new_scope(
+                    parent_scope_id=sid,
+                    scope_kind="function",
+                    qualname=f"{raw_scopes[sid].qualname}.<lambda>",
+                    is_class_scope=False,
+                    lineno=ln,
+                    col_offset=col,
+                    enclosing_sym_key=raw_scopes[sid].enclosing_sym_key,
+                )
+                for pname in lam_params:
+                    _add_binding(
+                        _RawScopeBinding(
+                            scope_id=lam_sid,
+                            name=pname,
+                            kind="param",
+                            lineno=ln,
+                            col_offset=col,
+                        )
+                    )
+                expr_stack.append((node.body, lam_sid, "name_read"))
+                continue
+
+            if isinstance(node, ast.NamedExpr):
+                bind_sid = _enclosing_non_comp_scope(sid)
+                _add_binding(
+                    _RawScopeBinding(
+                        scope_id=bind_sid,
+                        name=node.target.id,
+                        kind="local",
+                        lineno=ln,
+                        col_offset=col,
+                    )
+                )
+                expr_stack.append((node.value, sid, "name_read"))
+                continue
+
+            children = list(ast.iter_child_nodes(node))
+            for child in reversed(children):
+                next_hint: ReferenceKind = (
+                    kind_hint if kind_hint in {"annotation", "inheritance", "decorator"} else "name_read"
+                )
+                expr_stack.append((child, sid, next_hint))
+
+    def _collect_assign_target_effects(
+        target: ast.AST,
+        scope_id: int,
+        bind_kind: Literal["local", "def"],
+        lineno: int,
+        col_offset: int,
+        *,
+        record_monkeypatch: bool = True,
+    ) -> None:
+        stack: list[ast.AST] = [target]
+        while stack:
+            t = stack.pop()
+            t_ln = getattr(t, "lineno", lineno)
+            t_col = getattr(t, "col_offset", col_offset) or 0
+            if isinstance(t, ast.Name):
+                _add_binding(
+                    _RawScopeBinding(
+                        scope_id=scope_id,
+                        name=t.id,
+                        kind=bind_kind,
+                        lineno=t_ln,
+                        col_offset=t_col,
+                    )
+                )
+            elif isinstance(t, (ast.Tuple, ast.List)):
+                for elt in reversed(t.elts):
+                    stack.append(elt)
+            elif isinstance(t, ast.Starred):
+                stack.append(t.value)
+            elif isinstance(t, ast.Subscript):
+                _collect_expr_refs(t.value, scope_id, "name_read")
+                _collect_expr_refs(t.slice, scope_id, "name_read")
+            elif isinstance(t, ast.Attribute):
+                r_name, chain, tail = _unwind_attr_chain(t)
+                is_self_write = tail is None and r_name in {"self", "cls"}
+                if record_monkeypatch and not is_self_write and tail is None and r_name:
+                    _add_ref(
+                        _RawRefSite(
+                            scope_id=scope_id,
+                            lineno=t_ln,
+                            col_offset=t_col,
+                            expr_kind="attribute",
+                            root_name=r_name,
+                            attr_chain=chain,
+                            expr_preview=_safe_unparse(t, MAX_REF_PREVIEW_CHARS),
+                            is_monkeypatch_write=True,
+                            dynamic_detail="monkeypatch_assign",
+                        )
+                    )
+                elif tail is not None:
+                    _collect_expr_refs(t.value, scope_id, "name_read")
 
     def _iter_block_statements(stmt: ast.stmt) -> list[tuple[list[ast.stmt], bool]]:
         """Return child control-flow blocks under a non-definition compound statement."""
@@ -593,8 +1145,7 @@ def _extract_raw_file_ast(
         return blocks
 
     # Explicit iterative work stack:
-    # (stmts, scope_parts, scope_kind, parent_qualname, parent_lineno, parent_col, is_conditional)
-    # where scope_kind is "module" | "class" | "function"
+    # (stmts, scope_parts, scope_kind, parent_qualname, parent_lineno, parent_col, is_conditional, scope_id)
     work_stack: list[
         tuple[
             list[ast.stmt],
@@ -604,11 +1155,12 @@ def _extract_raw_file_ast(
             int | None,
             int | None,
             bool,
+            int,
         ]
-    ] = [(list(tree.body), (), "module", None, None, None, False)]
+    ] = [(list(tree.body), (), "module", None, None, None, False, 0)]
 
     while work_stack:
-        stmts, scope_parts, scope_kind, p_qual, p_lineno, p_col, is_cond = work_stack.pop()
+        stmts, scope_parts, scope_kind, p_qual, p_lineno, p_col, is_cond, cur_sid = work_stack.pop()
         for stmt in stmts:
             lineno = getattr(stmt, "lineno", 1)
             end_lineno = getattr(stmt, "end_lineno", lineno) or lineno
@@ -619,12 +1171,77 @@ def _extract_raw_file_ast(
                     extracted_imports.append(
                         (lineno, "import", 0, alias.name, "", alias.asname)
                     )
+                    bound_name = alias.asname or alias.name.split(".", 1)[0]
+                    _add_binding(
+                        _RawScopeBinding(
+                            scope_id=cur_sid,
+                            name=bound_name,
+                            kind="import",
+                            lineno=lineno,
+                            col_offset=col_offset,
+                            level=0,
+                            module=alias.name,
+                            import_name="",
+                            has_alias=alias.asname is not None,
+                        )
+                    )
+                    _add_ref(
+                        _RawRefSite(
+                            scope_id=cur_sid,
+                            lineno=lineno,
+                            col_offset=col_offset,
+                            expr_kind="import",
+                            root_name=bound_name,
+                            attr_chain=(),
+                            expr_preview=_safe_unparse(stmt, MAX_REF_PREVIEW_CHARS),
+                        )
+                    )
             elif isinstance(stmt, ast.ImportFrom):
                 mod = stmt.module or ""
+                lvl = int(stmt.level or 0)
                 for alias in stmt.names:
                     extracted_imports.append(
-                        (lineno, "from", int(stmt.level or 0), mod, alias.name, alias.asname)
+                        (lineno, "from", lvl, mod, alias.name, alias.asname)
                     )
+                    if alias.name == "*":
+                        _add_binding(
+                            _RawScopeBinding(
+                                scope_id=cur_sid,
+                                name="*",
+                                kind="from_import",
+                                lineno=lineno,
+                                col_offset=col_offset,
+                                level=lvl,
+                                module=mod,
+                                import_name="*",
+                            )
+                        )
+                    else:
+                        bound_name = alias.asname or alias.name
+                        _add_binding(
+                            _RawScopeBinding(
+                                scope_id=cur_sid,
+                                name=bound_name,
+                                kind="from_import",
+                                lineno=lineno,
+                                col_offset=col_offset,
+                                level=lvl,
+                                module=mod,
+                                import_name=alias.name,
+                                has_alias=alias.asname is not None,
+                            )
+                        )
+                        _add_ref(
+                            _RawRefSite(
+                                scope_id=cur_sid,
+                                lineno=lineno,
+                                col_offset=col_offset,
+                                expr_kind="import",
+                                root_name=bound_name,
+                                attr_chain=(),
+                                expr_preview=_safe_unparse(stmt, MAX_REF_PREVIEW_CHARS),
+                            )
+                        )
             elif isinstance(stmt, ast.ClassDef):
                 qual = ".".join((*scope_parts, stmt.name))
                 decs = tuple(_safe_unparse(d) for d in stmt.decorator_list[:10])
@@ -645,9 +1262,34 @@ def _extract_raw_file_ast(
                         is_conditional=is_cond,
                     )
                 )
+                _add_binding(
+                    _RawScopeBinding(
+                        scope_id=cur_sid,
+                        name=stmt.name,
+                        kind="def" if scope_kind in {"module", "class"} else "local",
+                        lineno=lineno,
+                        col_offset=col_offset,
+                    )
+                )
+                for dec in stmt.decorator_list:
+                    _collect_expr_refs(dec, cur_sid, "decorator")
+                for base in stmt.bases:
+                    _collect_expr_refs(base, cur_sid, "inheritance")
+                for kw in stmt.keywords:
+                    _collect_expr_refs(kw.value, cur_sid, "name_read")
+
                 child_parts = (*scope_parts, stmt.name)
+                cls_sid = _new_scope(
+                    parent_scope_id=cur_sid,
+                    scope_kind="class",
+                    qualname=qual,
+                    is_class_scope=True,
+                    lineno=lineno,
+                    col_offset=col_offset,
+                    enclosing_sym_key=(qual, lineno, col_offset),
+                )
                 work_stack.append(
-                    (list(stmt.body), child_parts, "class", qual, lineno, col_offset, is_cond)
+                    (list(stmt.body), child_parts, "class", qual, lineno, col_offset, is_cond, cls_sid)
                 )
             elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 is_async = isinstance(stmt, ast.AsyncFunctionDef)
@@ -679,15 +1321,71 @@ def _extract_raw_file_ast(
                         is_conditional=is_cond,
                     )
                 )
+                _add_binding(
+                    _RawScopeBinding(
+                        scope_id=cur_sid,
+                        name=stmt.name,
+                        kind="def" if scope_kind in {"module", "class"} else "local",
+                        lineno=lineno,
+                        col_offset=col_offset,
+                    )
+                )
+                for dec in stmt.decorator_list:
+                    _collect_expr_refs(dec, cur_sid, "decorator")
+                for arg_node in (*stmt.args.posonlyargs, *stmt.args.args, *stmt.args.kwonlyargs):
+                    if arg_node.annotation is not None:
+                        _collect_expr_refs(arg_node.annotation, cur_sid, "annotation")
+                if stmt.args.vararg is not None and stmt.args.vararg.annotation is not None:
+                    _collect_expr_refs(stmt.args.vararg.annotation, cur_sid, "annotation")
+                if stmt.args.kwarg is not None and stmt.args.kwarg.annotation is not None:
+                    _collect_expr_refs(stmt.args.kwarg.annotation, cur_sid, "annotation")
+                if stmt.returns is not None:
+                    _collect_expr_refs(stmt.returns, cur_sid, "annotation")
+                for dflt in stmt.args.defaults:
+                    _collect_expr_refs(dflt, cur_sid, "name_read")
+                for kdflt in stmt.args.kw_defaults:
+                    if kdflt is not None:
+                        _collect_expr_refs(kdflt, cur_sid, "name_read")
+
+                params, first_param = _collect_all_param_names(stmt.args)
                 child_parts = (*scope_parts, stmt.name, "<locals>")
+                fn_sid = _new_scope(
+                    parent_scope_id=cur_sid,
+                    scope_kind="function",
+                    qualname=qual,
+                    is_class_scope=False,
+                    lineno=lineno,
+                    col_offset=col_offset,
+                    enclosing_sym_key=(qual, lineno, col_offset),
+                    first_param_name=first_param,
+                )
+                for pname in params:
+                    _add_binding(
+                        _RawScopeBinding(
+                            scope_id=fn_sid,
+                            name=pname,
+                            kind="param",
+                            lineno=lineno,
+                            col_offset=col_offset,
+                        )
+                    )
                 work_stack.append(
-                    (list(stmt.body), child_parts, "function", qual, lineno, col_offset, is_cond)
+                    (list(stmt.body), child_parts, "function", qual, lineno, col_offset, is_cond, fn_sid)
                 )
             elif type_alias_cls is not None and isinstance(stmt, type_alias_cls):
-                if scope_kind in {"module", "class"}:
-                    alias_name_node = getattr(stmt, "name", None)
-                    alias_val_node = getattr(stmt, "value", None)
-                    if isinstance(alias_name_node, ast.Name) and alias_val_node is not None:
+                alias_name_node = getattr(stmt, "name", None)
+                alias_val_node = getattr(stmt, "value", None)
+                if isinstance(alias_name_node, ast.Name) and alias_val_node is not None:
+                    _add_binding(
+                        _RawScopeBinding(
+                            scope_id=cur_sid,
+                            name=alias_name_node.id,
+                            kind="def" if scope_kind in {"module", "class"} else "local",
+                            lineno=lineno,
+                            col_offset=col_offset,
+                        )
+                    )
+                    if scope_kind in {"module", "class"}:
                         qual = ".".join((*scope_parts, alias_name_node.id))
                         _add_symbol(
                             _RawSymbolDef(
@@ -704,7 +1402,25 @@ def _extract_raw_file_ast(
                                 is_conditional=is_cond,
                             )
                         )
+                    _collect_expr_refs(alias_val_node, cur_sid, "annotation")
             elif isinstance(stmt, ast.AnnAssign):
+                if (
+                    scope_kind == "module"
+                    and isinstance(stmt.target, ast.Name)
+                    and stmt.target.id == "__all__"
+                    and stmt.value is not None
+                ):
+                    if seen_literal_all:
+                        all_is_dynamic = True
+                        literal_all = None
+                    else:
+                        vals, dyn = _extract_literal_string_seq(stmt.value)
+                        if dyn:
+                            all_is_dynamic = True
+                        else:
+                            literal_all = vals
+                            seen_literal_all = True
+
                 if scope_kind in {"module", "class"} and isinstance(stmt.target, ast.Name):
                     tname = stmt.target.id
                     if tname != "_":
@@ -733,7 +1449,34 @@ def _extract_raw_file_ast(
                                 is_conditional=is_cond,
                             )
                         )
+                _collect_expr_refs(stmt.annotation, cur_sid, "annotation")
+                _collect_assign_target_effects(
+                    stmt.target,
+                    cur_sid,
+                    "def" if scope_kind in {"module", "class"} else "local",
+                    lineno,
+                    col_offset,
+                )
+                if stmt.value is not None:
+                    _collect_expr_refs(stmt.value, cur_sid, "name_read")
             elif isinstance(stmt, ast.Assign):
+                if (
+                    scope_kind == "module"
+                    and len(stmt.targets) == 1
+                    and isinstance(stmt.targets[0], ast.Name)
+                    and stmt.targets[0].id == "__all__"
+                ):
+                    if seen_literal_all:
+                        all_is_dynamic = True
+                        literal_all = None
+                    else:
+                        vals, dyn = _extract_literal_string_seq(stmt.value)
+                        if dyn:
+                            all_is_dynamic = True
+                        else:
+                            literal_all = vals
+                            seen_literal_all = True
+
                 if scope_kind in {"module", "class"}:
                     for idx, tname in enumerate(_extract_assign_names(stmt.targets)):
                         if scope_kind == "class":
@@ -757,7 +1500,124 @@ def _extract_raw_file_ast(
                                 is_conditional=is_cond,
                             )
                         )
+                for tgt in stmt.targets:
+                    _collect_assign_target_effects(
+                        tgt,
+                        cur_sid,
+                        "def" if scope_kind in {"module", "class"} else "local",
+                        lineno,
+                        col_offset,
+                    )
+                _collect_expr_refs(stmt.value, cur_sid, "name_read")
+            elif isinstance(stmt, ast.AugAssign):
+                if (
+                    scope_kind == "module"
+                    and isinstance(stmt.target, ast.Name)
+                    and stmt.target.id == "__all__"
+                ):
+                    all_is_dynamic = True
+                    literal_all = None
+                _collect_assign_target_effects(
+                    stmt.target,
+                    cur_sid,
+                    "def" if scope_kind in {"module", "class"} else "local",
+                    lineno,
+                    col_offset,
+                )
+                _collect_expr_refs(stmt.value, cur_sid, "name_read")
+            elif isinstance(stmt, ast.Global):
+                for gname in stmt.names:
+                    _add_binding(
+                        _RawScopeBinding(
+                            scope_id=cur_sid,
+                            name=gname,
+                            kind="global",
+                            lineno=lineno,
+                            col_offset=col_offset,
+                        )
+                    )
+            elif isinstance(stmt, ast.Nonlocal):
+                for nname in stmt.names:
+                    _add_binding(
+                        _RawScopeBinding(
+                            scope_id=cur_sid,
+                            name=nname,
+                            kind="nonlocal",
+                            lineno=lineno,
+                            col_offset=col_offset,
+                        )
+                    )
+            elif isinstance(stmt, (ast.Expr, ast.Return)):
+                if stmt.value is not None:
+                    _collect_expr_refs(stmt.value, cur_sid, "name_read")
+            elif isinstance(stmt, ast.Raise):
+                if stmt.exc is not None:
+                    _collect_expr_refs(stmt.exc, cur_sid, "name_read")
+                if stmt.cause is not None:
+                    _collect_expr_refs(stmt.cause, cur_sid, "name_read")
+            elif isinstance(stmt, ast.Assert):
+                _collect_expr_refs(stmt.test, cur_sid, "name_read")
+                if stmt.msg is not None:
+                    _collect_expr_refs(stmt.msg, cur_sid, "name_read")
+            elif isinstance(stmt, ast.Delete):
+                for tgt in stmt.targets:
+                    if isinstance(tgt, (ast.Attribute, ast.Subscript)):
+                        _collect_expr_refs(tgt.value, cur_sid, "name_read")
+                        if isinstance(tgt, ast.Subscript):
+                            _collect_expr_refs(tgt.slice, cur_sid, "name_read")
             else:
+                # Extract expressions & targets from compound statements before entering child blocks
+                if isinstance(stmt, ast.If):
+                    _collect_expr_refs(stmt.test, cur_sid, "name_read")
+                elif isinstance(stmt, ast.While):
+                    _collect_expr_refs(stmt.test, cur_sid, "name_read")
+                elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                    _collect_expr_refs(stmt.iter, cur_sid, "name_read")
+                    _collect_assign_target_effects(
+                        stmt.target,
+                        cur_sid,
+                        "def" if scope_kind in {"module", "class"} else "local",
+                        lineno,
+                        col_offset,
+                        record_monkeypatch=False,
+                    )
+                elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                    for item in stmt.items:
+                        _collect_expr_refs(item.context_expr, cur_sid, "name_read")
+                        if item.optional_vars is not None:
+                            _collect_assign_target_effects(
+                                item.optional_vars,
+                                cur_sid,
+                                "def" if scope_kind in {"module", "class"} else "local",
+                                lineno,
+                                col_offset,
+                                record_monkeypatch=False,
+                            )
+                elif isinstance(stmt, ast.Try) or type(stmt).__name__ == "TryStar":
+                    for h in getattr(stmt, "handlers", ()):
+                        h_type = getattr(h, "type", None)
+                        if h_type is not None:
+                            _collect_expr_refs(h_type, cur_sid, "annotation")
+                        h_name = getattr(h, "name", None)
+                        if isinstance(h_name, str) and h_name:
+                            _add_binding(
+                                _RawScopeBinding(
+                                    scope_id=cur_sid,
+                                    name=h_name,
+                                    kind="local",
+                                    lineno=getattr(h, "lineno", lineno),
+                                    col_offset=getattr(h, "col_offset", col_offset) or 0,
+                                )
+                            )
+                elif type(stmt).__name__ == "Match":
+                    subj = getattr(stmt, "subject", None)
+                    if subj is not None:
+                        _collect_expr_refs(subj, cur_sid, "name_read")
+                    for case in getattr(stmt, "cases", ()):
+                        guard = getattr(case, "guard", None)
+                        if guard is not None:
+                            _collect_expr_refs(guard, cur_sid, "name_read")
+
                 # Recurse iteratively into compound statements while keeping parent symbol context.
                 child_blocks = _iter_block_statements(stmt)
                 for block_stmts, makes_cond in reversed(child_blocks):
@@ -770,12 +1630,26 @@ def _extract_raw_file_ast(
                             p_lineno,
                             p_col,
                             is_cond or makes_cond,
+                            cur_sid,
                         )
                     )
 
     extracted_imports.sort(key=lambda item: (item[0], item[1], item[3], item[4]))
     raw_symbols.sort(key=lambda s: (s.lineno, s.col_offset, s.qualname))
-    return tuple(extracted_imports), tuple(raw_symbols), symbols_truncated, None
+    raw_refs.sort(key=lambda r: (r.lineno, r.col_offset, r.expr_kind, r.root_name))
+    return (
+        tuple(extracted_imports),
+        tuple(raw_symbols),
+        symbols_truncated,
+        None,
+        tuple(raw_scopes),
+        tuple(raw_bindings),
+        tuple(raw_refs),
+        literal_all,
+        all_is_dynamic,
+        refs_truncated,
+        bindings_truncated,
+    )
 
 
 def _build_module_symbols(
@@ -783,7 +1657,7 @@ def _build_module_symbols(
     rel_path: str,
     module_name: str,
     package_kind: Literal["regular", "namespace", "root_module", "non_package"],
-) -> tuple[SymbolRecord, ...]:
+) -> tuple[tuple[SymbolRecord, ...], dict[tuple[str, int, int], str]]:
     """Assign deterministic collision-safe canonical symbol IDs and parent links."""
     qual_counts: dict[str, int] = {}
     for raw in raw_symbols:
@@ -841,7 +1715,7 @@ def _build_module_symbols(
                 is_duplicate_in_scope=is_dup,
             )
         )
-    return tuple(out)
+    return tuple(out), id_by_key
 
 
 def _compute_tarjan_cycles(
@@ -918,6 +1792,9 @@ def create_repo_intelligence_tools(
     max_graph_edges: int = DEFAULT_MAX_GRAPH_EDGES,
     max_symbols_per_file: int = MAX_SYMBOLS_PER_FILE,
     max_index_symbols: int = MAX_INDEX_SYMBOLS,
+    max_refs_per_file: int = MAX_REFS_PER_FILE,
+    max_bindings_per_file: int = MAX_BINDINGS_PER_FILE,
+    max_index_references: int = MAX_INDEX_REFERENCES,
     max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
     scan_deadline_seconds: float = DEFAULT_SCAN_DEADLINE_SECONDS,
     ignored_dirs: frozenset[str] = DEFAULT_IGNORED_DIRS,
@@ -930,6 +1807,9 @@ def create_repo_intelligence_tools(
     eff_edge_cap = max(1, min(int(max_graph_edges), MAX_GRAPH_EDGES_INDEX_LIMIT))
     eff_symbols_per_file = max(1, min(int(max_symbols_per_file), MAX_SYMBOLS_PER_FILE))
     eff_index_symbols = max(1, min(int(max_index_symbols), MAX_INDEX_SYMBOLS))
+    eff_refs_per_file = max(1, min(int(max_refs_per_file), MAX_REFS_PER_FILE))
+    eff_bindings_per_file = max(1, min(int(max_bindings_per_file), MAX_BINDINGS_PER_FILE))
+    eff_index_refs = max(1, min(int(max_index_references), MAX_INDEX_REFERENCES))
     eff_output_cap = max(300, min(int(max_output_chars), DEFAULT_MAX_OUTPUT_CHARS))
     eff_deadline = max(0.0, float(scan_deadline_seconds))
 
@@ -947,7 +1827,15 @@ def create_repo_intelligence_tools(
             return _format_error_text(f"Error [{category}]: {msg[len('Error:'):].strip()}")
         return _format_error_text(f"Error [{category}]: {msg or type(exc).__name__}")
 
-    def _build_index(search_root: Path, *, only_file: Path | None = None) -> RepoIndexSnapshot:
+    def _build_index_with_context(
+        search_root: Path,
+        *,
+        only_file: Path | None = None,
+    ) -> tuple[
+        RepoIndexSnapshot,
+        dict[str, _ParsedRawFile],
+        dict[str, dict[tuple[str, int, int], str]],
+    ]:
         started = time.monotonic()
         search_root_rel = (
             _to_rel_posix(only_file, resolved_workdir)
@@ -1025,10 +1913,24 @@ def create_repo_intelligence_tools(
                     parsed_cache.pop(rel_path, None)
                     continue
 
-                raw_imps, raw_syms, file_syms_trunc, parse_err = _extract_raw_file_ast(
+                (
+                    raw_imps,
+                    raw_syms,
+                    file_syms_trunc,
+                    parse_err,
+                    raw_scopes,
+                    raw_bindings,
+                    raw_refs,
+                    lit_all,
+                    dyn_all,
+                    file_refs_trunc,
+                    file_binds_trunc,
+                ) = _extract_raw_file_ast(
                     source,
                     rel_path,
                     max_symbols_per_file=eff_symbols_per_file,
+                    max_refs_per_file=eff_refs_per_file,
+                    max_bindings_per_file=eff_bindings_per_file,
                 )
                 parsed = _ParsedRawFile(
                     rel_path=rel_path,
@@ -1039,6 +1941,13 @@ def create_repo_intelligence_tools(
                     raw_symbols=raw_syms,
                     symbols_truncated=file_syms_trunc,
                     parse_error=parse_err,
+                    raw_scopes=raw_scopes,
+                    raw_bindings=raw_bindings,
+                    raw_refs=raw_refs,
+                    literal_all=lit_all,
+                    all_is_dynamic=dyn_all,
+                    refs_truncated=file_refs_trunc,
+                    bindings_truncated=file_binds_trunc,
                 )
                 parsed_cache[rel_path] = parsed
 
@@ -1122,6 +2031,8 @@ def create_repo_intelligence_tools(
 
         modules_by_path: dict[str, ModuleRecord] = {}
         symbols_by_id: dict[str, SymbolRecord] = {}
+        parsed_by_path: dict[str, _ParsedRawFile] = {}
+        id_by_key_by_path: dict[str, dict[tuple[str, int, int], str]] = {}
         raw_edge_map: dict[tuple[str, str], tuple[Literal["local", "ambiguous"], str]] = {}
         edges_truncated = False
         symbols_truncated = False
@@ -1330,12 +2241,14 @@ def create_repo_intelligence_tools(
             if parsed.symbols_truncated:
                 per_file_symbols_truncated = True
 
-            all_mod_symbols = _build_module_symbols(
+            all_mod_symbols, sym_id_key_map = _build_module_symbols(
                 parsed.raw_symbols,
                 rel_path,
                 mod_name,
                 pkg_kind,
             )
+            parsed_by_path[rel_path] = parsed
+            id_by_key_by_path[rel_path] = sym_id_key_map
             kept_mod_symbols: list[SymbolRecord] = []
             mod_syms_trunc = parsed.symbols_truncated
             for sym in all_mod_symbols:
@@ -1373,7 +2286,7 @@ def create_repo_intelligence_tools(
         reverse_adj = {k: tuple(v) for k, v in rev_mut.items()}
         cycles = _compute_tarjan_cycles(list(modules_by_path), forward_adj)
 
-        return RepoIndexSnapshot(
+        snap = RepoIndexSnapshot(
             search_root_rel=search_root_rel,
             source_roots=source_root_rels,
             modules_by_path=modules_by_path,
@@ -1394,6 +2307,1223 @@ def create_repo_intelligence_tools(
             symbols_by_id=symbols_by_id,
             symbols_truncated=symbols_truncated,
             per_file_symbols_truncated=per_file_symbols_truncated,
+        )
+        return snap, parsed_by_path, id_by_key_by_path
+
+    def _build_index(search_root: Path, *, only_file: Path | None = None) -> RepoIndexSnapshot:
+        snap, _parsed, _id_map = _build_index_with_context(search_root, only_file=only_file)
+        return snap
+
+    def _resolve_symbol_query(full_snap: RepoIndexSnapshot, raw_symbol: str) -> SymbolRecord:
+        """Resolve a symbol target to one canonical SymbolRecord or fail with explicit ambiguity."""
+        if not isinstance(raw_symbol, str):
+            raise ValueError("Error [invalid_arguments]: symbol must be a string.")
+        cleaned = raw_symbol.strip()
+        if not cleaned:
+            raise ValueError("Error [invalid_arguments]: symbol must not be empty.")
+        if "\x00" in cleaned or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+            raise PathSecurityError("Error [path_security]: symbol contains invalid control characters.")
+        if len(cleaned) > MAX_SYMBOL_TARGET_CHARS:
+            raise ValueError(
+                f"Error [invalid_arguments]: symbol exceeds maximum length of {MAX_SYMBOL_TARGET_CHARS} characters."
+            )
+
+        if "::" in cleaned:
+            file_part = cleaned.split("::", 1)[0]
+            if file_part:
+                resolve_workspace_path(resolved_workdir, file_part)
+            exact = full_snap.symbols_by_id.get(cleaned)
+            if exact is not None:
+                return exact
+            prefix = f"{cleaned}#"
+            line_variants = sorted(
+                (sym for sid, sym in full_snap.symbols_by_id.items() if sid.startswith(prefix)),
+                key=lambda s: (s.rel_path, s.lineno, s.symbol_id),
+            )
+            if len(line_variants) == 1:
+                return line_variants[0]
+            if len(line_variants) > 1:
+                listed = ", ".join(s.symbol_id for s in line_variants[:10])
+                extra = f" (+{len(line_variants) - 10} more)" if len(line_variants) > 10 else ""
+                raise ValueError(
+                    f"Error [invalid_arguments]: ambiguous symbol '{cleaned}' matches {len(line_variants)} definitions: "
+                    f"{listed}{extra}. Specify an exact symbol_id instead."
+                )
+            raise FileNotFoundError(
+                f"Error [not_found]: symbol '{cleaned}' was not found in the workspace index."
+            )
+
+        all_syms = list(full_snap.symbols_by_id.values())
+        for matcher in (
+            lambda s: s.canonical_qname == cleaned,
+            lambda s: s.qualname == cleaned,
+            lambda s: s.name == cleaned,
+        ):
+            hits = sorted(
+                (s for s in all_syms if matcher(s)),
+                key=lambda s: (s.rel_path, s.lineno, s.symbol_id),
+            )
+            if len(hits) == 1:
+                return hits[0]
+            if len(hits) > 1:
+                listed = ", ".join(s.symbol_id for s in hits[:10])
+                extra = f" (+{len(hits) - 10} more)" if len(hits) > 10 else ""
+                raise ValueError(
+                    f"Error [invalid_arguments]: ambiguous symbol '{cleaned}' matches {len(hits)} definitions: "
+                    f"{listed}{extra}. Specify an exact symbol_id instead."
+                )
+
+        raise FileNotFoundError(
+            f"Error [not_found]: symbol '{cleaned}' was not found in the workspace index."
+        )
+
+    def _collect_symbol_references(
+        full_snap: RepoIndexSnapshot,
+        parsed_by_path: dict[str, _ParsedRawFile],
+        id_by_key_by_path: dict[str, dict[tuple[str, int, int], str]],
+        target_sym: SymbolRecord,
+        caller_paths: list[str],
+    ) -> tuple[
+        list[SymbolReferenceRecord],
+        list[SymbolReferenceRecord],
+        list[SymbolReferenceRecord],
+        list[SymbolReferenceRecord],
+        bool,
+        bool,
+        bool,
+        bool,
+    ]:
+        """Lazily resolve lexical, imported, re-exported, and attribute refs for target_sym."""
+        started = time.monotonic()
+        total_processed_refs = 0
+        refs_truncated = False
+        per_file_refs_truncated = False
+        per_file_bindings_truncated = False
+        deadline_reached = False
+
+        confirmed: list[SymbolReferenceRecord] = []
+        ambiguous: list[SymbolReferenceRecord] = []
+        heuristic: list[SymbolReferenceRecord] = []
+        unresolved: list[SymbolReferenceRecord] = []
+
+        # Precompute per-module symbol lookup & scope binding tables cleanly
+        mod_top_syms: dict[str, dict[str, tuple[SymbolRecord, ...]]] = {}
+        cls_children_syms: dict[str, dict[str, tuple[SymbolRecord, ...]]] = {}
+        for mod_path, mod_rec in full_snap.modules_by_path.items():
+            top_mut: dict[str, list[SymbolRecord]] = {}
+            for sym in mod_rec.symbols:
+                if sym.parent_symbol_id is None:
+                    top_mut.setdefault(sym.name, []).append(sym)
+                else:
+                    cls_children_syms.setdefault(sym.parent_symbol_id, {}).setdefault(sym.name, ())
+            mod_top_syms[mod_path] = {k: tuple(v) for k, v in top_mut.items()}
+
+        cls_children_mut: dict[str, dict[str, list[SymbolRecord]]] = {}
+        for sym in full_snap.symbols_by_id.values():
+            if sym.parent_symbol_id is not None:
+                cls_children_mut.setdefault(sym.parent_symbol_id, {}).setdefault(sym.name, []).append(sym)
+        cls_children_syms = {
+            pid: {name: tuple(lst) for name, lst in inner.items()}
+            for pid, inner in cls_children_mut.items()
+        }
+
+        # Pre-index per-file scope binding maps
+        file_scope_tables: dict[str, dict[str, Any]] = {}
+        for mpath, parsed in parsed_by_path.items():
+            scope_locals: dict[int, set[str]] = {}
+            scope_local_non_imports: dict[int, set[str]] = {}
+            scope_globals: dict[int, set[str]] = {}
+            scope_nonlocals: dict[int, set[str]] = {}
+            scope_imports: dict[int, dict[str, list[_RawScopeBinding]]] = {}
+            scope_stars: dict[int, list[_RawScopeBinding]] = {}
+            for b in parsed.raw_bindings:
+                if b.kind == "global":
+                    scope_globals.setdefault(b.scope_id, set()).add(b.name)
+                elif b.kind == "nonlocal":
+                    scope_nonlocals.setdefault(b.scope_id, set()).add(b.name)
+                elif b.kind in {"import", "from_import"}:
+                    if b.import_name == "*":
+                        scope_stars.setdefault(b.scope_id, []).append(b)
+                    else:
+                        scope_locals.setdefault(b.scope_id, set()).add(b.name)
+                        scope_imports.setdefault(b.scope_id, {}).setdefault(b.name, []).append(b)
+                else:
+                    scope_locals.setdefault(b.scope_id, set()).add(b.name)
+                    scope_local_non_imports.setdefault(b.scope_id, set()).add(b.name)
+            file_scope_tables[mpath] = {
+                "locals": scope_locals,
+                "non_imports": scope_local_non_imports,
+                "globals": scope_globals,
+                "nonlocals": scope_nonlocals,
+                "imports": scope_imports,
+                "stars": scope_stars,
+            }
+
+        def _base_dotted_for_import(mod_rec: ModuleRecord, level: int, raw_mod: str) -> str | None:
+            if level > 0:
+                pkg_parts = tuple(mod_rec.package_name.split(".")) if mod_rec.package_name else ()
+                if (level - 1) >= len(pkg_parts):
+                    return None
+                base_parts = pkg_parts[: len(pkg_parts) - (level - 1)]
+                mod_parts = tuple(raw_mod.split(".")) if raw_mod else ()
+                return ".".join((*base_parts, *mod_parts))
+            return raw_mod
+
+        reexport_memo: dict[tuple[str, str], tuple[str, tuple[str, ...], tuple[str, ...], str]] = {}
+
+        def _resolve_module_member(
+            mod_path: str,
+            member_name: str,
+            hop: int = 0,
+            visited: frozenset[tuple[str, str]] = frozenset(),
+        ) -> tuple[str, tuple[str, ...], tuple[str, ...], str]:
+            """Resolve `mod.member_name` conservatively across definitions, submodules, and <=4 re-export hops."""
+            nonlocal per_file_bindings_truncated
+            if hop == 0 and (mod_path, member_name) in reexport_memo:
+                return reexport_memo[(mod_path, member_name)]
+            if hop > MAX_REEXPORT_HOPS:
+                return ("ambiguous", (), (), "reexport_hop_limit")
+            if (mod_path, member_name) in visited:
+                return ("ambiguous", (), (), "reexport_cycle")
+
+            mod_rec = full_snap.modules_by_path.get(mod_path)
+            parsed = parsed_by_path.get(mod_path)
+            if mod_rec is None or parsed is None:
+                return ("missing", (), (), "")
+            mod_bindings_trunc = parsed.bindings_truncated
+            if mod_bindings_trunc:
+                per_file_bindings_truncated = True
+
+            direct_syms = mod_top_syms.get(mod_path, {}).get(member_name, ())
+            sub_dotted = f"{mod_rec.module_name}.{member_name}" if mod_rec.module_name else member_name
+            sub_paths = full_snap.module_to_paths.get(sub_dotted, ()) if mod_rec.is_package else ()
+
+            if direct_syms and sub_paths:
+                res = (
+                    "ambiguous",
+                    tuple(s.symbol_id for s in direct_syms),
+                    sub_paths,
+                    "submodule_or_package_init_symbol",
+                )
+                if hop == 0:
+                    reexport_memo[(mod_path, member_name)] = res
+                return res
+
+            if direct_syms:
+                if (
+                    len(direct_syms) == 1
+                    and not direct_syms[0].is_conditional
+                    and not direct_syms[0].is_duplicate_in_scope
+                    and not mod_bindings_trunc
+                ):
+                    res = ("confirmed", (direct_syms[0].symbol_id,), (), "direct_module_member")
+                elif mod_bindings_trunc:
+                    res = (
+                        "ambiguous",
+                        tuple(s.symbol_id for s in direct_syms),
+                        (),
+                        "direct_module_member; bindings_truncated",
+                    )
+                else:
+                    res = (
+                        "ambiguous",
+                        tuple(s.symbol_id for s in direct_syms),
+                        (),
+                        "conditional_or_duplicate_member",
+                    )
+                if hop == 0:
+                    reexport_memo[(mod_path, member_name)] = res
+                return res
+
+            tbl = file_scope_tables[mod_path]
+            reexports = tbl["imports"].get(0, {}).get(member_name, [])
+            if reexports:
+                acc_ids: list[str] = []
+                acc_mods: list[str] = []
+                statuses: list[str] = []
+                details: list[str] = []
+                for b in reexports:
+                    if b.kind == "import":
+                        tgt_mod_name = b.module if b.has_alias else b.module.split(".", 1)[0]
+                        tgt_paths = full_snap.module_to_paths.get(tgt_mod_name, ())
+                        if tgt_paths:
+                            acc_mods.extend(tgt_paths)
+                            statuses.append("module" if len(tgt_paths) == 1 else "ambiguous")
+                            details.append("reexported_module_alias" if b.has_alias else "reexported_module_import")
+                        continue
+                    base_dot = _base_dotted_for_import(mod_rec, b.level, b.module)
+                    if not base_dot:
+                        continue
+                    sub_dot = f"{base_dot}.{b.import_name}"
+                    sub_imp_paths = full_snap.module_to_paths.get(sub_dot, ())
+                    base_paths = full_snap.module_to_paths.get(base_dot, ())
+                    if len(base_paths) == 1:
+                        st, tids, tmods, det = _resolve_module_member(
+                            base_paths[0],
+                            b.import_name,
+                            hop + 1,
+                            visited | {(mod_path, member_name)},
+                        )
+                        if tids or tmods or st in {"ambiguous", "unresolved"}:
+                            acc_ids.extend(tids)
+                            acc_mods.extend(tmods)
+                            statuses.append(st)
+                            details.append("reexport_chain" if hop == 0 and st == "confirmed" else (det or "reexport_chain"))
+                            continue
+                    elif len(base_paths) > 1:
+                        statuses.append("ambiguous")
+                        details.append("duplicate_module_name")
+                        continue
+                    if sub_imp_paths:
+                        acc_mods.extend(sub_imp_paths)
+                        statuses.append("module" if len(sub_imp_paths) == 1 else "ambiguous")
+                        details.append("reexported_submodule")
+
+                if acc_ids or acc_mods or statuses:
+                    if sub_paths:
+                        acc_mods.extend(sub_paths)
+                        statuses.append("ambiguous")
+                        details.insert(0, "submodule_or_package_init_symbol")
+                    uniq_ids = tuple(dict.fromkeys(acc_ids))
+                    uniq_mods = tuple(dict.fromkeys(acc_mods))
+                    if (
+                        len(statuses) == 1
+                        and statuses[0] in {"confirmed", "module"}
+                        and len(uniq_ids) <= 1
+                        and len(uniq_mods) <= 1
+                        and not mod_bindings_trunc
+                    ):
+                        final_st = statuses[0]
+                    elif any(s == "unresolved" for s in statuses) and not sub_paths:
+                        final_st = "unresolved" if all(s == "unresolved" for s in statuses) else "ambiguous"
+                    else:
+                        final_st = "ambiguous"
+                    det_text = details[0] if details else "reexport_chain"
+                    if mod_bindings_trunc and "bindings_truncated" not in det_text:
+                        det_text = f"{det_text}; bindings_truncated"
+                    res = (final_st, uniq_ids, uniq_mods, det_text)
+                    if hop == 0:
+                        reexport_memo[(mod_path, member_name)] = res
+                    return res
+
+            # Fallback to module-level star imports
+            stars = tbl["stars"].get(0, [])
+            if stars:
+                star_ids: list[str] = []
+                saw_dynamic_star = False
+                for sb in stars:
+                    base_dot = _base_dotted_for_import(mod_rec, sb.level, sb.module)
+                    if not base_dot:
+                        continue
+                    star_paths = full_snap.module_to_paths.get(base_dot, ())
+                    if len(star_paths) != 1:
+                        saw_dynamic_star = True
+                        continue
+                    sp = star_paths[0]
+                    sp_parsed = parsed_by_path.get(sp)
+                    if sp_parsed is None:
+                        continue
+                    if sp_parsed.literal_all is not None:
+                        if member_name in sp_parsed.literal_all:
+                            st, tids, _tmods, _det = _resolve_module_member(
+                                sp,
+                                member_name,
+                                hop + 1,
+                                visited | {(mod_path, member_name)},
+                            )
+                            star_ids.extend(tids)
+                    else:
+                        saw_dynamic_star = True
+                        # Candidate member exists in unchecked star target -> only ambiguous/unresolved
+                        cand_syms = mod_top_syms.get(sp, {}).get(member_name, ())
+                        star_ids.extend(s.symbol_id for s in cand_syms)
+                uniq_star = tuple(dict.fromkeys(star_ids))
+                if uniq_star:
+                    det_star = "dynamic_star_import" if saw_dynamic_star else "star_import_literal_all"
+                    if sub_paths:
+                        det_star = "submodule_or_package_init_symbol"
+                    res = (
+                        "unresolved" if (saw_dynamic_star and not sub_paths) else "ambiguous",
+                        uniq_star,
+                        sub_paths,
+                        det_star,
+                    )
+                    if hop == 0:
+                        reexport_memo[(mod_path, member_name)] = res
+                    return res
+
+            if sub_paths:
+                res = (
+                    "ambiguous" if (mod_bindings_trunc or len(sub_paths) != 1) else "module",
+                    (),
+                    sub_paths,
+                    "submodule_or_package_init_symbol; bindings_truncated" if mod_bindings_trunc else "package_submodule",
+                )
+                if hop == 0:
+                    reexport_memo[(mod_path, member_name)] = res
+                return res
+
+            res = ("missing", (), (), "")
+            if hop == 0:
+                reexport_memo[(mod_path, member_name)] = res
+            return res
+
+        def _resolve_scope_name(
+            caller_path: str,
+            start_scope_id: int,
+            name: str,
+        ) -> tuple[str, int, tuple[_RawScopeBinding, ...]]:
+            """Walk lexical scope frames matching Python scoping (class-scope skipping, global, nonlocal)."""
+            parsed = parsed_by_path[caller_path]
+            frames = parsed.raw_scopes
+            tbl = file_scope_tables[caller_path]
+            origin_kind = frames[start_scope_id].scope_kind
+
+            if start_scope_id != 0 and name in tbl["globals"].get(start_scope_id, ()):
+                cur_imp = tuple(tbl["imports"].get(0, {}).get(name, ()))
+                if name in tbl["non_imports"].get(0, ()):
+                    return ("module_def", 0, ())
+                if cur_imp:
+                    return ("import", 0, cur_imp)
+                return ("unbound", 0, ())
+
+            if start_scope_id != 0 and name in tbl["nonlocals"].get(start_scope_id, ()):
+                return ("shadowed_by_local", start_scope_id, ())
+
+            cur: int | None = start_scope_id
+            while cur is not None:
+                frame = frames[cur]
+                if cur != start_scope_id and frame.is_class_scope and origin_kind in {"function", "comprehension"}:
+                    cur = frame.parent_scope_id
+                    continue
+                if cur != 0 and cur != start_scope_id and name in tbl["globals"].get(cur, ()):
+                    cur = 0
+                    continue
+
+                if name in tbl["locals"].get(cur, ()):
+                    if cur != 0:
+                        if name in tbl["non_imports"].get(cur, ()):
+                            # Check for self/cls param binding on enclosing method
+                            if (
+                                frame.scope_kind == "function"
+                                and frame.first_param_name == name
+                                and frame.parent_scope_id is not None
+                                and frames[frame.parent_scope_id].is_class_scope
+                            ):
+                                return ("self_or_cls", cur, ())
+                            return ("local_sym_or_shadow", cur, ())
+                        imp_b = tuple(tbl["imports"].get(cur, {}).get(name, ()))
+                        if imp_b:
+                            return ("import", cur, imp_b)
+                    else:
+                        if name in tbl["non_imports"].get(0, ()):
+                            return ("module_def", 0, ())
+                        imp_b = tuple(tbl["imports"].get(0, {}).get(name, ()))
+                        if imp_b:
+                            return ("import", 0, imp_b)
+
+                cur = frame.parent_scope_id
+            return ("unbound", 0, ())
+
+        def _resolve_class_bases(cls_sym: SymbolRecord) -> tuple[list[SymbolRecord], bool, bool, bool]:
+            """Resolve base class expressions from cls_sym's enclosing scope.
+
+            Returns (base_syms, saw_unknown, saw_uncertain, saw_bindings_truncated).
+            """
+            nonlocal per_file_bindings_truncated
+            parsed = parsed_by_path.get(cls_sym.rel_path)
+            if parsed is None:
+                return [], False, False, False
+            mod_bindings_trunc = parsed.bindings_truncated
+            if mod_bindings_trunc:
+                per_file_bindings_truncated = True
+            if not cls_sym.bases:
+                return [], False, mod_bindings_trunc, mod_bindings_trunc
+
+            # Locate the scope enclosing this ClassDef
+            cls_scope_frame = next(
+                (
+                    f
+                    for f in parsed.raw_scopes
+                    if f.is_class_scope and f.qualname == cls_sym.qualname and f.lineno == cls_sym.lineno
+                ),
+                None,
+            )
+            parent_sid = cls_scope_frame.parent_scope_id if cls_scope_frame and cls_scope_frame.parent_scope_id is not None else 0
+
+            base_syms: list[SymbolRecord] = []
+            saw_unknown = False
+            saw_uncertain = mod_bindings_trunc
+            saw_trunc = mod_bindings_trunc
+            for base_expr in cls_sym.bases:
+                cleaned_b = base_expr.split("[", 1)[0].strip()
+                parts = cleaned_b.split(".") if cleaned_b else []
+                if not parts or not all(p.isidentifier() for p in parts):
+                    saw_unknown = True
+                    continue
+                root = parts[0]
+                chain = tuple(parts[1:])
+                kind_r, _r_sid, bnds = _resolve_scope_name(cls_sym.rel_path, parent_sid, root)
+                if kind_r == "module_def" and not chain:
+                    cands = [s for s in mod_top_syms.get(cls_sym.rel_path, {}).get(root, ()) if s.kind == "class"]
+                    if cands:
+                        base_syms.extend(cands)
+                        if len(cands) > 1 or cands[0].is_conditional or cands[0].is_duplicate_in_scope:
+                            saw_uncertain = True
+                    else:
+                        saw_unknown = True
+                elif kind_r == "import" and bnds:
+                    resolved_base = _resolve_import_chain(cls_sym.rel_path, bnds, chain)
+                    if resolved_base[0] != "confirmed":
+                        saw_uncertain = True
+                    if "bindings_truncated" in resolved_base[2]:
+                        saw_trunc = True
+                    added_cls = False
+                    for cand_id in resolved_base[1]:
+                        cand_sym = full_snap.symbols_by_id.get(cand_id)
+                        if cand_sym is not None and cand_sym.kind == "class":
+                            base_syms.append(cand_sym)
+                            added_cls = True
+                    if not added_cls or resolved_base[0] in {"unresolved", "heuristic_attr", "missing"}:
+                        saw_unknown = True
+                else:
+                    saw_unknown = True
+            return base_syms, saw_unknown, saw_uncertain, saw_trunc
+
+        class_member_memo: dict[tuple[str, str], tuple[str, tuple[str, ...], str]] = {}
+
+        def _resolve_class_member(
+            cls_sym: SymbolRecord,
+            member_name: str,
+            hop: int = 0,
+            visited: frozenset[str] = frozenset(),
+        ) -> tuple[str, tuple[str, ...], str]:
+            """Resolve `Cls.member` across local class hierarchy up to MAX_MRO_HOPS."""
+            nonlocal per_file_bindings_truncated
+            if hop == 0 and (cls_sym.symbol_id, member_name) in class_member_memo:
+                return class_member_memo[(cls_sym.symbol_id, member_name)]
+            if cls_sym.symbol_id in visited:
+                return ("ambiguous", (), "inheritance_cycle")
+            if hop > MAX_MRO_HOPS:
+                return ("heuristic_attr", (), "inheritance_hop_limit")
+
+            cls_parsed = parsed_by_path.get(cls_sym.rel_path)
+            cls_bindings_trunc = bool(cls_parsed is not None and cls_parsed.bindings_truncated)
+            if cls_bindings_trunc:
+                per_file_bindings_truncated = True
+
+            direct = cls_children_syms.get(cls_sym.symbol_id, {}).get(member_name, ())
+            if direct:
+                if (
+                    len(direct) == 1
+                    and not direct[0].is_conditional
+                    and not direct[0].is_duplicate_in_scope
+                    and not cls_bindings_trunc
+                ):
+                    res = ("confirmed", (direct[0].symbol_id,), "class_member")
+                elif cls_bindings_trunc:
+                    res = (
+                        "ambiguous",
+                        tuple(s.symbol_id for s in direct),
+                        "class_member; bindings_truncated",
+                    )
+                else:
+                    res = ("ambiguous", tuple(s.symbol_id for s in direct), "conditional_or_duplicate_class_member")
+                if hop == 0:
+                    class_member_memo[(cls_sym.symbol_id, member_name)] = res
+                return res
+
+            bases, saw_unknown_base, saw_uncertain_base, saw_trunc_base = _resolve_class_bases(cls_sym)
+            matched_ids: list[str] = []
+            matched_ambig = saw_uncertain_base or cls_bindings_trunc
+            saw_unknown_descendant = saw_unknown_base
+            saw_trunc_descendant = saw_trunc_base or cls_bindings_trunc
+            for b_sym in bases:
+                st, bids, bdet = _resolve_class_member(
+                    b_sym, member_name, hop + 1, visited | {cls_sym.symbol_id}
+                )
+                if "bindings_truncated" in bdet:
+                    saw_trunc_descendant = True
+                if bids:
+                    matched_ids.extend(bids)
+                    if st != "confirmed":
+                        matched_ambig = True
+                elif st in {"ambiguous", "heuristic_attr"}:
+                    matched_ambig = True
+                    if st == "heuristic_attr":
+                        saw_unknown_descendant = True
+
+            uniq_ids = tuple(dict.fromkeys(matched_ids))
+            if uniq_ids:
+                if len(uniq_ids) == 1 and not matched_ambig and not saw_unknown_descendant:
+                    res = ("confirmed", uniq_ids, "inherited_class_member")
+                else:
+                    det_text = (
+                        "inherited_class_member; bindings_truncated"
+                        if saw_trunc_descendant and not saw_unknown_descendant and len(uniq_ids) == 1
+                        else (
+                            "multiple_or_partial_inheritance; bindings_truncated"
+                            if saw_trunc_descendant
+                            else "multiple_or_partial_inheritance"
+                        )
+                    )
+                    res = ("ambiguous", uniq_ids, det_text)
+                if hop == 0:
+                    class_member_memo[(cls_sym.symbol_id, member_name)] = res
+                return res
+
+            if saw_unknown_descendant:
+                det_unk = "unknown_base_class; bindings_truncated" if saw_trunc_descendant else "unknown_base_class"
+                res = ("heuristic_attr", (), det_unk)
+                if hop == 0:
+                    class_member_memo[(cls_sym.symbol_id, member_name)] = res
+                return res
+
+            if matched_ambig:
+                det_amb = "uncertain_inheritance; bindings_truncated" if saw_trunc_descendant else "uncertain_inheritance"
+                res = ("ambiguous", (), det_amb)
+                if hop == 0:
+                    class_member_memo[(cls_sym.symbol_id, member_name)] = res
+                return res
+
+            res = ("missing", (), "")
+            if hop == 0:
+                class_member_memo[(cls_sym.symbol_id, member_name)] = res
+            return res
+
+        def _resolve_import_chain(
+            caller_path: str,
+            bindings: tuple[_RawScopeBinding, ...],
+            attr_chain: tuple[str, ...],
+        ) -> tuple[str, tuple[str, ...], str]:
+            """Resolve an imported identifier plus optional attribute chain cleanly."""
+            caller_mod = full_snap.modules_by_path[caller_path]
+            all_ids: list[str] = []
+            statuses: list[str] = []
+            details: list[str] = []
+
+            def _resolve_attr_on_modules(
+                mod_paths: tuple[str, ...],
+                *,
+                force_ambiguous_detail: str | None = None,
+            ) -> None:
+                if not mod_paths or not attr_chain:
+                    return
+                if len(mod_paths) != 1:
+                    statuses.append("ambiguous")
+                    details.append(force_ambiguous_detail or "duplicate_module_name")
+                    for mp in mod_paths:
+                        mst, mids, _tm, _dt = _resolve_module_member(mp, attr_chain[0])
+                        if len(attr_chain) == 1:
+                            all_ids.extend(mids)
+                        elif len(attr_chain) == 2 and len(mids) == 1:
+                            cls_sym = full_snap.symbols_by_id.get(mids[0])
+                            if cls_sym is not None and cls_sym.kind == "class":
+                                _cst, cids, _cdet = _resolve_class_member(cls_sym, attr_chain[1])
+                                all_ids.extend(cids)
+                    return
+                mst, mids, _tm, mdet = _resolve_module_member(mod_paths[0], attr_chain[0])
+                if len(attr_chain) == 1 and mids:
+                    all_ids.extend(mids)
+                    final_mst = "ambiguous" if (force_ambiguous_detail and mst == "confirmed") else mst
+                    statuses.append(final_mst)
+                    details.append(force_ambiguous_detail or mdet or "imported_submodule_member")
+                elif len(attr_chain) >= 2 and len(mids) == 1:
+                    cls_sym = full_snap.symbols_by_id.get(mids[0])
+                    if cls_sym is not None and cls_sym.kind == "class":
+                        cst, cids, cdet = _resolve_class_member(cls_sym, attr_chain[1])
+                        if len(attr_chain) == 2 and cids:
+                            all_ids.extend(cids)
+                            ok_conf = mst == "confirmed" and cst == "confirmed" and not force_ambiguous_detail
+                            statuses.append("confirmed" if ok_conf else "ambiguous")
+                            details.append(force_ambiguous_detail or cdet or "imported_class_attr")
+                        elif len(attr_chain) > 2:
+                            statuses.append("heuristic_attr")
+                            details.append("chained_attr_unknown_receiver")
+                    else:
+                        statuses.append("heuristic_attr")
+                        details.append("chained_attr_unknown_receiver")
+
+            eff_binding_count = 0
+            seen_unaliased_import_bases: set[str] = set()
+            for b in bindings:
+                if b.kind == "import":
+                    mod_base = b.module if b.has_alias else b.module.split(".", 1)[0]
+                    if not b.has_alias:
+                        if mod_base in seen_unaliased_import_bases:
+                            continue
+                        seen_unaliased_import_bases.add(mod_base)
+                    eff_binding_count += 1
+                    if not attr_chain:
+                        continue
+                    # Find longest module prefix matching an indexed workspace module
+                    matched_prefix_len: int | None = None
+                    matched_mod_paths: tuple[str, ...] = ()
+                    for plen in range(len(attr_chain), -1, -1):
+                        cand_dot = ".".join((mod_base, *attr_chain[:plen]))
+                        cpaths = full_snap.module_to_paths.get(cand_dot, ())
+                        if cpaths:
+                            matched_prefix_len = plen
+                            matched_mod_paths = cpaths
+                            break
+                    if matched_prefix_len is None or matched_prefix_len == len(attr_chain):
+                        continue
+                    rem_attrs = attr_chain[matched_prefix_len:]
+                    if len(matched_mod_paths) != 1:
+                        statuses.append("ambiguous")
+                        details.append("duplicate_module_name")
+                        for mp in matched_mod_paths:
+                            st, tids, _tm, _dt = _resolve_module_member(mp, rem_attrs[0])
+                            all_ids.extend(tids)
+                        continue
+                    mp = matched_mod_paths[0]
+                    st, tids, _tm, det = _resolve_module_member(mp, rem_attrs[0])
+                    if len(rem_attrs) == 1 and tids:
+                        all_ids.extend(tids)
+                        statuses.append(st)
+                        details.append(det or "module_alias_attr")
+                    elif len(rem_attrs) >= 2 and len(tids) == 1:
+                        cls_sym = full_snap.symbols_by_id.get(tids[0])
+                        if cls_sym is not None and cls_sym.kind == "class":
+                            cst, cids, cdet = _resolve_class_member(cls_sym, rem_attrs[1])
+                            if len(rem_attrs) == 2 and cids:
+                                all_ids.extend(cids)
+                                statuses.append("confirmed" if st == "confirmed" and cst == "confirmed" else "ambiguous")
+                                details.append(cdet or "imported_class_attr")
+                            elif len(rem_attrs) > 2:
+                                statuses.append("heuristic_attr")
+                                details.append("chained_attr_unknown_receiver")
+                        else:
+                            statuses.append("heuristic_attr")
+                            details.append("chained_attr_unknown_receiver")
+                else:
+                    eff_binding_count += 1
+                    # `from mod import X as alias`
+                    base_dot = _base_dotted_for_import(caller_mod, b.level, b.module)
+                    if not base_dot:
+                        continue
+                    base_paths = full_snap.module_to_paths.get(base_dot, ())
+                    sub_dot = f"{base_dot}.{b.import_name}"
+                    sub_paths = full_snap.module_to_paths.get(sub_dot, ())
+
+                    if not base_paths:
+                        # Namespace package (`pkg/sub.py` without `pkg/__init__.py`)
+                        if sub_paths and attr_chain:
+                            _resolve_attr_on_modules(sub_paths)
+                        continue
+
+                    if len(base_paths) != 1:
+                        if not attr_chain:
+                            found_bp_ids = False
+                            for bp in base_paths:
+                                _st, tids, _tm, _dt = _resolve_module_member(bp, b.import_name)
+                                if tids:
+                                    found_bp_ids = True
+                                all_ids.extend(tids)
+                            if found_bp_ids:
+                                statuses.append("ambiguous")
+                                details.append("duplicate_module_name")
+                        else:
+                            if sub_paths:
+                                _resolve_attr_on_modules(sub_paths, force_ambiguous_detail="duplicate_module_name")
+                            for bp in base_paths:
+                                _st, tids, tmods, _dt = _resolve_module_member(bp, b.import_name)
+                                for tid in tids:
+                                    sym_obj = full_snap.symbols_by_id.get(tid)
+                                    if sym_obj is not None and sym_obj.kind == "class" and len(attr_chain) == 1:
+                                        _cst, cids, _cdet = _resolve_class_member(sym_obj, attr_chain[0])
+                                        if cids:
+                                            all_ids.extend(cids)
+                                            statuses.append("ambiguous")
+                                            details.append("duplicate_module_name")
+                                if tmods:
+                                    _resolve_attr_on_modules(tmods, force_ambiguous_detail="duplicate_module_name")
+                        continue
+
+                    st, tids, tmods, det = _resolve_module_member(base_paths[0], b.import_name)
+                    if not attr_chain:
+                        if tids:
+                            all_ids.extend(tids)
+                            statuses.append(st)
+                            details.append(det or "from_import_binding")
+                    else:
+                        cand_mods = tuple(dict.fromkeys((*tmods, *sub_paths)))
+                        collision_detail = (
+                            "submodule_or_package_init_symbol"
+                            if (tids and cand_mods) or st == "ambiguous"
+                            else None
+                        )
+                        if tids:
+                            for tid in tids:
+                                sym_obj = full_snap.symbols_by_id.get(tid)
+                                if sym_obj is not None and sym_obj.kind == "class":
+                                    if len(attr_chain) == 1:
+                                        cst, cids, cdet = _resolve_class_member(sym_obj, attr_chain[0])
+                                        if cids:
+                                            all_ids.extend(cids)
+                                            ok_conf = (
+                                                st == "confirmed"
+                                                and cst == "confirmed"
+                                                and not cand_mods
+                                                and len(tids) == 1
+                                            )
+                                            statuses.append("confirmed" if ok_conf else "ambiguous")
+                                            details.append(collision_detail or cdet or det)
+                                    elif len(attr_chain) > 1 and not cand_mods:
+                                        statuses.append("heuristic_attr")
+                                        details.append("chained_attr_unknown_receiver")
+                        if cand_mods:
+                            mod_ambig_det = (
+                                collision_detail
+                                or (det if st == "ambiguous" else None)
+                            )
+                            _resolve_attr_on_modules(cand_mods, force_ambiguous_detail=mod_ambig_det)
+
+            uniq_ids = tuple(dict.fromkeys(all_ids))
+            if not uniq_ids:
+                if statuses:
+                    return (statuses[0], (), details[0] if details else "")
+                return ("missing", (), "")
+            if eff_binding_count == 1 and len(uniq_ids) == 1 and statuses == ["confirmed"]:
+                return ("confirmed", uniq_ids, details[0])
+            if all(s == "unresolved" for s in statuses):
+                return ("unresolved", uniq_ids, details[0] if details else "dynamic_star_import")
+            return ("ambiguous", uniq_ids, details[0] if details else "ambiguous_import_resolution")
+
+        target_id = target_sym.symbol_id
+        target_name = target_sym.name
+        target_parent_cls = (
+            full_snap.symbols_by_id.get(target_sym.parent_symbol_id)
+            if target_sym.parent_symbol_id
+            else None
+        )
+
+        caller_bindings_trunc = False
+
+        def _record_hit(
+            conf: ReferenceConfidence,
+            ref_kind: ReferenceKind,
+            c_path: str,
+            c_mod_name: str,
+            encl_sym_id: str | None,
+            site: _RawRefSite,
+            cands: tuple[str, ...],
+            detail: str,
+        ) -> None:
+            eff_conf = conf
+            eff_detail = detail
+            # When scope bindings were truncated in caller_path, lexical non-shadowing cannot be proved.
+            # Preserve confirmed only for explicit import statements whose binding itself was recorded
+            # and whose resolution did not depend on incomplete re-export files.
+            if caller_bindings_trunc and eff_conf == "confirmed" and site.expr_kind != "import":
+                eff_conf = "ambiguous"
+                eff_detail = f"{detail}; bindings_truncated" if detail else "bindings_truncated"
+            rec = SymbolReferenceRecord(
+                target_symbol_id=target_id if eff_conf == "confirmed" else None,
+                candidate_symbol_ids=cands,
+                source_path=c_path,
+                source_module=c_mod_name,
+                enclosing_symbol_id=encl_sym_id,
+                lineno=site.lineno,
+                col_offset=site.col_offset,
+                ref_kind=ref_kind,
+                confidence=eff_conf,
+                expr_preview=site.expr_preview,
+                detail=eff_detail,
+            )
+            if eff_conf == "confirmed":
+                confirmed.append(rec)
+            elif eff_conf == "ambiguous":
+                ambiguous.append(rec)
+            elif eff_conf == "heuristic_attr":
+                heuristic.append(rec)
+            else:
+                unresolved.append(rec)
+
+        for caller_path in sorted(caller_paths):
+            if (time.monotonic() - started) > eff_deadline:
+                deadline_reached = True
+                break
+            parsed = parsed_by_path.get(caller_path)
+            caller_mod = full_snap.modules_by_path.get(caller_path)
+            if parsed is None or caller_mod is None:
+                continue
+            if parsed.refs_truncated:
+                per_file_refs_truncated = True
+            caller_bindings_trunc = parsed.bindings_truncated
+            if caller_bindings_trunc:
+                per_file_bindings_truncated = True
+
+            tbl = file_scope_tables[caller_path]
+            id_map = id_by_key_by_path.get(caller_path, {})
+
+            for site in parsed.raw_refs:
+                if (time.monotonic() - started) > eff_deadline:
+                    deadline_reached = True
+                    break
+                if total_processed_refs >= eff_index_refs:
+                    refs_truncated = True
+                    break
+                total_processed_refs += 1
+
+                frame = parsed.raw_scopes[site.scope_id]
+                encl_id = id_map.get(frame.enclosing_sym_key) if frame.enclosing_sym_key else None
+
+                # 1. Explicit dynamic / monkeypatch sites
+                if site.dynamic_detail in {"getattr_call", "dynamic_import"}:
+                    if site.dynamic_name_hint == target_name or (
+                        site.dynamic_detail == "dynamic_import"
+                        and target_sym.module_name
+                        and site.dynamic_name_hint == target_sym.module_name
+                    ):
+                        _record_hit(
+                            "unresolved",
+                            site.expr_kind,
+                            caller_path,
+                            caller_mod.module_name,
+                            encl_id,
+                            site,
+                            (target_id,),
+                            site.dynamic_detail,
+                        )
+                    continue
+
+                if site.is_monkeypatch_write:
+                    # Monkeypatch write `mod.fn = wrapper` or `Cls.meth = ...`
+                    if site.attr_chain and site.attr_chain[-1] == target_name:
+                        _record_hit(
+                            "unresolved",
+                            "attribute",
+                            caller_path,
+                            caller_mod.module_name,
+                            encl_id,
+                            site,
+                            (target_id,),
+                            "monkeypatch_assign",
+                        )
+                    continue
+
+                # 2. Import / reexport sites (`from mod import name`)
+                if site.expr_kind == "import":
+                    bnds = tuple(
+                        b
+                        for b in tbl["imports"].get(site.scope_id, {}).get(site.root_name, ())
+                        if b.lineno == site.lineno
+                    )
+                    if not bnds:
+                        continue
+                    res_st, res_ids, res_det = _resolve_import_chain(caller_path, bnds, ())
+                    if target_id in res_ids:
+                        is_reexp = (
+                            site.scope_id == 0
+                            and (
+                                caller_mod.is_package
+                                or (parsed.literal_all is not None and site.root_name in parsed.literal_all)
+                            )
+                        )
+                        final_rk: ReferenceKind = "reexport" if is_reexp else "import"
+                        conf: ReferenceConfidence = (
+                            "confirmed"
+                            if res_st == "confirmed"
+                            else ("unresolved" if res_st == "unresolved" else "ambiguous")
+                        )
+                        _record_hit(
+                            conf,
+                            final_rk,
+                            caller_path,
+                            caller_mod.module_name,
+                            encl_id,
+                            site,
+                            res_ids,
+                            res_det,
+                        )
+                    continue
+
+                # 3. Unknown receiver expressions `get_obj().attr`
+                if not site.root_name:
+                    if site.attr_chain and site.attr_chain[-1] == target_name:
+                        _record_hit(
+                            "heuristic_attr",
+                            site.expr_kind,
+                            caller_path,
+                            caller_mod.module_name,
+                            encl_id,
+                            site,
+                            (target_id,),
+                            "receiver_type_unknown",
+                        )
+                    continue
+
+                # 4. Lexical resolution starting from site.root_name
+                scope_res, res_sid, bnds = _resolve_scope_name(caller_path, site.scope_id, site.root_name)
+
+                if scope_res == "self_or_cls":
+                    encl_cls_sid = (
+                        parsed.raw_scopes[res_sid].parent_scope_id
+                    )
+                    cls_key = parsed.raw_scopes[encl_cls_sid].enclosing_sym_key if encl_cls_sid is not None else None
+                    cls_id = id_map.get(cls_key) if cls_key else None
+                    cls_sym = full_snap.symbols_by_id.get(cls_id) if cls_id else None
+                    if cls_sym is not None and len(site.attr_chain) == 1:
+                        cst, cids, cdet = _resolve_class_member(cls_sym, site.attr_chain[0])
+                        if target_id in cids:
+                            conf = "confirmed" if cst == "confirmed" else "ambiguous"
+                            _record_hit(
+                                conf,
+                                site.expr_kind,
+                                caller_path,
+                                caller_mod.module_name,
+                                encl_id,
+                                site,
+                                cids,
+                                "self_or_cls_" + cdet,
+                            )
+                            continue
+                        if cst in {"heuristic_attr", "missing"} and site.attr_chain[0] == target_name:
+                            _record_hit(
+                                "heuristic_attr",
+                                site.expr_kind,
+                                caller_path,
+                                caller_mod.module_name,
+                                encl_id,
+                                site,
+                                (target_id,),
+                                cdet or "self_or_cls_unverified",
+                            )
+                            continue
+                    if site.attr_chain and site.attr_chain[-1] == target_name:
+                        _record_hit(
+                            "heuristic_attr",
+                            site.expr_kind,
+                            caller_path,
+                            caller_mod.module_name,
+                            encl_id,
+                            site,
+                            (target_id,),
+                            "receiver_type_unknown",
+                        )
+                    continue
+
+                if scope_res == "local_sym_or_shadow":
+                    # Check if referring to a nested function/class defined in the same enclosing scope
+                    enclosing_local_key = parsed.raw_scopes[res_sid].enclosing_sym_key
+                    enclosing_local_id = (
+                        id_map.get(enclosing_local_key) if enclosing_local_key is not None else None
+                    )
+                    if (
+                        target_sym.rel_path == caller_path
+                        and target_sym.parent_symbol_id == enclosing_local_id
+                        and not site.attr_chain
+                        and site.root_name == target_name
+                    ):
+                        rk = "constructor" if (site.expr_kind == "call" and target_sym.kind == "class") else site.expr_kind
+                        _record_hit(
+                            "ambiguous" if (target_sym.is_conditional or target_sym.is_duplicate_in_scope) else "confirmed",
+                            rk,
+                            caller_path,
+                            caller_mod.module_name,
+                            encl_id,
+                            site,
+                            (target_id,),
+                            "nested_scope_ref",
+                        )
+                    elif site.attr_chain and site.attr_chain[-1] == target_name:
+                        _record_hit(
+                            "heuristic_attr",
+                            site.expr_kind,
+                            caller_path,
+                            caller_mod.module_name,
+                            encl_id,
+                            site,
+                            (target_id,),
+                            "receiver_type_unknown",
+                        )
+                    continue
+
+                if scope_res == "shadowed_by_local":
+                    if site.attr_chain and site.attr_chain[-1] == target_name:
+                        _record_hit(
+                            "heuristic_attr",
+                            site.expr_kind,
+                            caller_path,
+                            caller_mod.module_name,
+                            encl_id,
+                            site,
+                            (target_id,),
+                            "receiver_type_unknown",
+                        )
+                    continue
+
+                if scope_res == "module_def":
+                    same_syms = mod_top_syms.get(caller_path, {}).get(site.root_name, ())
+                    # Also handle same-module class-body reference to sibling class attribute
+                    if res_sid != 0 and parsed.raw_scopes[res_sid].is_class_scope:
+                        ckey = parsed.raw_scopes[res_sid].enclosing_sym_key
+                        cid = id_map.get(ckey) if ckey else None
+                        same_syms = cls_children_syms.get(cid, {}).get(site.root_name, ()) if cid else ()
+                    if not site.attr_chain:
+                        cand_ids = tuple(s.symbol_id for s in same_syms)
+                        if target_id in cand_ids:
+                            conf = (
+                                "confirmed"
+                                if len(cand_ids) == 1 and not target_sym.is_conditional and not target_sym.is_duplicate_in_scope
+                                else "ambiguous"
+                            )
+                            rk = "constructor" if (site.expr_kind == "call" and target_sym.kind == "class") else site.expr_kind
+                            _record_hit(
+                                conf,
+                                rk,
+                                caller_path,
+                                caller_mod.module_name,
+                                encl_id,
+                                site,
+                                cand_ids,
+                                "same_module_direct",
+                            )
+                    else:
+                        if len(same_syms) == 1 and same_syms[0].kind == "class" and len(site.attr_chain) == 1:
+                            cst, cids, cdet = _resolve_class_member(same_syms[0], site.attr_chain[0])
+                            if target_id in cids:
+                                _record_hit(
+                                    "confirmed" if cst == "confirmed" else "ambiguous",
+                                    site.expr_kind,
+                                    caller_path,
+                                    caller_mod.module_name,
+                                    encl_id,
+                                    site,
+                                    cids,
+                                    cdet,
+                                )
+                                continue
+                        if site.attr_chain[-1] == target_name:
+                            _record_hit(
+                                "heuristic_attr",
+                                site.expr_kind,
+                                caller_path,
+                                caller_mod.module_name,
+                                encl_id,
+                                site,
+                                (target_id,),
+                                "receiver_type_unknown",
+                            )
+                    continue
+
+                if scope_res == "import" and bnds:
+                    res_st, res_ids, res_det = _resolve_import_chain(caller_path, bnds, site.attr_chain)
+                    if target_id in res_ids:
+                        all_cls = all(
+                            full_snap.symbols_by_id.get(cid) is not None
+                            and full_snap.symbols_by_id[cid].kind == "class"
+                            for cid in res_ids
+                        )
+                        rk = "constructor" if (site.expr_kind == "call" and all_cls) else site.expr_kind
+                        conf = (
+                            "confirmed"
+                            if res_st == "confirmed"
+                            else ("unresolved" if res_st == "unresolved" else ("heuristic_attr" if res_st == "heuristic_attr" else "ambiguous"))
+                        )
+                        _record_hit(
+                            conf,
+                            rk,
+                            caller_path,
+                            caller_mod.module_name,
+                            encl_id,
+                            site,
+                            res_ids,
+                            res_det,
+                        )
+                    elif site.attr_chain and site.attr_chain[-1] == target_name and target_parent_cls is None:
+                        pass
+                    elif site.attr_chain and site.attr_chain[-1] == target_name and res_st in {"missing", "heuristic_attr"}:
+                        _record_hit(
+                            "heuristic_attr",
+                            site.expr_kind,
+                            caller_path,
+                            caller_mod.module_name,
+                            encl_id,
+                            site,
+                            (target_id,),
+                            res_det or "receiver_type_unknown",
+                        )
+                    continue
+
+                # Unbound identifier: check module star imports, else fallback attribute heuristic
+                if not site.attr_chain and site.root_name == target_name:
+                    stars = tbl["stars"].get(0, [])
+                    for sb in stars:
+                        base_dot = _base_dotted_for_import(caller_mod, sb.level, sb.module)
+                        if not base_dot:
+                            continue
+                        star_paths = full_snap.module_to_paths.get(base_dot, ())
+                        if len(star_paths) != 1:
+                            continue
+                        sp = star_paths[0]
+                        sp_parsed = parsed_by_path.get(sp)
+                        if sp_parsed is None:
+                            continue
+                        if sp_parsed.literal_all is not None:
+                            if site.root_name not in sp_parsed.literal_all:
+                                continue
+                            _st, tids, _tm, _det = _resolve_module_member(sp, site.root_name)
+                            if target_id in tids:
+                                rk = "constructor" if (site.expr_kind == "call" and target_sym.kind == "class") else site.expr_kind
+                                _record_hit(
+                                    "ambiguous",
+                                    rk,
+                                    caller_path,
+                                    caller_mod.module_name,
+                                    encl_id,
+                                    site,
+                                    tids,
+                                    "star_import_literal_all",
+                                )
+                                break
+                        else:
+                            _st, tids, _tm, _det = _resolve_module_member(sp, site.root_name)
+                            if target_id in tids:
+                                rk = "constructor" if (site.expr_kind == "call" and target_sym.kind == "class") else site.expr_kind
+                                _record_hit(
+                                    "unresolved",
+                                    rk,
+                                    caller_path,
+                                    caller_mod.module_name,
+                                    encl_id,
+                                    site,
+                                    tids,
+                                    "dynamic_star_import",
+                                )
+                                break
+                elif site.attr_chain and site.attr_chain[-1] == target_name:
+                    _record_hit(
+                        "heuristic_attr",
+                        site.expr_kind,
+                        caller_path,
+                        caller_mod.module_name,
+                        encl_id,
+                        site,
+                        (target_id,),
+                        "receiver_type_unknown",
+                    )
+
+            if refs_truncated or deadline_reached:
+                break
+
+        def _sort_key(r: SymbolReferenceRecord) -> tuple[str, int, int, str, str]:
+            return (r.source_path, r.lineno, r.col_offset, r.ref_kind, r.detail)
+
+        confirmed.sort(key=_sort_key)
+        ambiguous.sort(key=_sort_key)
+        heuristic.sort(key=_sort_key)
+        unresolved.sort(key=_sort_key)
+        return (
+            confirmed,
+            ambiguous,
+            heuristic,
+            unresolved,
+            refs_truncated,
+            per_file_refs_truncated,
+            per_file_bindings_truncated,
+            deadline_reached,
         )
 
     def _resolve_target_path(
@@ -1979,4 +4109,173 @@ def create_repo_intelligence_tools(
 
         return _bound_output(_apply_redaction("\n".join(lines), redact_fn), eff_output_cap)
 
-    return [repo_map, import_graph, symbol_search]
+    @tool
+    def symbol_references(
+        symbol: str,
+        path: str = "/",
+        include_ambiguous: bool = True,
+        max_results: int = DEFAULT_SYMBOL_REF_RESULTS,
+    ) -> str:
+        """Find static AST references (confirmed, ambiguous, heuristic attribute) to a Python symbol."""
+        try:
+            if not isinstance(include_ambiguous, bool):
+                return _format_error_text(
+                    "Error [invalid_arguments]: include_ambiguous must be a boolean."
+                )
+            eff_max = _validate_int_param(
+                max_results,
+                "max_results",
+                min_value=1,
+                max_value=DEFAULT_MAX_RESULTS,
+            )
+
+            scope_target = resolve_workspace_path(resolved_workdir, path, allow_root=True)
+            if not scope_target.exists():
+                return _format_error_text(f"Error [not_found]: path '{path}' does not exist.")
+            if scope_target.is_file():
+                if scope_target.suffix.lower() not in {".py", ".pyi"}:
+                    return _format_error_text(
+                        f"Error [invalid_arguments]: file '{path}' is not a Python (.py/.pyi) file."
+                    )
+                rel_parent_parts = scope_target.relative_to(resolved_workdir).parts[:-1]
+                if any(part in ignored_dirs for part in rel_parent_parts):
+                    return _format_error_text(
+                        f"Error [path_security]: path '{path}' is inside an ignored directory."
+                    )
+                scope_is_file = True
+            elif scope_target.is_dir():
+                rel_dir_parts = scope_target.relative_to(resolved_workdir).parts
+                if any(part in ignored_dirs for part in rel_dir_parts):
+                    return _format_error_text(
+                        f"Error [path_security]: path '{path}' is inside an ignored directory."
+                    )
+                scope_is_file = False
+            else:
+                return _format_error_text(
+                    f"Error [invalid_arguments]: path '{path}' is not a valid directory or Python file."
+                )
+
+            # Resolve targets against the full repository index using cached parses,
+            # while keeping `path` strictly as the caller/reference filter scope.
+            full_snap, parsed_by_path, id_by_key_by_path = _build_index_with_context(resolved_workdir)
+            target_sym = _resolve_symbol_query(full_snap, symbol)
+        except PathSecurityError as exc:
+            return _safe_error(exc, "path_security")
+        except FileNotFoundError as exc:
+            return _safe_error(exc, "not_found")
+        except (ValueError, OSError) as exc:
+            return _safe_error(exc, "invalid_arguments" if isinstance(exc, ValueError) else "internal_error")
+
+        scope_rel = _to_rel_posix(scope_target, resolved_workdir)
+        if scope_rel == ".":
+            caller_paths = sorted(full_snap.modules_by_path)
+        elif scope_is_file:
+            caller_paths = [scope_rel] if scope_rel in full_snap.modules_by_path else []
+        else:
+            prefix = f"{scope_rel}/"
+            caller_paths = sorted(
+                p for p in full_snap.modules_by_path if p == scope_rel or p.startswith(prefix)
+            )
+
+        (
+            confirmed_refs,
+            ambiguous_refs,
+            heuristic_refs,
+            unresolved_refs,
+            refs_trunc,
+            per_file_refs_trunc,
+            per_file_bindings_trunc,
+            ref_deadline,
+        ) = _collect_symbol_references(
+            full_snap,
+            parsed_by_path,
+            id_by_key_by_path,
+            target_sym,
+            caller_paths,
+        )
+
+        partial_notes: list[str] = []
+        if full_snap.files_truncated:
+            partial_notes.append(f"file_limit={eff_file_cap}")
+        if full_snap.symbols_truncated:
+            partial_notes.append(f"symbol_limit={eff_index_symbols}")
+        if full_snap.per_file_symbols_truncated:
+            partial_notes.append(f"per_file_symbol_limit={eff_symbols_per_file}")
+        if refs_trunc:
+            partial_notes.append(f"ref_limit={eff_index_refs}")
+        if per_file_refs_trunc:
+            partial_notes.append(f"per_file_ref_limit={eff_refs_per_file}")
+        if per_file_bindings_trunc:
+            partial_notes.append(f"per_file_binding_limit={eff_bindings_per_file}")
+        if full_snap.deadline_reached or ref_deadline:
+            partial_notes.append(f"deadline={eff_deadline}s")
+        scan_label = f"partial ({', '.join(partial_notes)})" if partial_notes else "complete"
+
+        # Prioritize confirmed references before ambiguous / heuristic / unresolved candidates
+        remaining_budget = eff_max
+        shown_confirmed = confirmed_refs[:remaining_budget]
+        remaining_budget -= len(shown_confirmed)
+
+        if include_ambiguous:
+            candidate_pool = ambiguous_refs + heuristic_refs + unresolved_refs
+            shown_candidates = candidate_pool[:remaining_budget]
+        else:
+            candidate_pool = []
+            shown_candidates = []
+
+        total_available = len(confirmed_refs) + (len(candidate_pool) if include_ambiguous else 0)
+        total_shown = len(shown_confirmed) + len(shown_candidates)
+
+        lines: list[str] = [
+            f"Symbol References for {target_sym.symbol_id} ({target_sym.canonical_qname}, kind={target_sym.kind}, def={target_sym.rel_path}:L{target_sym.lineno}-L{target_sym.end_lineno})",
+            (
+                f"Caller Scope: {scope_rel} ({len(caller_paths)} module(s)) | "
+                f"Scan: {scan_label} | Include Ambiguous: {include_ambiguous}"
+            ),
+            (
+                f"Matched References: {total_available} (showing {total_shown}) | "
+                f"Confirmed: {len(confirmed_refs)} | Ambiguous/Heuristic Candidates: "
+                f"{len(ambiguous_refs) + len(heuristic_refs) + len(unresolved_refs) if include_ambiguous else 'omitted'}"
+            ),
+        ]
+
+        parse_errors = [m for m in full_snap.modules_by_path.values() if m.parse_error]
+        if full_snap.skipped_unreadable or parse_errors:
+            lines.append(
+                f"Diagnostics: {len(parse_errors)} syntax/parse failure(s), "
+                f"{len(full_snap.skipped_unreadable)} skipped/unreadable file(s)"
+            )
+
+        def _fmt_ref_line(r: SymbolReferenceRecord) -> str:
+            encl = r.enclosing_symbol_id or "<module>"
+            det = f"; {r.detail}" if r.detail else ""
+            return (
+                f"  {r.source_path}:L{r.lineno}:C{r.col_offset} [{r.ref_kind}; {r.confidence}{det}] "
+                f"in {encl} -> `{r.expr_preview}`"
+            )
+
+        if shown_confirmed:
+            lines.append(f"Confirmed References ({len(shown_confirmed)} of {len(confirmed_refs)}):")
+            for rec in shown_confirmed:
+                lines.append(_fmt_ref_line(rec))
+        else:
+            lines.append("Confirmed References: (none)")
+
+        if include_ambiguous:
+            if shown_candidates:
+                lines.append(
+                    f"Ambiguous, Heuristic & Unresolved Candidates (Unconfirmed) ({len(shown_candidates)} of {len(candidate_pool)}):"
+                )
+                for rec in shown_candidates:
+                    lines.append(_fmt_ref_line(rec))
+            else:
+                lines.append("Ambiguous, Heuristic & Unresolved Candidates (Unconfirmed): (none)")
+
+        if total_available > total_shown:
+            lines.append(
+                f"  ... ({total_available - total_shown} additional reference(s) omitted; max_results={eff_max})"
+            )
+
+        return _bound_output(_apply_redaction("\n".join(lines), redact_fn), eff_output_cap)
+
+    return [repo_map, import_graph, symbol_search, symbol_references]

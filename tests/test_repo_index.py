@@ -5,8 +5,13 @@ from pathlib import Path
 
 from tools.repo_index import (
     DEFAULT_MAX_OUTPUT_CHARS,
+    MAX_BINDINGS_PER_FILE,
     MAX_GRAPH_EDGES_INDEX_LIMIT,
+    MAX_INDEX_REFERENCES,
     MAX_INDEX_SYMBOLS,
+    MAX_MRO_HOPS,
+    MAX_REEXPORT_HOPS,
+    MAX_REFS_PER_FILE,
     MAX_SYMBOL_META_CHARS,
     MAX_SYMBOLS_PER_FILE,
     create_repo_intelligence_tools,
@@ -823,3 +828,741 @@ def test_polish_unconditional_duplicates_vs_conditional_and_zero_symbol_truncati
     assert "scan: complete" in rmap_without
     assert "symbols omitted" not in rmap_without
     assert "Indexed Symbols:" not in rmap_without
+
+
+def test_symbol_references_imports_reexports_all_and_ambiguity(tmp_path: Path) -> None:
+    ws = tmp_path / "refs_ws"
+    (ws / "pkg" / "inner").mkdir(parents=True)
+    (ws / "reexp_cyc_a").mkdir()
+    (ws / "reexp_cyc_b").mkdir()
+    (ws / "col_pkg").mkdir()
+    (ws / "star_lit").mkdir()
+    (ws / "star_dyn").mkdir()
+    (ws / "tests").mkdir()
+
+    (ws / "pkg" / "inner" / "__init__.py").write_text(
+        "from .impl import CoreService\n",
+        encoding="utf-8",
+    )
+    (ws / "pkg" / "inner" / "impl.py").write_text(
+        "class CoreService:\n"
+        "    def execute(self) -> int:\n"
+        "        return 1\n"
+        "\n"
+        "def compute(x: int) -> int:\n"
+        "    return x\n",
+        encoding="utf-8",
+    )
+    (ws / "pkg" / "__init__.py").write_text(
+        "from .inner import CoreService\n"
+        "from .inner.impl import compute\n",
+        encoding="utf-8",
+    )
+
+    # Consumer using direct import alias, module alias, re-exports, inheritance, decorators, annotations, constructor
+    (ws / "consumer.py").write_text(
+        "import pkg.inner.impl as impl_mod\n"
+        "from pkg import CoreService as Cvc\n"
+        "from pkg.inner import CoreService\n"
+        "\n"
+        "@impl_mod.compute\n"
+        "def make_one(svc: Cvc) -> int:\n"
+        "    a = CoreService()\n"
+        "    b = impl_mod.CoreService()\n"
+        "    return impl_mod.compute(1)\n"
+        "\n"
+        "class ChildSvc(Cvc):\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+
+    # Tests dir outside pkg/ referencing CoreService
+    (ws / "tests" / "test_svc.py").write_text(
+        "from pkg import CoreService\n"
+        "\n"
+        "def test_ok() -> None:\n"
+        "    obj = CoreService()\n",
+        encoding="utf-8",
+    )
+
+    # Re-export cycle (must not hang or crash)
+    (ws / "reexp_cyc_a" / "__init__.py").write_text("from reexp_cyc_b import Phantom\n", encoding="utf-8")
+    (ws / "reexp_cyc_b" / "__init__.py").write_text("from reexp_cyc_a import Phantom\n", encoding="utf-8")
+    (ws / "cyc_caller.py").write_text("from reexp_cyc_a import Phantom\n", encoding="utf-8")
+
+    # Package vs submodule collision
+    (ws / "col_pkg" / "__init__.py").write_text("class Item:\n    pass\n", encoding="utf-8")
+    (ws / "col_pkg" / "Item.py").write_text("class Item:\n    pass\n", encoding="utf-8")
+    (ws / "col_caller.py").write_text("from col_pkg import Item\nx = Item()\n", encoding="utf-8")
+
+    # Literal __all__ vs dynamic __all__
+    (ws / "star_lit" / "__init__.py").write_text(
+        "__all__ = ['exported_fn']\n"
+        "def exported_fn(): return 1\n"
+        "def private_unlisted(): return 2\n",
+        encoding="utf-8",
+    )
+    (ws / "star_dyn" / "__init__.py").write_text(
+        "__all__ = ['dyn_fn']\n"
+        "__all__ += ['extra']\n"
+        "def dyn_fn(): return 1\n",
+        encoding="utf-8",
+    )
+    (ws / "star_user.py").write_text(
+        "from star_lit import *\n"
+        "from star_dyn import *\n"
+        "exported_fn()\n"
+        "private_unlisted()\n"
+        "dyn_fn()\n",
+        encoding="utf-8",
+    )
+
+    tools = _index_map(ws)
+    assert set(tools) == {"repo_map", "import_graph", "symbol_search", "symbol_references"}
+
+    # CoreService resolved across full repo (including multi-hop __init__ re-exports)
+    core_refs = tools["symbol_references"].invoke({"symbol": "pkg/inner/impl.py::CoreService"})
+    assert "scan: complete" in core_refs.lower()
+    assert "Confirmed References" in core_refs
+    # Direct re-export sites + consumer constructor/annotation/inheritance + impl_mod.CoreService()
+    assert "pkg/inner/__init__.py:L1" in core_refs and "[reexport; confirmed" in core_refs
+    assert "pkg/__init__.py:L1" in core_refs and "[reexport; confirmed" in core_refs
+    assert "consumer.py:L2" in core_refs and "[import; confirmed" in core_refs
+    assert "consumer.py:L6" in core_refs and "[annotation; confirmed" in core_refs
+    assert "consumer.py:L7" in core_refs and "[constructor; confirmed" in core_refs
+    assert "consumer.py:L8" in core_refs and "[constructor; confirmed" in core_refs
+    assert "consumer.py:L11" in core_refs and "[inheritance; confirmed" in core_refs
+    # Deterministic repeated invocations match byte-for-byte
+    assert (
+        tools["symbol_references"].invoke({"symbol": "pkg/inner/impl.py::CoreService"})
+        == core_refs
+    )
+
+    # Module-aliased decorator and call resolve cleanly
+    comp_refs = tools["symbol_references"].invoke({"symbol": "pkg.inner.impl.compute"})
+    assert "consumer.py:L5" in comp_refs and "[decorator; confirmed" in comp_refs
+    assert "consumer.py:L9" in comp_refs and "[call; confirmed" in comp_refs
+
+    # Scoped caller search (`path="tests"`) still resolves target defined outside `tests/`
+    scoped_refs = tools["symbol_references"].invoke(
+        {"symbol": "CoreService", "path": "tests"}
+    )
+    assert "Caller Scope: tests" in scoped_refs
+    assert "tests/test_svc.py:L1" in scoped_refs
+    assert "tests/test_svc.py:L4" in scoped_refs
+    assert "consumer.py" not in scoped_refs
+
+    # Package/submodule collision is flagged ambiguous, never confirmed
+    amb_item = tools["symbol_references"].invoke({"symbol": "col_pkg/__init__.py::Item"})
+    assert "col_caller.py:L1" in amb_item and "ambiguous" in amb_item
+    assert "col_caller.py:L2" in amb_item and "ambiguous" in amb_item
+
+    # Target ambiguity error lists candidate IDs when two symbols share bare name
+    dup_target_err = tools["symbol_references"].invoke({"symbol": "Item"})
+    assert dup_target_err.startswith("Error [invalid_arguments]: ambiguous symbol 'Item'")
+    assert "col_pkg/__init__.py::Item" in dup_target_err
+    assert "col_pkg/Item.py::Item" in dup_target_err
+
+    # Literal __all__ exposes exported_fn (ambiguous star) and does NOT confirm private_unlisted
+    lit_exp = tools["symbol_references"].invoke({"symbol": "star_lit/__init__.py::exported_fn"})
+    assert "star_user.py:L3" in lit_exp and "ambiguous" in lit_exp
+    assert "[call; confirmed" not in lit_exp
+
+    priv_unlisted = tools["symbol_references"].invoke({"symbol": "star_lit/__init__.py::private_unlisted"})
+    assert "Confirmed References: (none)" in priv_unlisted
+    assert "star_user.py:L4" not in priv_unlisted
+
+    # Dynamic __all__ is flagged unresolved, never confirmed
+    dyn_res = tools["symbol_references"].invoke({"symbol": "star_dyn/__init__.py::dyn_fn"})
+    assert "star_user.py:L5" in dyn_res and "unresolved" in dyn_res
+    assert "[call; confirmed" not in dyn_res
+
+
+def test_symbol_references_lexical_shadowing_inheritance_and_dynamic(tmp_path: Path) -> None:
+    ws = tmp_path / "scope_ws"
+    ws.mkdir()
+
+    (ws / "defs.py").write_text(
+        "GLOBAL_TAG = 'mod'\n"
+        "\n"
+        "def target_fn(v: int = 1) -> int:\n"
+        "    return v\n"
+        "\n"
+        "class BaseService:\n"
+        "    def ping(self) -> int:\n"
+        "        return 1\n"
+        "\n"
+        "    @classmethod\n"
+        "    def cls_ping(cls) -> int:\n"
+        "        return 2\n",
+        encoding="utf-8",
+    )
+
+    (ws / "scopes.py").write_text(
+        "from defs import GLOBAL_TAG, target_fn, BaseService\n"
+        "\n"
+        "def shadow_param(target_fn):\n"
+        "    return target_fn()\n"
+        "\n"
+        "def shadow_local():\n"
+        "    x = target_fn()  # real call\n"
+        "    return x\n"
+        "\n"
+        "def shadow_whole_fn():\n"
+        "    target_fn = lambda: 0\n"
+        "    return target_fn()\n"
+        "\n"
+        "def shadow_comp(items):\n"
+        "    return [target_fn() for target_fn in items]\n"
+        "\n"
+        "def use_global():\n"
+        "    global target_fn\n"
+        "    return target_fn()\n"
+        "\n"
+        "def outer_nonlocal():\n"
+        "    target_fn = lambda: 9\n"
+        "    def inner():\n"
+        "        nonlocal target_fn\n"
+        "        return target_fn()\n"
+        "    return inner()\n"
+        "\n"
+        "class ClassScopeSkip:\n"
+        "    GLOBAL_TAG = 'cls_attr'\n"
+        "    def method(self):\n"
+        "        return GLOBAL_TAG  # resolves to module GLOBAL_TAG, NOT ClassScopeSkip.GLOBAL_TAG\n"
+        "\n"
+        "class ChildService(BaseService):\n"
+        "    def run(self):\n"
+        "        self.ping()\n"
+        "        self.cls_ping()\n"
+        "\n"
+        "class ExternalChild(UnknownExtBase):\n"
+        "    def run(self):\n"
+        "        self.ping()  # unknown base -> heuristic_attr only\n"
+        "\n"
+        "def dynamic_cases(obj):\n"
+        "    obj.ping()\n"
+        "    getattr(obj, 'ping')()\n"
+        "    import importlib\n"
+        "    importlib.import_module('defs')\n"
+        "    defs.target_fn = lambda: 42\n",
+        encoding="utf-8",
+    )
+
+    tools = _index_map(ws)
+
+    # target_fn: shadow_local L7 + use_global L19 confirmed; shadow_param/shadow_whole_fn/shadow_comp/outer_nonlocal NOT confirmed!
+    fn_refs = tools["symbol_references"].invoke({"symbol": "defs.py::target_fn"})
+    assert "scopes.py:L1:" in fn_refs and "[import; confirmed" in fn_refs
+    assert "scopes.py:L7:" in fn_refs and "[call; confirmed" in fn_refs
+    assert "scopes.py:L19:" in fn_refs and "[call; confirmed" in fn_refs
+    assert "scopes.py:L4:" not in fn_refs
+    assert "scopes.py:L12:" not in fn_refs
+    assert "scopes.py:L15:" not in fn_refs
+    assert "scopes.py:L25:" not in fn_refs
+    # Monkeypatch write classified unresolved (never confirmed)
+    assert "scopes.py:L47:" in fn_refs and "unresolved" in fn_refs
+
+    # Class-scope skip inside method body:
+    # Module GLOBAL_TAG DOES see scopes.py:L31 reference inside ClassScopeSkip.method
+    mod_tag_refs = tools["symbol_references"].invoke({"symbol": "defs.py::GLOBAL_TAG"})
+    assert "scopes.py:L31:" in mod_tag_refs and "[name_read; confirmed" in mod_tag_refs
+    # ClassScopeSkip.GLOBAL_TAG must NOT receive L31 reference!
+    cls_tag_refs = tools["symbol_references"].invoke({"symbol": "scopes.py::ClassScopeSkip.GLOBAL_TAG"})
+    assert "scopes.py:L31:" not in cls_tag_refs
+
+    # Inheritance self.ping() / self.cls_ping() in ChildService -> confirmed;
+    # ExternalChild.run self.ping(), obj.ping(), and getattr(obj, 'ping') -> unconfirmed only!
+    ping_all = tools["symbol_references"].invoke(
+        {"symbol": "defs.py::BaseService.ping", "include_ambiguous": True}
+    )
+    assert "scopes.py:L35:" in ping_all and "[call; confirmed" in ping_all
+    assert "scopes.py:L40:" in ping_all and "heuristic_attr" in ping_all
+    assert "scopes.py:L43:" in ping_all and "heuristic_attr" in ping_all
+    assert "scopes.py:L44:" in ping_all and "unresolved" in ping_all
+
+    # include_ambiguous=False suppresses heuristic_attr & unresolved candidates cleanly
+    ping_strict = tools["symbol_references"].invoke(
+        {"symbol": "defs.py::BaseService.ping", "include_ambiguous": False}
+    )
+    assert "scopes.py:L35:" in ping_strict
+    assert "scopes.py:L40:" not in ping_strict
+    assert "scopes.py:L43:" not in ping_strict
+    assert "scopes.py:L44:" not in ping_strict
+    assert "Ambiguous, Heuristic & Unresolved Candidates" not in ping_strict
+
+
+def test_symbol_references_bounds_priority_security_cache_and_isolation(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    ws = tmp_path / "sec_ref_ws"
+    other_ws = tmp_path / "other_ref_ws"
+    ws.mkdir()
+    other_ws.mkdir()
+    (ws / ".venv").mkdir()
+    (ws / ".venv" / "secret_caller.py").write_text("from target_m import op\nop()\n", encoding="utf-8")
+
+    secret = "AIzaSyRefSecretKey1234567890"
+    (ws / ".env").write_text(f"API_KEY={secret}\n", encoding="utf-8")
+    (ws / "target_m.py").write_text(
+        f"def op(token: str = '{secret}') -> None:\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+    (ws / "caller.py").write_text(
+        "from target_m import op\n"
+        "def c1(unknown):\n"
+        "    unknown.op()\n"
+        "    unknown.op()\n"
+        "    unknown.op()\n"
+        "    unknown.op()\n"
+        "    op()\n",
+        encoding="utf-8",
+    )
+
+    outside = tmp_path / "outside_ref.py"
+    outside.write_text("from target_m import op\nop()\n", encoding="utf-8")
+    try:
+        (ws / "ext_ref.py").symlink_to(outside)
+    except OSError:
+        link = ws / "ext_ref.py"
+        link.write_text("placeholder = 1\n", encoding="utf-8")
+        orig_is_symlink = Path.is_symlink
+        orig_resolve = Path.resolve
+        monkeypatch.setattr(
+            Path,
+            "is_symlink",
+            lambda self: True if self.name == "ext_ref.py" else orig_is_symlink(self),
+        )
+        monkeypatch.setattr(
+            Path,
+            "resolve",
+            lambda self, strict=False: outside if self.name == "ext_ref.py" else orig_resolve(self, strict=strict),
+        )
+
+    assert MAX_REFS_PER_FILE == 2000
+    assert MAX_BINDINGS_PER_FILE == 2000
+    assert MAX_INDEX_REFERENCES == 40000
+    assert MAX_REEXPORT_HOPS == 4
+    assert MAX_MRO_HOPS == 4
+
+    tools = _index_map(
+        ws,
+        max_output_chars=16000,
+        redact_fn=lambda s: s.replace(secret, "[REDACTED]"),
+    )
+
+    # Confirmed references prioritized before heuristic candidates under tight max_results
+    prioritized = tools["symbol_references"].invoke({"symbol": "op", "max_results": 3})
+    assert "Confirmed References (2 of 2):" in prioritized
+    assert "caller.py:L1" in prioritized
+    assert "caller.py:L7" in prioritized
+    assert "showing 3" in prioritized
+    assert "omitted; max_results=3" in prioritized
+    assert "secret_caller" not in prioritized
+    assert "ext_ref" not in prioritized
+    assert secret not in prioritized
+    assert ".env" not in prioritized.lower()
+
+    # Error validation & secret redaction
+    errs = [
+        tools["symbol_references"].func(symbol=123),  # type: ignore[arg-type]
+        tools["symbol_references"].invoke({"symbol": ""}),
+        tools["symbol_references"].invoke({"symbol": f"bad\n{secret}"}),
+        tools["symbol_references"].invoke({"symbol": f"../{secret}::op"}),
+        tools["symbol_references"].invoke({"symbol": f"missing_{secret}"}),
+        tools["symbol_references"].func(symbol="op", include_ambiguous="yes"),  # type: ignore[arg-type]
+        tools["symbol_references"].invoke({"symbol": "op", "max_results": 0}),
+        tools["symbol_references"].func(symbol="op", max_results=True),
+        tools["symbol_references"].invoke({"symbol": "op", "path": f"../{secret}"}),
+        tools["symbol_references"].invoke({"symbol": "op", "path": ".env"}),
+        tools["symbol_references"].invoke({"symbol": "op", "path": ".venv/secret_caller.py"}),
+        tools["symbol_references"].invoke({"symbol": "op", "path": f"missing_dir_{secret}"}),
+    ]
+    for err in errs:
+        assert err.startswith("Error [")
+        assert secret not in err
+
+    # Reference index limits & deadline truncation honesty (while caller.py still has refs)
+    ref_capped = _index_map(ws, max_index_references=1)
+    rc_out = ref_capped["symbol_references"].invoke({"symbol": "op"})
+    assert "ref_limit=1" in rc_out
+    assert "Scan: complete" not in rc_out
+
+    deadlined = _index_map(ws, scan_deadline_seconds=0.0)
+    dl_out = deadlined["symbol_references"].invoke({"symbol": "op"})
+    assert "deadline=" in dl_out or "not_found" in dl_out
+
+    # Output cap enforcement
+    tiny_out = _index_map(ws, max_output_chars=350)["symbol_references"].invoke({"symbol": "op"})
+    assert len(tiny_out) <= 350
+
+    # Cache invalidation when caller is edited
+    (ws / "caller.py").write_text("x = 1\n", encoding="utf-8")
+    updated = tools["symbol_references"].invoke({"symbol": "op"})
+    assert "Confirmed References: (none)" in updated
+
+    # Workspace isolation
+    (other_ws / "m.py").write_text("def op(): pass\n", encoding="utf-8")
+    other_refs = _index_map(other_ws)["symbol_references"].invoke({"symbol": "op"})
+    assert "Confirmed References: (none)" in other_refs
+    assert "caller.py" not in other_refs
+
+
+def test_remediation_dotted_imports_binding_caps_collisions_and_enclosing_scopes(tmp_path: Path) -> None:
+    # 1. Unaliased vs aliased dotted imports and multi-level packages
+    ws_imp = tmp_path / "imp_ws"
+    (ws_imp / "pkg" / "a").mkdir(parents=True)
+    (ws_imp / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (ws_imp / "pkg" / "a" / "__init__.py").write_text("", encoding="utf-8")
+    (ws_imp / "pkg" / "mod.py").write_text(
+        "def target(): return 1\n"
+        "class Svc:\n"
+        "    def ping(self): return 2\n",
+        encoding="utf-8",
+    )
+    (ws_imp / "pkg" / "a" / "b.py").write_text("def deep_fn(): return 3\n", encoding="utf-8")
+    (ws_imp / "user_unaliased.py").write_text(
+        "import pkg.mod\n"
+        "import pkg.a.b\n"
+        "pkg.mod.target()\n"
+        "pkg.mod.Svc.ping()\n"
+        "pkg.a.b.deep_fn()\n",
+        encoding="utf-8",
+    )
+    (ws_imp / "user_aliased.py").write_text(
+        "import pkg.mod as alias_mod\n"
+        "import pkg.a.b as ab\n"
+        "import pkg.mod as pkg\n"
+        "alias_mod.target()\n"
+        "ab.deep_fn()\n"
+        "pkg.target()\n",
+        encoding="utf-8",
+    )
+
+    tools_imp = _index_map(ws_imp)
+    target_refs = tools_imp["symbol_references"].invoke({"symbol": "pkg/mod.py::target"})
+    for expected_line in ("user_unaliased.py:L3:", "user_aliased.py:L4:", "user_aliased.py:L6:"):
+        assert any(
+            expected_line in line and "[call; confirmed; direct_module_member]" in line
+            for line in target_refs.splitlines()
+        ), f"Missing confirmed {expected_line} in:\n{target_refs}"
+
+    ping_refs = tools_imp["symbol_references"].invoke({"symbol": "pkg/mod.py::Svc.ping"})
+    assert any(
+        "user_unaliased.py:L4:" in line and "[call; confirmed; class_member]" in line
+        for line in ping_refs.splitlines()
+    ), f"Missing confirmed user_unaliased.py:L4 in:\n{ping_refs}"
+
+    deep_refs = tools_imp["symbol_references"].invoke({"symbol": "pkg/a/b.py::deep_fn"})
+    for expected_line in ("user_unaliased.py:L5:", "user_aliased.py:L5:"):
+        assert any(
+            expected_line in line and "[call; confirmed; direct_module_member]" in line
+            for line in deep_refs.splitlines()
+        ), f"Missing confirmed {expected_line} in:\n{deep_refs}"
+
+    # 2. Binding truncation soundness and distinct per_file_ref_limit / per_file_binding_limit diagnostics
+    ws_bind = tmp_path / "bind_ws"
+    ws_bind.mkdir()
+    (ws_bind / "defs.py").write_text("def foo(): return 1\n", encoding="utf-8")
+    (ws_bind / "other.py").write_text("def foo(): return 2\n", encoding="utf-8")
+    (ws_bind / "caller.py").write_text(
+        "from defs import foo\n"
+        "a = 1\nb = 2\nc = 3\n"
+        "def shadow_local_after_cap():\n"
+        "    foo = lambda: 0\n"
+        "    return foo()\n"
+        "def shadow_param_after_cap(foo):\n"
+        "    return foo()\n"
+        "def shadow_import_after_cap():\n"
+        "    from other import foo\n"
+        "    return foo()\n"
+        "def shadow_global_nonlocal():\n"
+        "    foo_local = 1\n"
+        "    def inner():\n"
+        "        nonlocal foo_local\n"
+        "        global foo\n"
+        "        return foo()\n"
+        "    return inner()\n",
+        encoding="utf-8",
+    )
+
+    tools_bind_cap = _index_map(ws_bind, max_bindings_per_file=4)
+    bind_out = tools_bind_cap["symbol_references"].invoke({"symbol": "defs.py::foo"})
+    assert "per_file_binding_limit=4" in bind_out
+    assert "per_file_ref_limit=" not in bind_out
+    assert "Scan: complete" not in bind_out
+    # Line 1 explicit import statement recorded before the cap remains confirmed
+    assert "caller.py:L1:C0 [import; confirmed; direct_module_member]" in bind_out
+    # No post-cap shadowed call may be reported as confirmed
+    assert "Confirmed References (1 of 1):" in bind_out
+    for ln in ("L7:", "L9:", "L12:", "L18:"):
+        assert f"caller.py:{ln}" not in bind_out.split("Ambiguous, Heuristic", 1)[0]
+    assert "bindings_truncated" in bind_out
+
+    tools_ref_cap = _index_map(ws_bind, max_refs_per_file=2)
+    ref_out = tools_ref_cap["symbol_references"].invoke({"symbol": "defs.py::foo"})
+    assert "per_file_ref_limit=2" in ref_out
+    assert "per_file_binding_limit=" not in ref_out
+
+    # 3. Package __init__.py symbol vs submodule collision with attribute access
+    ws_col = tmp_path / "col_ws"
+    (ws_col / "pkg").mkdir(parents=True)
+    (ws_col / "clean_pkg").mkdir()
+    (ws_col / "reexp_pkg").mkdir()
+    (ws_col / "pkg" / "__init__.py").write_text(
+        "class sub:\n"
+        "    @staticmethod\n"
+        "    def run(): return 1\n",
+        encoding="utf-8",
+    )
+    (ws_col / "pkg" / "sub.py").write_text("def run(): return 2\n", encoding="utf-8")
+    (ws_col / "use.py").write_text("from pkg import sub\nsub.run()\n", encoding="utf-8")
+
+    (ws_col / "clean_pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (ws_col / "clean_pkg" / "sub.py").write_text("def clean_run(): return 3\n", encoding="utf-8")
+    (ws_col / "use_clean.py").write_text("from clean_pkg import sub\nsub.clean_run()\n", encoding="utf-8")
+
+    (ws_col / "reexp_pkg" / "__init__.py").write_text("from .impl import item\n", encoding="utf-8")
+    (ws_col / "reexp_pkg" / "impl.py").write_text("class item:\n    def act(self): return 4\n", encoding="utf-8")
+    (ws_col / "reexp_pkg" / "item.py").write_text("def act(): return 5\n", encoding="utf-8")
+    (ws_col / "use_reexp.py").write_text("from reexp_pkg import item\nitem.act()\n", encoding="utf-8")
+
+    tools_col = _index_map(ws_col)
+    sub_run_refs = tools_col["symbol_references"].invoke({"symbol": "pkg/sub.py::run"})
+    init_run_refs = tools_col["symbol_references"].invoke({"symbol": "pkg/__init__.py::sub.run"})
+    assert "Confirmed References: (none)" in sub_run_refs
+    assert "Confirmed References: (none)" in init_run_refs
+    assert "use.py:L2:" in sub_run_refs and "[call; ambiguous;" in sub_run_refs
+    assert "use.py:L2:" in init_run_refs and "[call; ambiguous;" in init_run_refs
+
+    reexp_impl_refs = tools_col["symbol_references"].invoke({"symbol": "reexp_pkg/impl.py::item.act"})
+    reexp_sub_refs = tools_col["symbol_references"].invoke({"symbol": "reexp_pkg/item.py::act"})
+    assert "Confirmed References: (none)" in reexp_impl_refs
+    assert "Confirmed References: (none)" in reexp_sub_refs
+    assert "use_reexp.py:L2:" in reexp_impl_refs and "[call; ambiguous;" in reexp_impl_refs
+    assert "use_reexp.py:L2:" in reexp_sub_refs and "[call; ambiguous;" in reexp_sub_refs
+
+    clean_refs = tools_col["symbol_references"].invoke({"symbol": "clean_pkg/sub.py::clean_run"})
+    assert "use_clean.py:L2:" in clean_refs and "[call; confirmed; direct_module_member]" in clean_refs
+
+    # 4. Comprehension and lambda enclosing symbol attribution
+    ws_comp = tmp_path / "comp_ws"
+    ws_comp.mkdir()
+    (ws_comp / "defs.py").write_text("def fn(v=1): return v\n", encoding="utf-8")
+    (ws_comp / "comps.py").write_text(
+        "from defs import fn\n"
+        "MOD_LIST = [fn(i) for i in range(2)]\n"
+        "def make_all(items):\n"
+        "    a = [fn(x) for x in items]\n"
+        "    b = {fn(x) for x in items}\n"
+        "    c = {x: fn(x) for x in items}\n"
+        "    d = sum(fn(x) for x in items)\n"
+        "    e = lambda x: fn(x)\n"
+        "    return a, b, c, d, e\n"
+        "class Box:\n"
+        "    def run(self, items):\n"
+        "        return [[fn(y) for y in items] for _ in items]\n",
+        encoding="utf-8",
+    )
+
+    tools_comp = _index_map(ws_comp)
+    comp_refs = tools_comp["symbol_references"].invoke({"symbol": "defs.py::fn"})
+    assert "comps.py:L2:" in comp_refs and "in <module>" in comp_refs
+    for ln in ("L4:", "L5:", "L6:", "L7:", "L8:"):
+        assert any(
+            f"comps.py:{ln}" in line and "in comps.py::make_all ->" in line
+            for line in comp_refs.splitlines()
+        ), f"Expected comps.py::{ln} attributed to comps.py::make_all in:\n{comp_refs}"
+    assert any(
+        "comps.py:L12:" in line and "in comps.py::Box.run ->" in line
+        for line in comp_refs.splitlines()
+    ), f"Expected comps.py:L12 attributed to comps.py::Box.run in:\n{comp_refs}"
+
+
+def test_remediation_mro_inheritance_uncertainty_propagation(tmp_path: Path) -> None:
+    # 1. Exact base_mod -> truncated mid_mod -> leaf_mod reproduction + clean & multi-hop variants
+    ws = tmp_path / "mro_trunc_ws"
+    ws.mkdir()
+    (ws / "base_mod.py").write_text(
+        "class Base:\n"
+        "    def ping(self):\n"
+        "        return 1\n",
+        encoding="utf-8",
+    )
+    (ws / "other_base.py").write_text(
+        "class Base:\n"
+        "    def ping(self):\n"
+        "        return 2\n",
+        encoding="utf-8",
+    )
+    # Truncated intermediate module: class declared AFTER cap, with shadowed import dropped
+    (ws / "mid_mod.py").write_text(
+        "from base_mod import Base\n"
+        "k1 = 1\nk2 = 2\nk3 = 3\nk4 = 4\nk5 = 5\n"
+        "from other_base import Base\n"
+        "\n"
+        "class Mid(Base):\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+    # Truncated intermediate module: class declared BEFORE cap
+    (ws / "mid_before.py").write_text(
+        "from base_mod import Base\n"
+        "class MidBefore(Base):\n"
+        "    pass\n"
+        "k1 = 1\nk2 = 2\nk3 = 3\nk4 = 4\nk5 = 5\n",
+        encoding="utf-8",
+    )
+    # Clean multi-hop chain anchored to truncated mid_mod via hop1 -> hop2
+    (ws / "hop_mid.py").write_text(
+        "from mid_mod import Mid\n"
+        "class HopMid(Mid):\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+    # Clean non-truncated intermediate & leaf
+    (ws / "clean_mid.py").write_text(
+        "from base_mod import Base\n"
+        "class CleanMid(Base):\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+    (ws / "leaf_mod.py").write_text(
+        "from mid_mod import Mid\n"
+        "class Leaf(Mid):\n"
+        "    def go(self):\n"
+        "        return self.ping()\n",
+        encoding="utf-8",
+    )
+    (ws / "leaf_before.py").write_text(
+        "from mid_before import MidBefore\n"
+        "class LeafBefore(MidBefore):\n"
+        "    def go(self):\n"
+        "        return self.ping()\n",
+        encoding="utf-8",
+    )
+    (ws / "leaf_hop2.py").write_text(
+        "from hop_mid import HopMid\n"
+        "class LeafHop2(HopMid):\n"
+        "    def go(self):\n"
+        "        return self.ping()\n",
+        encoding="utf-8",
+    )
+    (ws / "clean_leaf.py").write_text(
+        "from clean_mid import CleanMid\n"
+        "class CleanLeaf(CleanMid):\n"
+        "    def go(self):\n"
+        "        return self.ping()\n",
+        encoding="utf-8",
+    )
+    # Multiple inheritance: one clean confirmed base + one truncated base
+    (ws / "trunc_mixin.py").write_text(
+        "from other_base import Base\n"
+        "k1 = 1\nk2 = 2\nk3 = 3\nk4 = 4\nk5 = 5\n"
+        "class TruncMixin(Base):\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+    (ws / "multi_trunc.py").write_text(
+        "from clean_mid import CleanMid\n"
+        "from trunc_mixin import TruncMixin\n"
+        "class Combined(CleanMid, TruncMixin):\n"
+        "    def go(self):\n"
+        "        return self.ping()\n",
+        encoding="utf-8",
+    )
+
+    tools_capped = _index_map(ws, max_bindings_per_file=5)
+    # Exact reviewer query: path="leaf_mod.py" outside mid_mod.py still detects truncation & blocks confirmation
+    leaf_out = tools_capped["symbol_references"].invoke(
+        {"symbol": "base_mod.py::Base.ping", "path": "leaf_mod.py"}
+    )
+    assert "Confirmed References: (none)" in leaf_out
+    assert "per_file_binding_limit=5" in leaf_out
+    assert "Scan: partial" in leaf_out
+    assert "leaf_mod.py:L4:" in leaf_out and "[call; ambiguous;" in leaf_out
+    assert "bindings_truncated" in leaf_out
+
+    leaf_strict = tools_capped["symbol_references"].invoke(
+        {"symbol": "base_mod.py::Base.ping", "path": "leaf_mod.py", "include_ambiguous": False}
+    )
+    assert "Confirmed References: (none)" in leaf_strict
+    assert "leaf_mod.py:L4:" not in leaf_strict
+
+    # Class declared before cap in truncated file also propagates uncertainty
+    before_out = tools_capped["symbol_references"].invoke(
+        {"symbol": "base_mod.py::Base.ping", "path": "leaf_before.py"}
+    )
+    assert "Confirmed References: (none)" in before_out
+    assert "per_file_binding_limit=5" in before_out
+    assert "leaf_before.py:L4:" in before_out and "[call; ambiguous;" in before_out
+
+    # Multi-hop propagation through clean hop_mid -> truncated mid_mod -> base_mod
+    hop2_out = tools_capped["symbol_references"].invoke(
+        {"symbol": "base_mod.py::Base.ping", "path": "leaf_hop2.py"}
+    )
+    assert "Confirmed References: (none)" in hop2_out
+    assert "per_file_binding_limit=5" in hop2_out
+    assert "leaf_hop2.py:L4:" in hop2_out and "[call; ambiguous;" in hop2_out
+
+    # Multiple inheritance combining clean base + truncated base must remain ambiguous
+    multi_out = tools_capped["symbol_references"].invoke(
+        {"symbol": "base_mod.py::Base.ping", "path": "multi_trunc.py"}
+    )
+    assert "Confirmed References: (none)" in multi_out
+    assert "per_file_binding_limit=5" in multi_out
+    assert "multi_trunc.py:L5:" in multi_out and "[call; ambiguous;" in multi_out
+
+    # Clean non-truncated chain remains confirmed and complete
+    clean_out = tools_capped["symbol_references"].invoke(
+        {"symbol": "base_mod.py::Base.ping", "path": "clean_leaf.py"}
+    )
+    assert "Scan: complete" in clean_out
+    assert "Confirmed References (1 of 1):" in clean_out
+    assert "clean_leaf.py:L4:" in clean_out and "[call; confirmed; self_or_cls_inherited_class_member]" in clean_out
+
+    # 2. Ambiguous imported base with two possible classes (duplicate source roots) + mixed multi-inheritance
+    ws_amb = tmp_path / "amb_base_ws"
+    (ws_amb / "src" / "dup").mkdir(parents=True)
+    (ws_amb / "dup").mkdir(parents=True)
+    (ws_amb / "src" / "dup" / "__init__.py").write_text("", encoding="utf-8")
+    (ws_amb / "dup" / "__init__.py").write_text("", encoding="utf-8")
+    (ws_amb / "src" / "dup" / "bases.py").write_text(
+        "class AmbBase:\n"
+        "    def ping(self): return 1\n",
+        encoding="utf-8",
+    )
+    (ws_amb / "dup" / "bases.py").write_text(
+        "class AmbBase:\n"
+        "    def ping(self): return 2\n",
+        encoding="utf-8",
+    )
+    (ws_amb / "sure.py").write_text(
+        "class SureBase:\n"
+        "    def ping(self): return 3\n",
+        encoding="utf-8",
+    )
+    (ws_amb / "child.py").write_text(
+        "from dup.bases import AmbBase\n"
+        "from sure import SureBase\n"
+        "class OnlyAmb(AmbBase):\n"
+        "    def run(self):\n"
+        "        return self.ping()\n"
+        "class Mixed(SureBase, AmbBase):\n"
+        "    def run(self):\n"
+        "        return self.ping()\n",
+        encoding="utf-8",
+    )
+
+    tools_amb = _index_map(ws_amb)
+    for sym_target in ("src/dup/bases.py::AmbBase.ping", "dup/bases.py::AmbBase.ping"):
+        amb_out = tools_amb["symbol_references"].invoke({"symbol": sym_target, "path": "child.py"})
+        assert "Confirmed References: (none)" in amb_out
+        assert "child.py:L5:" in amb_out and "[call; ambiguous;" in amb_out
+        assert "child.py:L8:" in amb_out and "[call; ambiguous;" in amb_out
+
+    sure_out = tools_amb["symbol_references"].invoke({"symbol": "sure.py::SureBase.ping", "path": "child.py"})
+    assert "Confirmed References: (none)" in sure_out
+    assert "child.py:L8:" in sure_out and "[call; ambiguous;" in sure_out
