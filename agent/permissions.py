@@ -14,6 +14,7 @@ NEEDS_PERMISSION: frozenset[str] = frozenset(
         "write_file",
         "edit_file",
         "terminal",
+        "run_pytest",
         "tavily_search",
     }
 )
@@ -65,6 +66,15 @@ def _normalize_terminal_commands(commands: Any) -> str:
     return str(commands or "").strip()
 
 
+def _normalize_pytest_target(raw_target: Any) -> str:
+    """Normalize a workspace pytest path or `file.py::node_id` for permission matching."""
+    cleaned = str(raw_target or "").strip().replace("\\", "/")
+    if "::" in cleaned:
+        file_part, node_part = cleaned.split("::", 1)
+        return f"{_normalize_rel_path(file_part)}::{node_part.strip()}"
+    return _normalize_rel_path(cleaned)
+
+
 def _canonical_json_hash(payload: Mapping[str, Any]) -> str:
     """Return a deterministic SHA-256 digest of a canonicalized JSON payload."""
     encoded = json.dumps(
@@ -114,6 +124,34 @@ def permission_key(call: Mapping[str, Any]) -> tuple[str, str]:
         }
         return ("edit_file", _canonical_json_hash(canonical))
 
+    if name == "run_pytest":
+        raw_paths = args.get("paths")
+        norm_paths = (
+            [_normalize_pytest_target(p) for p in raw_paths]
+            if isinstance(raw_paths, list)
+            else raw_paths
+        )
+        raw_timeout = args.get("timeout_seconds")
+        timeout_val = (
+            int(raw_timeout)
+            if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool)
+            else raw_timeout
+        )
+        raw_maxfail = args.get("maxfail")
+        maxfail_val = (
+            int(raw_maxfail)
+            if isinstance(raw_maxfail, (int, float)) and not isinstance(raw_maxfail, bool)
+            else raw_maxfail
+        )
+        raw_kw = args.get("keyword")
+        canonical = {
+            "paths": norm_paths,
+            "keyword": raw_kw.strip() if isinstance(raw_kw, str) else raw_kw,
+            "maxfail": maxfail_val,
+            "timeout_seconds": timeout_val,
+        }
+        return ("run_pytest", _canonical_json_hash(canonical))
+
     if name == "tavily_search":
         canonical = {
             str(k): (v.strip() if k == "query" and isinstance(v, str) else v)
@@ -134,6 +172,8 @@ def always_scope_description(call: Mapping[str, Any]) -> str:
     if name == "terminal":
         cwd = _normalize_rel_path(args.get("working_dir") or ".")
         return f"this exact terminal command and options in '{cwd}' for this thread"
+    if name == "run_pytest":
+        return "this exact run_pytest invocation in this thread (executes repository code as the current Windows user)"
     if name == "write_file":
         file_path = _normalize_rel_path(args.get("file_path", ""))
         mode = "append" if bool(args.get("append", False)) else "write"

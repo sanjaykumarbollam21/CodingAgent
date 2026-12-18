@@ -159,6 +159,14 @@ def _normalize_terminal_commands(commands: Any) -> str:
     return str(commands or "").strip()
 
 
+def _normalize_pytest_target(raw_target: Any) -> str:
+    cleaned = str(raw_target or "").strip().replace("\\", "/")
+    if "::" in cleaned:
+        file_part, node_part = cleaned.split("::", 1)
+        return f"{_normalize_rel_path(file_part)}::{node_part.strip()}"
+    return _normalize_rel_path(cleaned)
+
+
 def canonicalize_tool_args(tool_name: str, args: Any) -> dict[str, Any]:
     """Deterministically canonicalize tool arguments without mutating inputs."""
     if not isinstance(args, Mapping):
@@ -213,6 +221,42 @@ def canonicalize_tool_args(tool_name: str, args: Any) -> dict[str, Any]:
             if str_key in out and isinstance(out[str_key], str):
                 out[str_key] = out[str_key].strip()
         return out
+
+    if tool_name == "verify_syntax":
+        out = {str(k): v for k, v in args.items()}
+        raw_p = str(out.get("path") or "").strip().replace("\\", "/")
+        if "path" in out:
+            out["path"] = "." if raw_p in ("", "/", ".") else _normalize_rel_path(raw_p)
+        if isinstance(out.get("paths"), list):
+            out["paths"] = [_normalize_rel_path(p) for p in out["paths"]]
+        return out
+
+    if tool_name == "run_pytest":
+        raw_paths = args.get("paths")
+        norm_paths = (
+            [_normalize_pytest_target(p) for p in raw_paths]
+            if isinstance(raw_paths, list)
+            else raw_paths
+        )
+        raw_timeout = args.get("timeout_seconds")
+        timeout_val = (
+            int(raw_timeout)
+            if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool)
+            else raw_timeout
+        )
+        raw_maxfail = args.get("maxfail")
+        maxfail_val = (
+            int(raw_maxfail)
+            if isinstance(raw_maxfail, (int, float)) and not isinstance(raw_maxfail, bool)
+            else raw_maxfail
+        )
+        raw_kw = args.get("keyword")
+        return {
+            "paths": norm_paths,
+            "keyword": raw_kw.strip() if isinstance(raw_kw, str) else raw_kw,
+            "maxfail": maxfail_val,
+            "timeout_seconds": timeout_val,
+        }
 
     if tool_name == "tavily_search":
         return {
@@ -604,25 +648,30 @@ def evaluate_batch_dependency(
         if prior.succeeded:
             continue
 
-        # Earlier failed/denied terminal command -> skip trailing terminal/mutating steps in same batch
-        if prior.tool_name == "terminal" and next_name in {"terminal", "write_file", "edit_file"}:
+        # Earlier failed/denied terminal or test runner -> skip trailing execution/mutating steps in same batch
+        if prior.tool_name in {"terminal", "run_pytest"} and next_name in {
+            "terminal",
+            "run_pytest",
+            "write_file",
+            "edit_file",
+        }:
             status_word = "denied" if prior.denied else "failed"
             return (
                 True,
                 (
                     f"Error [dependency_failed]: Skipped '{next_name}' because an earlier "
-                    f"'terminal' call in this batch {status_word}."
+                    f"'{prior.tool_name}' call in this batch {status_word}."
                 ),
             )
 
-        # Earlier failed/denied filesystem mutation -> skip trailing terminal, or same-target file reads/edits
+        # Earlier failed/denied filesystem mutation -> skip trailing terminal/run_pytest, or same-target file reads/edits
         if prior.tool_name in {"write_file", "edit_file"}:
             status_word = "denied" if prior.denied else "failed"
-            if next_name == "terminal":
+            if next_name in {"terminal", "run_pytest"}:
                 return (
                     True,
                     (
-                        f"Error [dependency_failed]: Skipped 'terminal' because an earlier "
+                        f"Error [dependency_failed]: Skipped '{next_name}' because an earlier "
                         f"'{prior.tool_name}' call in this batch {status_word}."
                     ),
                 )

@@ -54,7 +54,7 @@ ENGINEERING WORKFLOW:
 3. For multi-file or multi-step tasks, use `create_plan` to record concise steps, `update_plan_step` as work moves (`in_progress`, `completed`, `blocked`), `get_plan` to review, and `clear_plan` when starting unrelated work.
 4. Make targeted, focused changes (`edit_file`, `write_file`) that preserve unrelated code and the existing architecture.
 5. Inspect the resulting changes after editing.
-6. Run relevant tests, syntax checks, or verification commands (`terminal`, subject to user approval) rather than assuming correctness.
+6. Run relevant checks rather than assuming correctness: use `verify_syntax` for fast static Python syntax validation (read-only), `run_pytest` (subject to user approval; executes repository code with current user permissions) to run workspace tests and inspect structured failures, or `terminal` (subject to user approval) for other commands.
 7. Diagnose failures from actual tool output and fix root causes carefully:
    - Read error categories (`invalid_arguments`, `not_found`, `edit_mismatch`, `stale_file`, `path_security`, `permission_denied`, `dependency_failed`, `batch_aborted`, `retry_exhausted`).
    - Never repeat an identical failing or denied tool call; inspect workspace/file state first (`read_file`, `glob_search`, `grep_search`) and change arguments or strategy before retrying recoverable errors.

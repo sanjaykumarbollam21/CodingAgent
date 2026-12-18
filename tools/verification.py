@@ -19,6 +19,9 @@ import math
 import ntpath
 import os
 import re
+import subprocess
+import sys
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -26,6 +29,7 @@ from pathlib import Path
 from typing import Any, Literal, get_args
 
 from langchain_core.tools import BaseTool, tool
+from pydantic import StrictInt, StrictStr
 
 from agent.approval_preview import default_redact_text
 from tools.filesystem import (
@@ -44,6 +48,14 @@ from tools.repo_index import (
     DEFAULT_MAX_INDEX_FILES,
     DEFAULT_SCAN_DEADLINE_SECONDS,
     MAX_INDEX_FILES_LIMIT,
+)
+from tools.terminal import (
+    DEFAULT_MAX_OUTPUT_BYTES,
+    DEFAULT_MAX_TIMEOUT_SECONDS,
+    DEFAULT_TIMEOUT_SECONDS,
+    _read_stream_bounded,
+    _terminate_process_tree,
+    build_restricted_env,
 )
 
 # ---------------------------------------------------------------------------
@@ -88,6 +100,8 @@ MAX_VERIFY_OUTPUT_CHARS: int = 8000
 MAX_VERIFY_CODE_CHARS: int = 40
 MAX_VERIFY_COMMAND_LABEL_CHARS: int = 120
 MAX_VERIFY_SUMMARY_CHARS: int = 400
+MAX_PYTEST_KEYWORD_CHARS: int = 120
+MAX_PYTEST_MAXFAIL: int = 100
 
 MAX_SYNTAX_SCAN_FILES: int = DEFAULT_MAX_INDEX_FILES
 MAX_SYNTAX_SCAN_FILES_LIMIT: int = MAX_INDEX_FILES_LIMIT
@@ -2277,7 +2291,340 @@ def format_verification_suite(
 
 
 # ---------------------------------------------------------------------------
-# Workspace-bound LangChain tool factory (static syntax only in Phase 8C.1)
+# ---------------------------------------------------------------------------
+# Workspace-confined, approval-gated pytest verification execution (Phase 8C.2)
+# ---------------------------------------------------------------------------
+
+_PYTEST_NODE_SUFFIX_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.:/\[\]-]{0,199}$")
+_PYTEST_KEYWORD_RE = re.compile(r"^[A-Za-z0-9_.\s()\[\]-]{1,120}$")
+_PYTEST_CONFIG_CANDIDATES: tuple[tuple[str, str | None], ...] = (
+    ("pytest.ini", None),
+    (".pytest.ini", None),
+    ("pyproject.toml", "[tool.pytest"),
+    ("tox.ini", "[pytest]"),
+    ("setup.cfg", "[tool:pytest]"),
+)
+_PROXY_ENV_KEYS: tuple[str, ...] = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+)
+
+
+def _decode_bounded_process_stream(
+    chunks: list[bytes],
+    truncated: bool,
+    max_output_bytes: int,
+) -> str:
+    """Decode bounded captured bytes to UTF-8 text without adding synthetic '(empty)' text."""
+    text = b"".join(chunks).decode("utf-8", errors="replace").replace("\r\n", "\n").rstrip("\n")
+    if truncated:
+        notice = f"[truncated at {max_output_bytes} bytes]"
+        return f"{text}\n{notice}" if text else notice
+    return text
+
+
+def _build_pytest_env() -> dict[str, str]:
+    """Build restricted child env for pytest (does not provide OS network isolation)."""
+    env = build_restricted_env()
+    for proxy_key in _PROXY_ENV_KEYS:
+        env.pop(proxy_key, None)
+    env["PIP_NO_INDEX"] = "1"
+    env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+def _resolve_pytest_config_args(resolved_workdir: Path) -> list[str]:
+    """Keep pytest config and conftest discovery confined strictly within resolved_workdir."""
+    root_conftest = resolved_workdir / "conftest.py"
+    if root_conftest.exists() or _is_reparse_link(root_conftest):
+        resolve_workspace_path(resolved_workdir, "conftest.py")
+
+    for filename, marker in _PYTEST_CONFIG_CANDIDATES:
+        candidate = resolved_workdir / filename
+        if not candidate.exists() and not _is_reparse_link(candidate):
+            continue
+        validated = resolve_workspace_path(resolved_workdir, filename)
+        if not validated.is_file():
+            continue
+        if marker is None:
+            return ["-c", str(validated)]
+        try:
+            text = _read_text_safely(
+                validated, filename, resolved_workdir, DEFAULT_MAX_FILE_BYTES
+            )
+        except (OSError, ValueError):
+            continue
+        if marker in text:
+            return ["-c", str(validated)]
+
+    return ["-c", os.devnull]
+
+
+def _validate_pytest_targets(
+    resolved_workdir: Path,
+    paths: list[str] | None,
+    ignored_dirs: frozenset[str],
+) -> list[str]:
+    """Validate optional pytest target files, directories, or file::node_id expressions."""
+    if paths is None:
+        return []
+    if not isinstance(paths, list) or not paths:
+        raise ValueError(
+            "Error [invalid_arguments]: paths must be a non-empty list of test paths or node IDs."
+        )
+    if len(paths) > MAX_EXPLICIT_SYNTAX_PATHS:
+        raise ValueError(
+            f"Error [invalid_arguments]: paths cannot exceed {MAX_EXPLICIT_SYNTAX_PATHS} entries."
+        )
+
+    validated_targets: list[str] = []
+    seen: set[str] = set()
+    for raw_entry in paths:
+        if not isinstance(raw_entry, str):
+            raise ValueError("Error [invalid_arguments]: each test path must be a string.")
+        cleaned = raw_entry.strip()
+        if not cleaned or "\x00" in cleaned or "\n" in cleaned or "\r" in cleaned:
+            raise ValueError("Error [invalid_arguments]: test path must be non-empty single-line text.")
+        if cleaned.startswith("-"):
+            raise ValueError(
+                "Error [invalid_arguments]: test path must not start with '-' (option injection is disallowed)."
+            )
+
+        if "::" in cleaned:
+            raw_file, node_suffix = cleaned.split("::", 1)
+            if not raw_file.strip() or not node_suffix:
+                raise ValueError(
+                    f"Error [invalid_arguments]: malformed pytest node target {raw_entry!r}."
+                )
+            if not _PYTEST_NODE_SUFFIX_RE.match(node_suffix):
+                raise ValueError(
+                    f"Error [invalid_arguments]: invalid pytest node selector {raw_entry!r}."
+                )
+        else:
+            raw_file = cleaned
+            node_suffix = ""
+
+        resolved = resolve_workspace_path(resolved_workdir, raw_file, allow_root=True)
+        if not resolved.exists():
+            raise FileNotFoundError(f"Error [not_found]: '{raw_file}' does not exist.")
+        is_dir = resolved.is_dir()
+        _ensure_not_ignored_scope(
+            resolved, resolved_workdir, raw_file, is_dir=is_dir, ignored_dirs=ignored_dirs
+        )
+        if node_suffix:
+            if is_dir or resolved.suffix.casefold() != ".py":
+                raise ValueError(
+                    f"Error [invalid_arguments]: node selector target '{raw_file}' must be a .py file."
+                )
+        elif not is_dir and resolved.suffix.casefold() != ".py":
+            raise ValueError(
+                f"Error [invalid_arguments]: '{raw_file}' must be a directory or .py file."
+            )
+
+        rel_target = _to_rel_posix(resolved, resolved_workdir)
+        formatted = f"{rel_target}::{node_suffix}" if node_suffix else rel_target
+        if formatted not in seen:
+            seen.add(formatted)
+            validated_targets.append(formatted)
+
+    return validated_targets
+
+
+def _validate_pytest_keyword(keyword: str | None) -> str | None:
+    """Validate optional pytest `-k` keyword filter without allowing CLI option injection."""
+    if keyword is None:
+        return None
+    if not isinstance(keyword, str):
+        raise ValueError("Error [invalid_arguments]: keyword must be a string or None.")
+    cleaned = keyword.strip()
+    if not cleaned:
+        raise ValueError("Error [invalid_arguments]: keyword must not be empty when provided.")
+    if len(cleaned) > MAX_PYTEST_KEYWORD_CHARS:
+        raise ValueError(
+            f"Error [invalid_arguments]: keyword cannot exceed {MAX_PYTEST_KEYWORD_CHARS} chars."
+        )
+    if "\x00" in cleaned or "\n" in cleaned or "\r" in cleaned:
+        raise ValueError("Error [invalid_arguments]: keyword must be single-line text.")
+    if cleaned.startswith("-"):
+        raise ValueError("Error [invalid_arguments]: keyword must not start with '-'.")
+    if not _PYTEST_KEYWORD_RE.match(cleaned):
+        raise ValueError(
+            "Error [invalid_arguments]: keyword contains unsupported characters."
+        )
+    return cleaned
+
+
+def run_pytest_verification(
+    workdir: Path,
+    *,
+    paths: list[str] | None = None,
+    keyword: str | None = None,
+    maxfail: int | None = None,
+    timeout_seconds: int | None = None,
+    default_timeout: int = DEFAULT_TIMEOUT_SECONDS,
+    max_timeout: int = DEFAULT_MAX_TIMEOUT_SECONDS,
+    max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
+    ignored_dirs: frozenset[str] = DEFAULT_IGNORED_DIRS,
+    redact_fn: Callable[[str], str] | None = None,
+    python_executable: str | Path | None = None,
+) -> VerificationCheckResult:
+    """Execute pytest inside workdir using structured args and return a bounded result."""
+    resolved_workdir = workdir.resolve()
+    targets = _validate_pytest_targets(resolved_workdir, paths, ignored_dirs)
+    clean_keyword = _validate_pytest_keyword(keyword)
+
+    if maxfail is not None:
+        if isinstance(maxfail, bool) or not isinstance(maxfail, int):
+            raise ValueError("Error [invalid_arguments]: maxfail must be an integer.")
+        if maxfail < 1 or maxfail > MAX_PYTEST_MAXFAIL:
+            raise ValueError(
+                f"Error [invalid_arguments]: maxfail must be between 1 and {MAX_PYTEST_MAXFAIL}."
+            )
+
+    if timeout_seconds is not None:
+        if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int):
+            raise ValueError("Error [invalid_arguments]: timeout_seconds must be an integer.")
+        if timeout_seconds <= 0 or timeout_seconds > max_timeout:
+            raise ValueError(
+                f"Error [invalid_arguments]: timeout_seconds must be between 1 and {max_timeout}."
+            )
+        eff_timeout = timeout_seconds
+    else:
+        eff_timeout = max(1, min(default_timeout, max_timeout))
+
+    py_exe = str(python_executable) if python_executable is not None else sys.executable
+    config_args = _resolve_pytest_config_args(resolved_workdir)
+
+    argv: list[str] = [
+        py_exe,
+        "-m",
+        "pytest",
+        "--rootdir",
+        str(resolved_workdir),
+        "--confcutdir",
+        str(resolved_workdir),
+        *config_args,
+        "--disable-plugin-autoload",
+        "-p",
+        "no:cacheprovider",
+        "--tb=short",
+    ]
+    if maxfail is not None:
+        argv.append(f"--maxfail={maxfail}")
+    if clean_keyword is not None:
+        argv.extend(["-k", clean_keyword])
+    if targets:
+        argv.append("--")
+        argv.extend(targets)
+
+    label = f"pytest ({len(targets)} target(s))" if targets else "pytest"
+    env = _build_pytest_env()
+    creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+    started = time.monotonic()
+
+    try:
+        proc: subprocess.Popen[bytes] = subprocess.Popen(
+            argv,
+            cwd=str(resolved_workdir),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            shell=False,
+            creationflags=creationflags,
+        )
+    except FileNotFoundError:
+        duration = max(0.0, time.monotonic() - started)
+        diag = _make_diagnostic(
+            "dependency_error",
+            "Configured Python interpreter could not be executed for pytest.",
+            workdir=resolved_workdir,
+            redact_fn=redact_fn,
+        )
+        return VerificationCheckResult(
+            kind="pytest",
+            outcome="tool_unavailable",
+            command_label=label,
+            exit_code=None,
+            duration_seconds=duration,
+            diagnostics=(diag,),
+            total_diagnostics=1,
+            summary="Python interpreter unavailable for pytest.",
+        )
+    except OSError as exc:
+        duration = max(0.0, time.monotonic() - started)
+        diag = _make_diagnostic(
+            "infrastructure_failure",
+            f"Failed to launch pytest process ({type(exc).__name__}).",
+            workdir=resolved_workdir,
+            redact_fn=redact_fn,
+        )
+        return VerificationCheckResult(
+            kind="pytest",
+            outcome="infrastructure_error",
+            command_label=label,
+            exit_code=None,
+            duration_seconds=duration,
+            diagnostics=(diag,),
+            total_diagnostics=1,
+            summary="Failed to launch pytest.",
+        )
+
+    stdout_chunks: list[bytes] = []
+    stderr_chunks: list[bytes] = []
+    stdout_truncated = [False]
+    stderr_truncated = [False]
+
+    t_out = threading.Thread(
+        target=_read_stream_bounded,
+        args=(proc.stdout, max_output_bytes, stdout_chunks, stdout_truncated),
+        daemon=True,
+    )
+    t_err = threading.Thread(
+        target=_read_stream_bounded,
+        args=(proc.stderr, max_output_bytes, stderr_chunks, stderr_truncated),
+        daemon=True,
+    )
+    t_out.start()
+    t_err.start()
+
+    timed_out = False
+    try:
+        exit_code: int | None = proc.wait(timeout=eff_timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _terminate_process_tree(proc)
+        exit_code = proc.poll()
+
+    t_out.join(timeout=2)
+    t_err.join(timeout=2)
+    duration = max(0.0, time.monotonic() - started)
+
+    stdout_text = _decode_bounded_process_stream(stdout_chunks, stdout_truncated[0], max_output_bytes)
+    stderr_text = _decode_bounded_process_stream(stderr_chunks, stderr_truncated[0], max_output_bytes)
+
+    return diagnose_verification_output(
+        "pytest",
+        stdout=stdout_text,
+        stderr=stderr_text,
+        exit_code=exit_code,
+        duration_seconds=duration,
+        command_label=label,
+        workdir=resolved_workdir,
+        redact_fn=redact_fn,
+        timed_out=timed_out,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Workspace-bound LangChain verification tools
 # ---------------------------------------------------------------------------
 
 
@@ -2300,10 +2647,13 @@ def create_verification_tools(
     deadline_seconds: float = DEFAULT_SYNTAX_SCAN_DEADLINE_SECONDS,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     max_output_chars: int = MAX_VERIFY_OUTPUT_CHARS,
+    default_timeout: int = DEFAULT_TIMEOUT_SECONDS,
+    max_timeout: int = DEFAULT_MAX_TIMEOUT_SECONDS,
+    max_process_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
     ignored_dirs: frozenset[str] = DEFAULT_IGNORED_DIRS,
     redact_fn: Callable[[str], str] | None = None,
 ) -> list[BaseTool]:
-    """Create workspace-bound verification tools for static syntax validation."""
+    """Create workspace-bound verification tools (`verify_syntax` and approval-gated `run_pytest`)."""
     resolved_workdir = workdir.resolve()
     eff_max_files = max(1, min(max_files, MAX_SYNTAX_SCAN_FILES_LIMIT))
     eff_deadline = max(0.05, min(float(deadline_seconds), MAX_SYNTAX_SCAN_DEADLINE_SECONDS))
@@ -2345,7 +2695,62 @@ def create_verification_tools(
         except Exception as exc:  # pragma: no cover - defensive boundary
             return _safe_tool_error(exc, "internal_error")
 
-    return [verify_syntax]
+    @tool("run_pytest")
+    def run_pytest(
+        paths: list[StrictStr] | None = None,
+        keyword: StrictStr | None = None,
+        maxfail: StrictInt | None = None,
+        timeout_seconds: StrictInt | None = None,
+    ) -> str:
+        """Run pytest inside the workspace using the active Python interpreter.
+
+        Warning: Approved pytest execution runs repository Python code and tests
+        with the permissions of the current OS/Windows user (requires HITL approval).
+
+        Args:
+            paths: Optional list of workspace-relative test files, directories, or `file.py::test_name` targets.
+            keyword: Optional pytest `-k` expression (must not start with `-`).
+            maxfail: Optional positive integer limit on failures before stopping.
+            timeout_seconds: Optional timeout in seconds (1 to configured max).
+        """
+        try:
+            result = run_pytest_verification(
+                resolved_workdir,
+                paths=paths,
+                keyword=keyword,
+                maxfail=maxfail,
+                timeout_seconds=timeout_seconds,
+                default_timeout=default_timeout,
+                max_timeout=max_timeout,
+                max_output_bytes=max_process_output_bytes,
+                ignored_dirs=ignored_dirs,
+                redact_fn=redact_fn,
+            )
+            formatted = format_verification_check(
+                result,
+                max_chars=eff_output_chars,
+                redact_fn=redact_fn,
+            )
+            if result.outcome == "timed_out":
+                return _bound_output(f"Error [timeout]:\n{formatted}", eff_output_chars)
+            if result.outcome == "tool_unavailable":
+                return _bound_output(f"Error [not_found]:\n{formatted}", eff_output_chars)
+            if result.outcome in {"invalid_configuration", "infrastructure_error"}:
+                return _bound_output(f"Error [command_failed]:\n{formatted}", eff_output_chars)
+            return formatted
+        except PathSecurityError as exc:
+            return _safe_tool_error(exc, "path_security")
+        except FileNotFoundError as exc:
+            return _safe_tool_error(exc, "not_found")
+        except ValueError as exc:
+            msg = str(exc)
+            if "Error [" in msg:
+                return _sanitize_text(msg, workdir=resolved_workdir, redact_fn=redact_fn, max_chars=eff_output_chars)
+            return _safe_tool_error(exc, "invalid_arguments")
+        except Exception as exc:  # pragma: no cover - defensive boundary
+            return _safe_tool_error(exc, "internal_error")
+
+    return [verify_syntax, run_pytest]
 
 
 __all__ = [
@@ -2361,6 +2766,8 @@ __all__ = [
     "MAX_DIAGNOSTICS_PER_CHECK",
     "MAX_DIAGNOSTICS_PER_SUITE",
     "MAX_EXPLICIT_SYNTAX_PATHS",
+    "MAX_PYTEST_KEYWORD_CHARS",
+    "MAX_PYTEST_MAXFAIL",
     "MAX_SYNTAX_SCAN_DEADLINE_SECONDS",
     "MAX_SYNTAX_SCAN_FILES",
     "MAX_SYNTAX_SCAN_FILES_LIMIT",
@@ -2383,5 +2790,6 @@ __all__ = [
     "parse_pyright_json",
     "parse_pytest_output",
     "parse_ruff_json",
+    "run_pytest_verification",
     "run_verify_syntax",
 ]

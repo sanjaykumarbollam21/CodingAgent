@@ -115,6 +115,7 @@ from tools.filesystem import (
 from tools.git import create_git_tools
 from tools.repo_index import create_repo_intelligence_tools
 from tools.terminal import create_terminal_tool
+from tools.verification import create_verification_tools
 from voice.audio import (
     LANGUAGE_ALIASES,
     SUPPORTED_LANGUAGES,
@@ -145,6 +146,8 @@ symbol_references: Any = None
 git_status: Any = None
 git_diff: Any = None
 git_log: Any = None
+verify_syntax: Any = None
+run_pytest: Any = None
 create_plan: Any = None
 update_plan_step: Any = None
 get_plan: Any = None
@@ -1590,6 +1593,7 @@ def configure_runtime(
     global project_overview, python_outline
     global repo_map, import_graph, symbol_search, symbol_references
     global git_status, git_diff, git_log
+    global verify_syntax, run_pytest
     global create_plan, update_plan_step, get_plan, clear_plan
     global shell, web_search, save_memory
     global TOOLS, KNOWN_TOOL_NAMES, TOOL_NODE
@@ -1616,6 +1620,10 @@ def configure_runtime(
         redact_fn=_redact_secret_text,
     )
     git_status, git_diff, git_log = create_git_tools(
+        WORKDIR,
+        redact_fn=_redact_secret_text,
+    )
+    verify_syntax, run_pytest = create_verification_tools(
         WORKDIR,
         redact_fn=_redact_secret_text,
     )
@@ -1652,6 +1660,8 @@ def configure_runtime(
         git_status,
         git_diff,
         git_log,
+        verify_syntax,
+        run_pytest,
         create_plan,
         update_plan_step,
         get_plan,
@@ -1793,9 +1803,15 @@ def ask_permission(calls: list[dict[str, Any]]) -> list[str]:
         scope_desc = always_scope_description(call_obj)
         title = "Permission" if total == 1 else f"Permission ({idx}/{total})"
         details = _format_call_details(call)
+        warning_line = (
+            "\n\n[yellow]Warning: Approved pytest execution runs repository code "
+            "with the permissions of the current Windows user.[/]"
+            if call.get("tool") == "run_pytest"
+            else ""
+        )
         console.print(
             Panel(
-                f"{details}\n\n"
+                f"{details}{warning_line}\n\n"
                 "Do you want to proceed?\n"
                 "1. Yes (once)\n"
                 f"2. Always (allow {escape(scope_desc)})\n"

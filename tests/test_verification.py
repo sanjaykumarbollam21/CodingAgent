@@ -32,6 +32,7 @@ from tools.verification import (
     parse_pyright_json,
     parse_pytest_output,
     parse_ruff_json,
+    run_pytest_verification,
     run_verify_syntax,
 )
 
@@ -413,7 +414,7 @@ def test_verify_syntax_valid_broken_and_multi_file_paths(tmp_path: Path) -> None
     (workdir / "pkg" / "broken.py").write_text("def broken(\n    x = 1\n", encoding="utf-8")
 
     tools = create_verification_tools(workdir)
-    assert [t.name for t in tools] == ["verify_syntax"]
+    assert [t.name for t in tools] == ["verify_syntax", "run_pytest"]
     verify_syntax_tool = _get_tool(tools, "verify_syntax")
 
     ok_out = verify_syntax_tool.invoke({"paths": ["pkg/ok.py", "pkg/stub.pyi"]})
@@ -956,3 +957,398 @@ def test_finding_8c14_windows_parens_and_unc_space_paths() -> None:
     assert "(see [external-path]:12)" in diag.message
     assert "[external-path]," in diag.message
     assert "normal prose (keep this text)." in diag.message
+
+
+# ---------------------------------------------------------------------------
+# 5. Phase 8C.2.1 minimal approval-gated pytest execution & runtime tests
+# ---------------------------------------------------------------------------
+
+
+def test_run_pytest_success_failure_collection_empty_keyword_and_node(tmp_path: Path) -> None:
+    workdir = tmp_path / "proj"
+    (workdir / "tests").mkdir(parents=True)
+    (workdir / "tests" / "test_sample.py").write_text(
+        "def test_ok():\n    assert 1 + 1 == 2\n\n"
+        "def test_fail():\n    assert 2 + 2 == 5\n",
+        encoding="utf-8",
+    )
+
+    tools = create_verification_tools(workdir)
+    run_pytest_tool = _get_tool(tools, "run_pytest")
+
+    # Successful single-node run
+    ok_out = run_pytest_tool.invoke({"paths": ["tests/test_sample.py::test_ok"]})
+    assert "Outcome: passed" in ok_out
+    assert not ok_out.startswith("Error [")
+
+    # Successful keyword-filtered run
+    kw_out = run_pytest_tool.invoke({"keyword": "test_ok"})
+    assert "Outcome: passed" in kw_out
+
+    # Ordinary assertion failure stays a test result (Outcome: failed, NOT Error [command_failed])
+    fail_out = run_pytest_tool.invoke({"paths": ["tests/test_sample.py::test_fail"]})
+    assert "Outcome: failed" in fail_out
+    assert "assertion_failure" in fail_out
+    assert not fail_out.startswith("Error [")
+
+    # Collection error (broken syntax in another test file)
+    (workdir / "tests" / "test_broken_collect.py").write_text("def broken(\n", encoding="utf-8")
+    collect_out = run_pytest_tool.invoke({"paths": ["tests/test_broken_collect.py"]})
+    assert "Outcome: failed" in collect_out
+    assert "syntax_error" in collect_out or "collection_error" in collect_out
+    assert not collect_out.startswith("Error [")
+
+    # Empty test suite (exit_code 5)
+    empty_dir = tmp_path / "empty_tests"
+    empty_dir.mkdir()
+    empty_res = run_pytest_verification(empty_dir)
+    assert empty_res.outcome == "failed"
+    assert empty_res.exit_code == 5
+    assert empty_res.diagnostics[0].category == "collection_error"
+
+
+def test_run_pytest_security_isolation_option_injection_and_redaction(
+    tmp_path: Path, monkeypatch
+) -> None:
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    (parent / "conftest.py").write_text("raise RuntimeError('PARENT_CONFTEST_RAN')\n", encoding="utf-8")
+    (parent / "pytest.ini").write_text("[pytest]\naddopts = --bad-parent-opt\n", encoding="utf-8")
+
+    workdir = parent / "ws"
+    outside = tmp_path / "outside"
+    (workdir / "tests").mkdir(parents=True)
+    (workdir / ".venv").mkdir()
+    (workdir / ".venv" / "test_ignored.py").write_text("def test_x(): assert False\n", encoding="utf-8")
+    (workdir / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    outside.mkdir()
+    (outside / "test_ext.py").write_text("def test_ext(): assert False\n", encoding="utf-8")
+
+    monkeypatch.setenv("GOOGLE_API_KEY", "AIzaSyParentEnvLeakKey1234567890")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9999")
+
+    (workdir / "tests" / "test_sec.py").write_text(
+        "import os\n"
+        "def test_env_isolated():\n"
+        "    assert 'GOOGLE_API_KEY' not in os.environ\n"
+        "    assert 'HTTP_PROXY' not in os.environ\n"
+        "    assert os.environ.get('PIP_NO_INDEX') == '1'\n"
+        "def test_secret_traceback():\n"
+        "    token = 'Authorization: Bearer super_secret_test_token_123456'\n"
+        f"    ext = {str(outside / 'test_ext.py')!r}\n"
+        "    assert token == ext\n",
+        encoding="utf-8",
+    )
+
+    tools = create_verification_tools(workdir)
+    run_pytest_tool = _get_tool(tools, "run_pytest")
+
+    # Parent conftest.py / pytest.ini are NOT loaded even when ws has no config of its own
+    env_out = run_pytest_tool.invoke({"paths": ["tests/test_sec.py::test_env_isolated"]})
+    assert "Outcome: passed" in env_out
+
+    # Secrets and external paths inside pytest failure output are redacted/masked
+    redacted_out = run_pytest_tool.invoke({"paths": ["tests/test_sec.py::test_secret_traceback"]})
+    assert "Outcome: failed" in redacted_out
+    assert "super_secret_test_token_123456" not in redacted_out
+    assert str(outside) not in redacted_out
+
+    # Option injection, traversal, .env*, ignored dirs, missing paths rejected cleanly
+    for bad_args, expected_prefix in (
+        ({"paths": ["--help"]}, "Error [invalid_arguments]:"),
+        ({"paths": ["tests/test_sec.py::--help"]}, "Error [invalid_arguments]:"),
+        ({"paths": []}, "Error [invalid_arguments]:"),
+        ({"keyword": "--version"}, "Error [invalid_arguments]:"),
+        ({"keyword": "test; rm -rf"}, "Error [invalid_arguments]:"),
+        ({"maxfail": 0}, "Error [invalid_arguments]:"),
+        ({"timeout_seconds": 0}, "Error [invalid_arguments]:"),
+        ({"paths": ["../outside/test_ext.py"]}, "Error [path_security]:"),
+        ({"paths": [".env"]}, "Error [path_security]:"),
+        ({"paths": [".venv/test_ignored.py"]}, "Error [path_security]:"),
+        ({"paths": ["tests/missing.py"]}, "Error [not_found]:"),
+    ):
+        err = run_pytest_tool.invoke(bad_args)
+        assert err.startswith(expected_prefix), f"Expected {expected_prefix} for {bad_args}, got {err}"
+
+
+def test_run_pytest_timeout_and_output_bounds(tmp_path: Path) -> None:
+    workdir = tmp_path / "ws"
+    (workdir / "tests").mkdir(parents=True)
+    (workdir / "tests" / "test_slow_and_loud.py").write_text(
+        "import time\n"
+        "def test_sleep():\n"
+        "    time.sleep(10)\n"
+        "def test_loud():\n"
+        "    print('X' * 5000)\n"
+        "    assert False\n",
+        encoding="utf-8",
+    )
+
+    tools = create_verification_tools(
+        workdir,
+        max_output_chars=900,
+        max_process_output_bytes=2048,
+    )
+    run_pytest_tool = _get_tool(tools, "run_pytest")
+
+    tout = run_pytest_tool.invoke(
+        {"paths": ["tests/test_slow_and_loud.py::test_sleep"], "timeout_seconds": 1}
+    )
+    assert tout.startswith("Error [timeout]:")
+    assert "Outcome: timed_out" in tout
+
+    loud = run_pytest_tool.invoke({"paths": ["tests/test_slow_and_loud.py::test_loud"]})
+    assert "Outcome: failed" in loud
+    assert len(loud) <= 900
+
+
+def test_runtime_verification_hitl_isolation_recovery_and_workspace_switch(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import importlib
+    from unittest.mock import MagicMock
+
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langgraph.types import Command
+
+    import config as cfg_mod
+    import langchain.chat_models as lcm
+
+    ws1 = tmp_path / "ws1"
+    ws2 = tmp_path / "ws2"
+    (ws1 / "tests").mkdir(parents=True)
+    (ws2 / "tests").mkdir(parents=True)
+
+    (ws1 / "app.py").write_text("def val():\n    return 1\n", encoding="utf-8")
+    (ws1 / "tests" / "test_app.py").write_text(
+        "from app import val\ndef test_val():\n    assert val() == 2\n",
+        encoding="utf-8",
+    )
+    (ws2 / "tests" / "test_ws2.py").write_text(
+        "def test_ws2_ok():\n    assert 3 == 3\n",
+        encoding="utf-8",
+    )
+
+    fake_cfg = cfg_mod.AppConfig(
+        base_dir=tmp_path,
+        workdir=ws1,
+        google_api_key="AIzaSyFakeVerifyKey1234567890",
+        tavily_api_key="",
+        assemblyai_api_key="",
+    )
+    monkeypatch.setattr(cfg_mod, "load_config", lambda *_a, **_kw: fake_cfg)
+
+    scripted_responses: list[AIMessage] = []
+    bound_model = MagicMock()
+    bound_model.invoke.side_effect = lambda *_a, **_kw: scripted_responses.pop(0)
+    fake_model = MagicMock()
+    fake_model.bind_tools.return_value = bound_model
+    monkeypatch.setattr(lcm, "init_chat_model", lambda *_a, **_kw: fake_model)
+
+    import CodingAgent
+
+    importlib.reload(CodingAgent)
+    CodingAgent.CURRENT_LANGUAGE = "en"
+    CodingAgent.PERMISSION_STORE.clear()
+    CodingAgent.RUNTIME_TRACE_STORE.clear()
+
+    # Registration & permission policy checks
+    assert "verify_syntax" in CodingAgent.KNOWN_TOOL_NAMES
+    assert "run_pytest" in CodingAgent.KNOWN_TOOL_NAMES
+    assert "verify_syntax" not in CodingAgent.NEEDS_PERMISSION
+    assert "run_pytest" in CodingAgent.NEEDS_PERMISSION
+
+    # ask_permission displays explicit warning for run_pytest
+    printed_panels: list[str] = []
+    monkeypatch.setattr(
+        CodingAgent.console,
+        "print",
+        lambda obj, *a, **kw: printed_panels.append(str(getattr(obj, "renderable", obj))),
+    )
+    monkeypatch.setattr(CodingAgent.console, "input", lambda *_a, **_kw: "3")
+    dec = CodingAgent.ask_permission([{"tool": "run_pytest", "args": {"paths": ["tests/test_app.py"]}}])
+    assert dec == ["no"]
+    assert any("current Windows user" in p for p in printed_panels)
+
+    # 1. verify_syntax runs WITHOUT approval; denied run_pytest does NOT execute
+    scripted_responses[:] = [
+        AIMessage(content="", tool_calls=[{"id": "c_syn", "name": "verify_syntax", "args": {"path": "/"}}]),
+        AIMessage(content="", tool_calls=[{"id": "c_pt1", "name": "run_pytest", "args": {"paths": ["tests/test_app.py"]}}]),
+        AIMessage(content="Denied as expected."),
+    ]
+    cfg_t1 = CodingAgent.build_run_config("t1")
+    interrupted = CodingAgent.claude_code.invoke({"messages": [HumanMessage(content="check")]}, cfg_t1)
+    assert "__interrupt__" in interrupted
+    assert interrupted["__interrupt__"][0].value[0]["tool"] == "run_pytest"
+    resumed_deny = CodingAgent.claude_code.invoke(Command(resume=["no"]), cfg_t1)
+    assert resumed_deny["messages"][-1].content == "Denied as expected."
+    tool_msgs = [m for m in resumed_deny["messages"] if getattr(m, "tool_call_id", None) in {"c_syn", "c_pt1"}]
+    assert "Outcome: passed" in tool_msgs[0].content
+    assert "user said no" in tool_msgs[1].content.lower()
+
+    # 2. Failed edit_file skips trailing run_pytest in same batch (dependency_failed)
+    scripted_responses[:] = [
+        AIMessage(
+            content="",
+            tool_calls=[
+                {"id": "c_bad_edit", "name": "edit_file", "args": {"file_path": "nope.py", "old_text": "a", "new_text": "b"}},
+                {"id": "c_dep_pt", "name": "run_pytest", "args": {"paths": ["tests/test_app.py"]}},
+            ],
+        ),
+        AIMessage(content="Handled dependency skip."),
+    ]
+    cfg_t2 = CodingAgent.build_run_config("t2")
+    dep_int = CodingAgent.claude_code.invoke({"messages": [HumanMessage(content="edit and test")]}, cfg_t2)
+    assert "__interrupt__" in dep_int
+    dep_res = CodingAgent.claude_code.invoke(Command(resume=["yes", "yes"]), cfg_t2)
+    dep_msg = next(m for m in dep_res["messages"] if getattr(m, "tool_call_id", None) == "c_dep_pt")
+    assert dep_msg.content.startswith("Error [dependency_failed]:")
+
+    # 3. Always approval + iterative edit-retest recovery across 3 runs (no false retry_exhausted!)
+    scripted_responses[:] = [
+        AIMessage(content="", tool_calls=[{"id": "r1", "name": "run_pytest", "args": {"paths": ["tests/test_app.py"]}}]),
+        AIMessage(content="", tool_calls=[{"id": "r2", "name": "run_pytest", "args": {"paths": ["tests/test_app.py"]}}]),
+        AIMessage(content="", tool_calls=[{"id": "e1", "name": "edit_file", "args": {"file_path": "app.py", "old_text": "return 1", "new_text": "return 2"}}]),
+        AIMessage(content="", tool_calls=[{"id": "r3", "name": "run_pytest", "args": {"paths": ["tests/test_app.py"]}}]),
+        AIMessage(content="Tests now pass!"),
+    ]
+    cfg_t3 = CodingAgent.build_run_config("t3")
+    int3 = CodingAgent.claude_code.invoke({"messages": [HumanMessage(content="fix tests")]}, cfg_t3)
+    assert "__interrupt__" in int3
+    # Approve run_pytest with "always"; r2 should NOT interrupt, only edit_file e1 interrupts, then r3 auto-runs!
+    int_edit = CodingAgent.claude_code.invoke(Command(resume=["always"]), cfg_t3)
+    assert "__interrupt__" in int_edit
+    assert int_edit["__interrupt__"][0].value[0]["tool"] == "edit_file"
+    final3 = CodingAgent.claude_code.invoke(Command(resume=["yes"]), cfg_t3)
+    assert final3["messages"][-1].content == "Tests now pass!"
+    r1_msg = next(m for m in final3["messages"] if getattr(m, "tool_call_id", None) == "r1")
+    r2_msg = next(m for m in final3["messages"] if getattr(m, "tool_call_id", None) == "r2")
+    r3_msg = next(m for m in final3["messages"] if getattr(m, "tool_call_id", None) == "r3")
+    assert "Outcome: failed" in r1_msg.content
+    assert "Outcome: failed" in r2_msg.content  # Not blocked as retry_exhausted!
+    assert "Outcome: passed" in r3_msg.content
+
+    # Different thread MUST still prompt even for identical args
+    scripted_responses[:] = [
+        AIMessage(content="", tool_calls=[{"id": "r_other", "name": "run_pytest", "args": {"paths": ["tests/test_app.py"]}}]),
+        AIMessage(content="Stopped."),
+    ]
+    cfg_t4 = CodingAgent.build_run_config("t4")
+    int4 = CodingAgent.claude_code.invoke({"messages": [HumanMessage(content="other thread")]}, cfg_t4)
+    assert "__interrupt__" in int4
+    CodingAgent.claude_code.invoke(Command(resume=["no"]), cfg_t4)
+
+    # 4. Workspace switch rebinds run_pytest to ws2 and isolates Always approvals across workspaces
+    CodingAgent.configure_workspace(ws2, load_env_file=False)
+    assert CodingAgent.WORKDIR == ws2.resolve()
+    scripted_responses[:] = [
+        AIMessage(content="", tool_calls=[{"id": "r_ws2", "name": "run_pytest", "args": {"paths": ["tests/test_ws2.py"]}}]),
+        AIMessage(content="ws2 done."),
+    ]
+    cfg_ws2 = CodingAgent.build_run_config("t3")
+    int_ws2 = CodingAgent.claude_code.invoke({"messages": [HumanMessage(content="run ws2")]}, cfg_ws2)
+    assert "__interrupt__" in int_ws2
+    res_ws2 = CodingAgent.claude_code.invoke(Command(resume=["yes"]), cfg_ws2)
+    assert res_ws2["messages"][-1].content == "ws2 done."
+    ws2_msg = next(m for m in res_ws2["messages"] if getattr(m, "tool_call_id", None) == "r_ws2")
+    assert "Outcome: passed" in ws2_msg.content
+
+
+def test_finding_8c23_strict_tool_types_and_timeout_bounds(tmp_path: Path, monkeypatch) -> None:
+    import importlib
+    from unittest.mock import MagicMock
+
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langgraph.types import Command
+    from pydantic import ValidationError
+
+    import config as cfg_mod
+    import langchain.chat_models as lcm
+
+    workdir = tmp_path / "ws"
+    (workdir / "tests").mkdir(parents=True)
+    (workdir / "tests" / "test_ok.py").write_text("def test_pass():\n    assert 1 == 1\n", encoding="utf-8")
+
+    run_pytest_tool = _get_tool(create_verification_tools(workdir), "run_pytest")
+
+    # Valid boundary timeout (120) and valid integer maxfail (1) succeed
+    ok_res = run_pytest_tool.invoke(
+        {"paths": ["tests/test_ok.py"], "maxfail": 1, "timeout_seconds": 120}
+    )
+    assert "Outcome: passed" in ok_res
+
+    # Strict Pydantic schema + upper-bound timeout rejections MUST never launch subprocesses
+    with patch.object(
+        subprocess,
+        "Popen",
+        side_effect=AssertionError("subprocess.Popen must not run on invalid args"),
+    ):
+        for bad_schema_args in (
+            {"maxfail": True},
+            {"timeout_seconds": True},
+            {"maxfail": "1"},
+            {"timeout_seconds": "1"},
+            {"paths": [123]},
+            {"paths": "tests/test_ok.py"},
+            {"keyword": 123},
+        ):
+            with pytest.raises(ValidationError):
+                run_pytest_tool.invoke(bad_schema_args)
+
+        # Direct internal function boundary checks as well
+        for bad_kwargs in (
+            {"maxfail": True},
+            {"timeout_seconds": True},
+            {"timeout_seconds": 121},
+            {"timeout_seconds": 999},
+        ):
+            with pytest.raises(ValueError, match=r"invalid_arguments"):
+                run_pytest_verification(workdir, **bad_kwargs)  # type: ignore[arg-type]
+
+        # Upper-bound timeouts through tool interface return structured Error [invalid_arguments]
+        for over_timeout in (121, 999):
+            out = run_pytest_tool.invoke(
+                {"paths": ["tests/test_ok.py"], "timeout_seconds": over_timeout}
+            )
+            assert out.startswith("Error [invalid_arguments]:")
+
+        # Graph-level ToolNode maps Pydantic ValidationError to Error [invalid_arguments] without launching pytest
+        fake_cfg = cfg_mod.AppConfig(
+            base_dir=tmp_path,
+            workdir=workdir,
+            google_api_key="AIzaSyFakeStrictKey1234567890",
+            tavily_api_key="",
+            assemblyai_api_key="",
+        )
+        monkeypatch.setattr(cfg_mod, "load_config", lambda *_a, **_kw: fake_cfg)
+        bad_cases = [
+            ("c_bool_mf", {"maxfail": True}),
+            ("c_bool_to", {"timeout_seconds": True}),
+            ("c_str_to", {"timeout_seconds": "1"}),
+            ("c_over", {"timeout_seconds": 999}),
+        ]
+        scripted: list[AIMessage] = []
+        bound_model = MagicMock()
+        bound_model.invoke.side_effect = lambda *_a, **_kw: scripted.pop(0)
+        fake_model = MagicMock()
+        fake_model.bind_tools.return_value = bound_model
+        monkeypatch.setattr(lcm, "init_chat_model", lambda *_a, **_kw: fake_model)
+
+        import CodingAgent
+
+        importlib.reload(CodingAgent)
+        CodingAgent.PERMISSION_STORE.clear()
+        for idx, (cid, bad_args) in enumerate(bad_cases):
+            scripted[:] = [
+                AIMessage(content="", tool_calls=[{"id": cid, "name": "run_pytest", "args": bad_args}]),
+                AIMessage(content="Handled invalid arguments."),
+            ]
+            cfg = CodingAgent.build_run_config(f"t_strict_{idx}")
+            interrupted = CodingAgent.claude_code.invoke(
+                {"messages": [HumanMessage(content="run")]}, cfg
+            )
+            assert "__interrupt__" in interrupted
+            res = CodingAgent.claude_code.invoke(Command(resume=["yes"]), cfg)
+            assert res["messages"][-1].content == "Handled invalid arguments."
+            msg = next(m for m in res["messages"] if getattr(m, "tool_call_id", None) == cid)
+            assert msg.content.startswith("Error [invalid_arguments]:")
