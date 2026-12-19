@@ -3,8 +3,8 @@ from __future__ import annotations
 import ctypes
 import os
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
 import assemblyai as aai
 import numpy as np
@@ -177,7 +177,7 @@ def speak(
     except KeyboardInterrupt:
         if console is not None:
             console.print("\n[yellow]Speech playback interrupted.[/]")
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - optional TTS backend (gTTS/pyttsx3/audio) must degrade gracefully.
         if console is not None:
             msg = redact_fn(str(exc)) if redact_fn else str(exc)
             console.print(f"[yellow]TTS unavailable:[/] {escape(msg)}")
@@ -185,7 +185,7 @@ def speak(
         if engine is not None:
             try:
                 engine.stop()
-            except Exception:
+            except (RuntimeError, OSError, AttributeError):
                 pass
         if tmp_path and os.path.exists(tmp_path):
             try:

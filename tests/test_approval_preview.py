@@ -6,21 +6,16 @@ import sys
 from pathlib import Path
 from unittest.mock import MagicMock
 
-import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.types import Command
 
 from agent.approval_preview import (
-    MAX_PREVIEW_CHARS,
-    MAX_PREVIEW_LINES,
     build_approval_preview,
     detect_same_file_conflicts,
     normalize_conflict_path,
 )
 from tools.filesystem import (
-    FileSnapshot,
-    StaleFileError,
     bind_expected_file_snapshot,
     capture_file_snapshot_and_text,
     create_filesystem_tools,
@@ -28,8 +23,9 @@ from tools.filesystem import (
 
 
 def _setup_agent(tmp_path: Path, monkeypatch, side_effect, *, google_secret: str = "SECRET_GOOGLE_TEST_123"):
-    import config as cfg_mod
     import langchain.chat_models as lcm
+
+    import config as cfg_mod
 
     workdir = tmp_path / "my_project"
     fake_cfg = cfg_mod.AppConfig(

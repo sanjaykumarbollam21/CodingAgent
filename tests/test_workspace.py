@@ -79,8 +79,9 @@ def test_coding_agent_startup_preserves_files_and_handles_missing_optional_keys(
     import importlib
     from unittest.mock import MagicMock
 
-    import config as cfg_mod
     import langchain.chat_models as lcm
+
+    import config as cfg_mod
 
     workdir = tmp_path / "my_project"
     initialize_workspace(workdir)
@@ -125,8 +126,9 @@ def _setup_workspace_agent(
     import importlib
     from unittest.mock import MagicMock
 
-    import config as cfg_mod
     import langchain.chat_models as lcm
+
+    import config as cfg_mod
 
     wd = default_workdir or (tmp_path / "my_project")
     fake_cfg = cfg_mod.AppConfig(
@@ -181,6 +183,7 @@ def test_explicit_nonempty_repo_binds_all_tools_hitl_clear_and_security(
     monkeypatch,
 ) -> None:
     import sys
+
     from langchain_core.messages import AIMessage, HumanMessage
     from langgraph.types import Command
 
@@ -257,7 +260,7 @@ def test_explicit_nonempty_repo_binds_all_tools_hitl_clear_and_security(
 
     # HITL approval preview, stale-file protection, and edit work cleanly in explicit repo.
     cfg_main = agent.build_run_config(thread_id="repo-main")
-    cfg_other = agent.build_run_config(thread_id="repo-other")
+    agent.build_run_config(thread_id="repo-other")
     paused = agent.claude_code.invoke({"messages": [HumanMessage(content="update greet")]}, cfg_main)
     assert "__interrupt__" in paused
     intr = paused["__interrupt__"][0].value
@@ -330,7 +333,7 @@ def test_workspace_switch_isolates_checkpoints_approvals_and_traces(
     assert agent.get_thread_trace(cfg_b) == []
     assert "beta" in agent.read_file.invoke({"file_path": "only_b.txt"})
     assert "Error" in agent.read_file.invoke({"file_path": "only_a.txt"})
-    assert list(p.name for p in repo_b.iterdir()) == ["only_b.txt"]
+    assert [p.name for p in repo_b.iterdir()] == ["only_b.txt"]
 
     # Running same thread name in repo_b starts cleanly with no prior approvals or checkpoints.
     res_b = agent.claude_code.invoke({"messages": [HumanMessage(content="hello b")]}, cfg_b)
@@ -344,6 +347,7 @@ def test_cli_arguments_parsing_and_subprocess_validation(
 ) -> None:
     import subprocess
     import sys
+
     from langchain_core.messages import AIMessage
 
     repo = tmp_path / "cli_repo"
@@ -389,7 +393,7 @@ def test_cli_arguments_parsing_and_subprocess_validation(
     assert str(repo.resolve()) in unwrapped
     assert "cli-explicit-1" in out
     assert bound_model.invoke.call_count == 0
-    assert list(p.name for p in repo.iterdir()) == ["app.py"]
+    assert [p.name for p in repo.iterdir()] == ["app.py"]
 
     # Subprocess --help works even without GOOGLE_API_KEY and invalid --workdir fails before agent startup.
     coding_agent_py = Path(__file__).resolve().parent.parent / "CodingAgent.py"
@@ -401,6 +405,7 @@ def test_cli_arguments_parsing_and_subprocess_validation(
         capture_output=True,
         text=True,
         timeout=20,
+        check=False,
     )
     assert help_proc.returncode == 0
     assert "--workdir" in help_proc.stdout and "--thread" in help_proc.stdout
@@ -412,6 +417,7 @@ def test_cli_arguments_parsing_and_subprocess_validation(
         capture_output=True,
         text=True,
         timeout=20,
+        check=False,
     )
     assert bad_proc.returncode == 2
     assert "does not exist" in bad_proc.stderr

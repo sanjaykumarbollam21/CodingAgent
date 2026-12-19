@@ -17,8 +17,9 @@ from agent.tracing import make_trace_event
 
 
 def _setup_agent(tmp_path: Path, monkeypatch, side_effect, *, google_secret: str = "AIzaFakeReportTestKey1234567890"):
-    import config as cfg_mod
     import langchain.chat_models as lcm
+
+    import config as cfg_mod
 
     workdir = tmp_path / "ws"
     workdir.mkdir(parents=True, exist_ok=True)

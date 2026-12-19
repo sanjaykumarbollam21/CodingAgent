@@ -246,7 +246,7 @@ def build_approval_preview(
         if snapshot.status == "missing":
             proposed_lines = text.replace("\r\n", "\n").splitlines()
             body = (
-                [f"--- /dev/null", f"+++ b/{rel_display}", *(f"+{line}" for line in proposed_lines)]
+                ["--- /dev/null", f"+++ b/{rel_display}", *(f"+{line}" for line in proposed_lines)]
                 if proposed_lines
                 else ["--- /dev/null", f"+++ b/{rel_display}", "(empty file)"]
             )

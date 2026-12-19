@@ -133,7 +133,7 @@ def estimate_message_chars(message: BaseMessage) -> int:
                 ensure_ascii=False,
                 default=str,
             )
-        except Exception:
+        except (TypeError, ValueError, OverflowError, RecursionError):
             serialized = str(tool_calls)
         total += len(serialized)
 
@@ -276,9 +276,12 @@ def compact_tool_message(
     for line in raw_text.splitlines():
         stripped = line.strip()
         lowered = stripped.lower()
-        if stripped and any(tok in lowered for tok in _IMPORTANT_LINE_MARKERS):
-            if stripped not in important_lines:
-                important_lines.append(stripped[:160])
+        if (
+            stripped
+            and any(tok in lowered for tok in _IMPORTANT_LINE_MARKERS)
+            and stripped not in important_lines
+        ):
+            important_lines.append(stripped[:160])
         if len(important_lines) >= 5:
             break
 

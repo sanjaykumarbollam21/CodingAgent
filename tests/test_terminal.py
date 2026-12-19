@@ -215,8 +215,9 @@ def test_terminal_shell_operators_with_quoted_executable(tmp_path: Path) -> None
 def test_approval_integration_and_denied_command_not_executed(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import config as cfg_mod
     import langchain.chat_models as lcm
+
+    import config as cfg_mod
 
     workdir = tmp_path / "my_project"
     fake_cfg = cfg_mod.AppConfig(

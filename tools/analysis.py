@@ -287,9 +287,10 @@ def _collect_ast_outline(
             if len(out) >= max_items:
                 return True
             out.append(line)
-            if isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-                if _collect_ast_outline(stmt.body, indent + 1, out, max_items):
-                    return True
+            if isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and _collect_ast_outline(
+                stmt.body, indent + 1, out, max_items
+            ):
+                return True
         return False
 
     # Top-level pass: prioritize ClassDef/FunctionDef/AsyncFunctionDef over imports,

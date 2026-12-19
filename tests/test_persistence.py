@@ -11,7 +11,6 @@ from langchain_core.messages import AIMessage, HumanMessage
 
 from agent.persistence import (
     PersistenceError,
-    WorkspaceIsolationError,
     create_sqlite_checkpointer,
     default_checkpoint_db_path,
 )
@@ -25,8 +24,9 @@ def _setup_persistent_agent(
     *,
     google_secret: str = "AIzaFakePersistKey1234567890",
 ):
-    import config as cfg_mod
     import langchain.chat_models as lcm
+
+    import config as cfg_mod
 
     workdir.mkdir(parents=True, exist_ok=True)
     fake_cfg = cfg_mod.AppConfig(
@@ -393,5 +393,46 @@ def test_startup_recovery_handles_keyboard_interrupt_gracefully(
         assert isinstance(shown2, int)
         assert "Session recovery interrupted by user." in out2
         agent2._close_active_checkpointer()
+    finally:
+        os.chdir(orig_cwd)
+
+
+def test_sqlite_saver_close_ignores_sqlite_error_but_propagates_unexpected() -> None:
+    import sqlite3
+    from unittest.mock import MagicMock
+
+    from agent.persistence import WorkspaceScopedSqliteSaver
+
+    mock_conn = MagicMock(spec=sqlite3.Connection)
+    mock_conn.close.side_effect = sqlite3.OperationalError("already closed")
+    saver = WorkspaceScopedSqliteSaver("ws-close-test", mock_conn)
+    saver.close()
+    assert mock_conn.close.call_count == 1
+
+    mock_conn2 = MagicMock(spec=sqlite3.Connection)
+    mock_conn2.close.side_effect = RuntimeError("unexpected close failure")
+    saver2 = WorkspaceScopedSqliteSaver("ws-close-test-2", mock_conn2)
+    with pytest.raises(RuntimeError, match="unexpected close failure"):
+        saver2.close()
+
+
+def test_startup_recovery_propagates_workspace_isolation_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from agent.persistence import WorkspaceIsolationError
+
+    orig_cwd = Path.cwd()
+    try:
+        ws = tmp_path / "ws_iso_startup"
+        agent, _ = _setup_persistent_agent(tmp_path, ws, monkeypatch, [])
+        cfg = agent.build_run_config("iso-startup-thread")
+
+        def _raise_iso(*_args, **_kwargs):
+            raise WorkspaceIsolationError("cross-workspace access")
+
+        monkeypatch.setattr(agent.claude_code, "get_state", _raise_iso)
+        with pytest.raises(WorkspaceIsolationError, match="cross-workspace access"):
+            agent._inspect_and_recover_session(cfg, "iso-startup-thread")
+        agent._close_active_checkpointer()
     finally:
         os.chdir(orig_cwd)

@@ -6,12 +6,11 @@ import sys
 from pathlib import Path
 from unittest.mock import MagicMock
 
-import pytest
 from langchain.tools import tool
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import ToolException
-from langgraph.graph import MessagesState, START, StateGraph
+from langgraph.graph import START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
 from langgraph.types import Command
 
@@ -37,8 +36,9 @@ def _setup_agent(
     google_secret: str = "FAKE_GOOGLE_KEY_999",
     tavily_secret: str = "tvly-FakeConfiguredKey999",
 ):
-    import config as cfg_mod
     import langchain.chat_models as lcm
+
+    import config as cfg_mod
 
     workdir = tmp_path / "my_project"
     fake_cfg = cfg_mod.AppConfig(
@@ -108,7 +108,7 @@ def test_error_category_and_recoverability_classification() -> None:
 
 def test_exception_redaction_and_unknown_exception_sanitization() -> None:
     configured = "CONF_SECRET_VALUE_ABC123"
-    redact = lambda s: s.replace(configured, "[REDACTED]")  # noqa: E731
+    redact = lambda s: s.replace(configured, "[REDACTED]")
 
     # Known ToolException with URL query token, Google/Tavily keys, Authorization header, and traceback
     exc = ToolException(
@@ -145,7 +145,7 @@ def test_exception_redaction_and_unknown_exception_sanitization() -> None:
 
 def test_toolnode_custom_handler_and_tavily_error_dict_normalization() -> None:
     secret = "AIzaFakeSecretInsideTool1234567890"
-    redact = lambda s: s.replace(secret, "[REDACTED]")  # noqa: E731
+    redact = lambda s: s.replace(secret, "[REDACTED]")
 
     @tool
     def typed_tool(count: int) -> str:
@@ -311,7 +311,7 @@ def test_batch_preserves_earlier_success_planning_snapshots_and_halts_on_uncerta
     orig_cwd = Path.cwd()
     try:
         # Subtest 1: deterministic safe failure (missing file) preserves all calls & planning Command
-        agent, wd, _ = _setup_agent(
+        agent, _wd, _ = _setup_agent(
             tmp_path,
             monkeypatch,
             [
@@ -587,7 +587,7 @@ def test_timeout_uncertain_mutation_classification_and_batch_behavior(
             lambda *_a, **_kw: (_ for _ in ()).throw(TimeoutError("disk write timeout")),
         )
         cfg2: RunnableConfig = {"configurable": {"thread_id": "wf-timeout-batch"}}
-        paused2 = agent2.claude_code.invoke({"messages": [HumanMessage(content="write")]}, cfg2)
+        agent2.claude_code.invoke({"messages": [HumanMessage(content="write")]}, cfg2)
         res2 = agent2.claude_code.invoke(Command(resume=["yes"]), cfg2)
         tmsgs2 = [m for m in res2["messages"] if isinstance(m, ToolMessage)]
         assert [m.tool_call_id for m in tmsgs2] == ["wf_to_1", "trail_read_3"]

@@ -11,11 +11,8 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.types import Command
 
 from agent.messages import (
-    DEFAULT_COMPACT_TOOL_CHARS,
     DEFAULT_MAX_CURRENT_TOOL_CHARS,
     DEFAULT_MAX_PROMPT_CHARS,
-    DEFAULT_MAX_RETAINED_TURNS,
-    DEFAULT_SAFETY_MARGIN_CHARS,
     MESSAGE_FRAMING_OVERHEAD_CHARS,
     PromptBudgetError,
     build_model_messages,
@@ -26,8 +23,9 @@ from agent.messages import (
 
 
 def _setup_agent(tmp_path: Path, monkeypatch, side_effect):
-    import config as cfg_mod
     import langchain.chat_models as lcm
+
+    import config as cfg_mod
 
     workdir = tmp_path / "my_project"
     fake_cfg = cfg_mod.AppConfig(
@@ -359,7 +357,7 @@ def test_coding_agent_checkpoint_immutability_planning_hitl_and_clear(
         # while checkpointed state['messages'] keeps full verbatim big_file_text!
         paused = agent.claude_code.invoke({"messages": [HumanMessage(content="Turn 2 write")]}, cfg)
         assert "__interrupt__" in paused
-        res2 = agent.claude_code.invoke(Command(resume=["yes"]), cfg)
+        agent.claude_code.invoke(Command(resume=["yes"]), cfg)
         assert (workdir / "note.txt").read_text(encoding="utf-8") == "saved"
 
         # Check projection seen at Turn 2 start had compacted big.py AND intact task_plan in SystemMessage!
@@ -531,3 +529,10 @@ def test_build_model_messages_dedup_requires_readonly_and_exact_matching_body() 
         "rf_v2",
         "pt_2",
     ]
+
+
+def test_estimate_message_chars_falls_back_on_unorderable_tool_calls() -> None:
+    msg = AIMessage(content="ok")
+    msg.tool_calls = [{"name": "custom", "args": {1: "a", "b": 2}, "id": "tc1"}]  # type: ignore[assignment]
+    chars = estimate_message_chars(msg)
+    assert chars > len("ok")

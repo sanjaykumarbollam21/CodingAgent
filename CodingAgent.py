@@ -1,18 +1,22 @@
 import argparse
 import atexit
-import os
 import re
 import sys
 import time
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-import assemblyai as aai
-
-from collections.abc import Iterator, Mapping, Sequence
 from typing import Any, NotRequired, cast
 
+import assemblyai as aai
 from langchain.chat_models import init_chat_model
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from langchain_core.runnables import RunnableConfig
 from langchain_tavily import TavilySearch
 from langgraph.checkpoint.base import (
@@ -36,22 +40,22 @@ from agent.approval_preview import (
     detect_same_file_conflicts,
     normalize_conflict_path,
 )
-from agent.diagnostics import (
-    AgentDiagnosticsReport,
-    build_process_diagnostics,
-    collect_agent_diagnostics,
-    format_agent_diagnostics,
-    format_process_status,
-)
 from agent.changes import (
-    TurnChangeState,
     UNTRACKED_SIDE_EFFECT_TOOLS,
+    TurnChangeState,
     execute_rollback,
     format_turn_changes,
     prepare_rollback,
     record_file_change,
     record_untracked_execution,
     sync_turn_change_state,
+)
+from agent.diagnostics import (
+    AgentDiagnosticsReport,
+    build_process_diagnostics,
+    collect_agent_diagnostics,
+    format_agent_diagnostics,
+    format_process_status,
 )
 from agent.errors import (
     ClassifiedToolError,
@@ -69,10 +73,10 @@ from agent.permissions import (
     always_scope_description,
     get_thread_id,
     get_workspace_id,
-    needs_asking as check_needs_asking,
     parse_resume_decisions,
     permission_key,
 )
+from agent.permissions import needs_asking as check_needs_asking
 from agent.persistence import (
     PersistenceError,
     WorkspaceIsolationError,
@@ -80,17 +84,15 @@ from agent.persistence import (
     default_checkpoint_db_path,
 )
 from agent.planning import (
-    PLANNING_TOOL_NAMES,
     create_planning_tools,
     format_task_plan,
     parse_task_plan,
     project_execution_strategy,
 )
 from agent.prompts import build_system_prompt
-from agent.reports import build_execution_report, format_execution_report
 from agent.recovery import (
-    BatchStepOutcome,
     MAX_INVALID_TOOL_CALL_REPAIRS,
+    BatchStepOutcome,
     check_call_blocked,
     clear_pending_repair_feedback,
     compute_turn_anchor,
@@ -103,6 +105,7 @@ from agent.recovery import (
     should_stop_on_blocked_repeat,
     sync_turn_failure_state,
 )
+from agent.reports import build_execution_report, format_execution_report
 from agent.tracing import (
     MAX_TRACE_DISPLAY_EVENTS,
     MAX_TRACE_OUTPUT_CHARS,
@@ -128,6 +131,7 @@ from setup_workspace import initialize_workspace
 from tools.analysis import create_analysis_tools
 from tools.filesystem import (
     FileSnapshot,
+    StaleFileError,
     bind_expected_file_snapshot,
     capture_file_snapshot_and_text,
     create_filesystem_tools,
@@ -137,14 +141,15 @@ from tools.repo_index import create_repo_intelligence_tools
 from tools.terminal import create_terminal_tool
 from tools.verification import create_verification_tools
 from voice.audio import (
-    LANGUAGE_ALIASES,
     SUPPORTED_LANGUAGES,
     cleanup_temp_audio,
-    record_voice as _record_voice_impl,
     resolve_language,
-    speak as _speak_impl,
     speech_to_text,
 )
+from voice.audio import record_voice as _record_voice_impl
+from voice.audio import speak as _speak_impl
+
+__all__ = ["NEEDS_PERMISSION"]
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG: AppConfig = cast(AppConfig, None)
@@ -801,7 +806,7 @@ def tools(state: AgentState, config: RunnableConfig):
                 if cid in expected_map:
                     try:
                         snapshot = FileSnapshot.from_dict(expected_map[cid])
-                    except Exception as snap_exc:
+                    except (StaleFileError, TypeError, ValueError) as snap_exc:
                         classified_snap = sanitize_tool_exception(
                             snap_exc,
                             tool_name=name,
@@ -857,7 +862,7 @@ def tools(state: AgentState, config: RunnableConfig):
             raise
         except (KeyboardInterrupt, SystemExit):
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - tool boundary: classify and return error instead of crashing turn.
             duration_ms = max(0.0, (time.perf_counter() - t_tool_start) * 1000.0)
             classified_exc = sanitize_tool_exception(
                 exc,
@@ -1487,7 +1492,7 @@ class WorkspaceScopedSaver(InMemorySaver):
         return thread_id if thread_id.startswith(self._prefix) else f"{self._prefix}{thread_id}"
 
     def _unscope_tid(self, thread_id: str) -> str:
-        return thread_id[len(self._prefix):] if thread_id.startswith(self._prefix) else thread_id
+        return thread_id.removeprefix(self._prefix)
 
     def _validate_workspace_config(self, config: RunnableConfig | None) -> None:
         if WORKSPACE_ID and self.workspace_id != WORKSPACE_ID:
@@ -2047,7 +2052,7 @@ def get_thread_plan(config: RunnableConfig) -> dict[str, Any] | None:
             return dict(plan) if isinstance(plan, Mapping) else None
     except (WorkspaceIsolationError, PersistenceError):
         raise
-    except Exception:
+    except (KeyError, ValueError, TypeError, AttributeError, RuntimeError):
         pass
     try:
         tup = checkpointer.get_tuple(config)
@@ -2056,7 +2061,7 @@ def get_thread_plan(config: RunnableConfig) -> dict[str, Any] | None:
             return dict(plan) if isinstance(plan, Mapping) else None
     except (WorkspaceIsolationError, PersistenceError):
         raise
-    except Exception:
+    except (KeyError, ValueError, TypeError, AttributeError, RuntimeError):
         pass
     return None
 
@@ -2085,7 +2090,7 @@ def _load_turn_change_state(config: RunnableConfig) -> TurnChangeState:
                 checkpoint_messages = [m for m in msgs if isinstance(m, BaseMessage)]
     except (WorkspaceIsolationError, PersistenceError):
         raise
-    except Exception:
+    except (KeyError, ValueError, TypeError, AttributeError, RuntimeError):
         pass
     if raw_changes is None or checkpoint_messages is None:
         try:
@@ -2100,7 +2105,7 @@ def _load_turn_change_state(config: RunnableConfig) -> TurnChangeState:
                         checkpoint_messages = [m for m in msgs if isinstance(m, BaseMessage)]
         except (WorkspaceIsolationError, PersistenceError):
             raise
-        except Exception:
+        except (KeyError, ValueError, TypeError, AttributeError, RuntimeError):
             pass
     if checkpoint_messages is not None:
         return sync_turn_change_state(raw_changes, checkpoint_messages)
@@ -2137,7 +2142,7 @@ def get_thread_report(config: RunnableConfig) -> str:
                 checkpoint_messages = [m for m in msgs if isinstance(m, BaseMessage)]
     except (WorkspaceIsolationError, PersistenceError):
         raise
-    except Exception:
+    except (KeyError, ValueError, TypeError, AttributeError, RuntimeError):
         pass
     if not checkpoint_messages:
         try:
@@ -2148,7 +2153,7 @@ def get_thread_report(config: RunnableConfig) -> str:
                     checkpoint_messages = [m for m in msgs if isinstance(m, BaseMessage)]
         except (WorkspaceIsolationError, PersistenceError):
             raise
-        except Exception:
+        except (KeyError, ValueError, TypeError, AttributeError, RuntimeError):
             pass
     report = build_execution_report(
         thread_id=get_thread_id(config),
@@ -2283,7 +2288,7 @@ def get_thread_diagnostics(
             raw_trace = snapshot.values.get("trace_state")
     except WorkspaceIsolationError:
         raise
-    except Exception:
+    except (KeyError, ValueError, TypeError, AttributeError, RuntimeError):
         pass
 
     if not has_checkpoint:
@@ -2299,7 +2304,7 @@ def get_thread_diagnostics(
                     raw_trace = ch.get("trace_state")
         except WorkspaceIsolationError:
             raise
-        except Exception:
+        except (KeyError, ValueError, TypeError, AttributeError, RuntimeError):
             pass
 
     always_count = len(PERMISSION_STORE.allowed_for(tid, workspace_id=WORKSPACE_ID or None))
@@ -2370,7 +2375,7 @@ def get_thread_trace(
                 checkpoint_messages = [m for m in msgs if isinstance(m, BaseMessage)]
     except WorkspaceIsolationError:
         raise
-    except Exception:
+    except (KeyError, ValueError, TypeError, AttributeError, RuntimeError):
         pass
     if raw_trace is None or checkpoint_messages is None:
         try:
@@ -2385,7 +2390,7 @@ def get_thread_trace(
                         checkpoint_messages = [m for m in msgs if isinstance(m, BaseMessage)]
         except WorkspaceIsolationError:
             raise
-        except Exception:
+        except (KeyError, ValueError, TypeError, AttributeError, RuntimeError):
             pass
 
     if checkpoint_messages:
@@ -2472,7 +2477,7 @@ def _checkpoint_message_count(config: RunnableConfig, fallback: int) -> int:
             msgs = tup.checkpoint.get("channel_values", {}).get("messages")
             if isinstance(msgs, list):
                 return len(msgs)
-    except Exception:
+    except (KeyError, ValueError, TypeError, AttributeError, RuntimeError):
         pass
     return fallback
 
@@ -2485,7 +2490,7 @@ def _checkpoint_turn_anchor(config: RunnableConfig) -> str:
             msgs = tup.checkpoint.get("channel_values", {}).get("messages")
             if isinstance(msgs, list):
                 return compute_turn_anchor(msgs)
-    except Exception:
+    except (KeyError, ValueError, TypeError, AttributeError, RuntimeError):
         pass
     return "no-human"
 
@@ -2536,7 +2541,7 @@ def _resume_interrupts(
             _record_runtime_trace_exception(exc, config, stage="resume", started_at=t_resume)
             console.print("\n[yellow]Turn interrupted by user.[/]")
             return None, _checkpoint_message_count(config, shown)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - CLI/LLM resume boundary: record sanitized error and return to prompt.
             _record_runtime_trace_exception(exc, config, stage="resume", started_at=t_resume)
             console.print(f"[red]Resume error:[/] {escape(format_runtime_error(exc))}")
             return None, _checkpoint_message_count(config, shown)
@@ -2566,13 +2571,15 @@ def _inspect_and_recover_session(config: RunnableConfig, thread_id: str) -> int:
     """Inspect persisted checkpoint state on startup and safely handle interrupted turns."""
     try:
         snapshot = claude_code.get_state(config)
+    except WorkspaceIsolationError:
+        raise
     except PersistenceError as exc:
         console.print(
             f"[red]{escape(format_runtime_error(exc))}[/]\n"
             "[yellow]Persisted state could not be loaded. Use /clear or restart with a new --thread ID.[/]"
         )
         return 0
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - CLI startup boundary: keep session usable on unexpected load failure.
         console.print(
             f"[red]Failed to inspect saved session:[/] {escape(_redact_secret_text(str(exc)))}"
         )
@@ -2621,7 +2628,7 @@ def _inspect_and_recover_session(config: RunnableConfig, thread_id: str) -> int:
         except KeyboardInterrupt:
             console.print("\n[yellow]Session recovery interrupted by user.[/]")
             return _checkpoint_message_count(config, shown)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - CLI recovery boundary: report resume failure without crashing startup.
             console.print(f"[red]Resume error:[/] {escape(format_runtime_error(exc))}")
             return _checkpoint_message_count(config, shown)
         if isinstance(res, dict) and isinstance(res.get("messages"), list):
@@ -2654,7 +2661,7 @@ def _inspect_and_recover_session(config: RunnableConfig, thread_id: str) -> int:
             except KeyboardInterrupt:
                 console.print("\n[yellow]Session recovery interrupted by user.[/]")
                 return _checkpoint_message_count(config, shown)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - CLI recovery boundary: report resume failure without crashing startup.
                 console.print(f"[red]Resume error:[/] {escape(format_runtime_error(exc))}")
                 return _checkpoint_message_count(config, shown)
             if isinstance(res, dict) and isinstance(res.get("messages"), list):
@@ -2689,7 +2696,7 @@ def _run_agent_turn(
         _record_runtime_trace_exception(exc, config, stage="invoke", started_at=t_invoke)
         console.print("\n[yellow]Turn interrupted by user.[/]")
         return None, _checkpoint_message_count(config, shown)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - CLI/LLM turn boundary: record sanitized error and keep CLI session alive.
         _record_runtime_trace_exception(exc, config, stage="invoke", started_at=t_invoke)
         console.print(f"[red]Agent error:[/] {escape(format_runtime_error(exc))}")
         return None, _checkpoint_message_count(config, shown)
@@ -2754,13 +2761,13 @@ def parse_cli_args(
     if args.workdir is not None:
         try:
             validated_workdir = validate_workspace_path(args.workdir)
-        except ValueError as exc:
+        except (TypeError, ValueError) as exc:
             parser.error(str(exc))
 
     if args.thread is not None:
         try:
             validated_thread = validate_thread_id(args.thread)
-        except ValueError as exc:
+        except (TypeError, ValueError) as exc:
             parser.error(str(exc))
     else:
         validated_thread = generate_default_thread_id()
@@ -2876,7 +2883,7 @@ def chat(
                 except KeyboardInterrupt:
                     console.print("\n[yellow]Voice input cancelled.[/]")
                     continue
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - CLI voice boundary: audio/transcription errors must not crash chat loop.
                     console.print(f"[red]Voice input failed:[/] {escape(_redact_secret_text(str(exc)))}")
                     continue
                 finally:
@@ -2906,7 +2913,7 @@ def chat(
                     speak(final_msg.text, CURRENT_LANGUAGE)
                 except KeyboardInterrupt:
                     console.print("\n[yellow]Speech playback interrupted.[/]")
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - CLI TTS boundary: optional audio playback failure must not crash chat loop.
                     console.print(
                         f"[yellow]TTS unavailable:[/] {escape(_redact_secret_text(str(exc)))}"
                     )

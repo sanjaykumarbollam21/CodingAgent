@@ -236,8 +236,9 @@ def test_memory_path_traversal_and_symlink_protection(
 def test_coding_agent_memory_tool_and_dynamic_prompt_injection(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import config as cfg_mod
     import langchain.chat_models as lcm
+
+    import config as cfg_mod
 
     workdir = tmp_path / "my_project"
     fake_cfg = cfg_mod.AppConfig(

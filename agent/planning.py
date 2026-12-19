@@ -571,8 +571,10 @@ def format_task_plan(raw_plan: Mapping[str, Any] | TaskPlan | None) -> str:
 
     lines = [
         f"Goal: {plan.goal}",
-        f"Progress: {completed}/{len(plan.steps)} completed "
-        f"({in_progress} in_progress, {pending} pending, {blocked} blocked)",
+        (
+            f"Progress: {completed}/{len(plan.steps)} completed "
+            f"({in_progress} in_progress, {pending} pending, {blocked} blocked)"
+        ),
         "Steps:",
     ]
     for step in plan.steps:

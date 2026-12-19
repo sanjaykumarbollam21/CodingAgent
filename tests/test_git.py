@@ -4,7 +4,6 @@ import importlib
 import os
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -43,6 +42,7 @@ def _run_git_setup(repo: Path, *args: str) -> None:
         text=True,
         encoding="utf-8",
         errors="replace",
+        check=False,
     )
     assert proc.returncode == 0, f"git {args} failed: {proc.stderr}"
 
@@ -650,8 +650,9 @@ def test_coding_agent_registers_git_tools_readonly_and_isolates_workspace_switch
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    import config as cfg_mod
     import langchain.chat_models as lcm
+
+    import config as cfg_mod
 
     repo_a = tmp_path / "repo_a"
     repo_b = tmp_path / "repo_b"

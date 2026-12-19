@@ -18,10 +18,10 @@ from agent.recovery import (
     sync_turn_failure_state,
 )
 from agent.tracing import (
+    _DOTENV_TOKEN_RE,
     TraceEvent,
     TraceValidationError,
     TurnTraceState,
-    _DOTENV_TOKEN_RE,
 )
 from voice.audio import SUPPORTED_LANGUAGES
 
@@ -161,8 +161,7 @@ def build_process_diagnostics(
     ws_display = _sanitize_diag_text(raw_ws_name, max_chars=80, redact_fn=redact_fn) or "workspace"
 
     rec_limit = _safe_nonneg_int(recursion_limit, default=25)
-    if rec_limit < 1:
-        rec_limit = 1
+    rec_limit = max(rec_limit, 1)
 
     return ProcessDiagnostics(
         model_name=_sanitize_diag_text(model_name, max_chars=120, redact_fn=redact_fn) or "<unknown>",
@@ -293,9 +292,7 @@ def collect_agent_diagnostics(
             tool_duration += _safe_nonneg_float(ev.duration_ms)
             if ev.outcome == "error":
                 tool_failures += 1
-        elif ev.event_type == "tool_validated_invalid":
-            tool_failures += 1
-        elif ev.event_type == "tool_conflict":
+        elif ev.event_type == "tool_validated_invalid" or ev.event_type == "tool_conflict":
             tool_failures += 1
         elif ev.event_type == "tool_blocked":
             if ev.outcome == "denied" or ev.error_category == "permission_denied":

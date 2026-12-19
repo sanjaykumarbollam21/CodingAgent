@@ -24,8 +24,9 @@ from agent.prompts import build_system_prompt
 
 
 def _setup_agent(tmp_path: Path, monkeypatch, side_effect):
-    import config as cfg_mod
     import langchain.chat_models as lcm
+
+    import config as cfg_mod
 
     workdir = tmp_path / "my_project"
     fake_cfg = cfg_mod.AppConfig(
@@ -357,6 +358,7 @@ def test_cli_plan_and_clear_commands_preserve_memory_workspace_and_other_threads
 
 def test_phase9d1_structured_plan_serialization_and_legacy_compat() -> None:
     import pytest
+
     from agent.planning import PlanValidationError, TaskPlan, create_planning_tools
 
     # Legacy list[str] plan creation & formatting
@@ -438,6 +440,7 @@ def test_phase9d1_structured_plan_serialization_and_legacy_compat() -> None:
 
 def test_phase9d1_dependency_validation_and_target_file_security() -> None:
     import pytest
+
     from agent.planning import PlanValidationError
 
     # Missing dependency ID
@@ -483,6 +486,7 @@ def test_phase9d1_dependency_validation_and_target_file_security() -> None:
 
 def test_phase9d1_dependency_readiness_and_blocked_transitions() -> None:
     import pytest
+
     from agent.planning import PlanValidationError, update_task_plan_step
 
     plan = create_task_plan(

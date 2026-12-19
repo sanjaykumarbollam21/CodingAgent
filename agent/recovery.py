@@ -376,9 +376,7 @@ def is_allowed_exhaustion_plan_block_call(
     new_step = next((s for s in updated.steps if s.id == clean_id), None)
     if old_step is None or new_step is None:
         return False
-    if old_step.status == "blocked" and old_step.note == new_step.note:
-        return False
-    return True
+    return not (old_step.status == "blocked" and old_step.note == new_step.note)
 
 
 def check_call_blocked(

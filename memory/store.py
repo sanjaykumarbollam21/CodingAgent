@@ -80,9 +80,7 @@ def _is_placeholder_value(value: str) -> bool:
         return True
     if re.fullmatch(r"<[A-Za-z0-9_.\-]+>", stripped):
         return True
-    if re.fullmatch(r"\*{3,}", stripped):
-        return True
-    return False
+    return bool(re.fullmatch(r"\*{3,}", stripped))
 
 
 def contains_secret(text: str, known_secrets: Sequence[str] = ()) -> bool:
@@ -118,9 +116,7 @@ def _extract_normalized_entries(content: str) -> list[str]:
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
-        if line.startswith("- "):
-            line = line[2:].strip()
-        elif line.startswith("* "):
+        if line.startswith(("- ", "* ")):
             line = line[2:].strip()
         if line:
             entries.append(" ".join(line.split()).casefold())

@@ -8,8 +8,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
-import pytest
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_google_genai.chat_models import _parse_chat_history
 from langgraph.types import Command
@@ -37,8 +36,9 @@ def _setup_agent(
     google_secret: str = "FAKE_GOOGLE_KEY_999",
     tavily_secret: str = "tvly-FakeConfiguredKey999",
 ):
-    import config as cfg_mod
     import langchain.chat_models as lcm
+
+    import config as cfg_mod
 
     workdir = tmp_path / "my_project"
     fake_cfg = cfg_mod.AppConfig(
@@ -712,7 +712,7 @@ def test_uncertain_timeout_still_aborts_all_remaining_batch_calls(
             lambda *_a, **_kw: "Status: timeout\nExit code: N/A\nError: command timed out after 1s and was terminated.",
         )
         cfg: RunnableConfig = {"configurable": {"thread_id": "uncertain-abort"}}
-        paused = agent.claude_code.invoke({"messages": [HumanMessage(content="run timeout")]}, cfg)
+        agent.claude_code.invoke({"messages": [HumanMessage(content="run timeout")]}, cfg)
         res = agent.claude_code.invoke(Command(resume=["yes"]), cfg)
 
         tool_msgs = {m.tool_call_id: m for m in res["messages"] if isinstance(m, ToolMessage)}
@@ -754,7 +754,7 @@ def test_hitl_replay_single_counts_denial_and_checkpoint_contains_no_secrets(
         # Before resume, denied_signatures must still be empty
         assert _get_failure_state(agent, cfg)["denied_signatures"] == []
 
-        res = agent.claude_code.invoke(Command(resume=["no"]), cfg)
+        agent.claude_code.invoke(Command(resume=["no"]), cfg)
         fs_after = _get_failure_state(agent, cfg)
         assert len(fs_after["denied_signatures"]) == 1
         assert raw_secret not in json.dumps(fs_after)

@@ -7,7 +7,12 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from tools.filesystem import MAX_GLOB_RESULTS, PathSecurityError, create_filesystem_tools, resolve_workspace_path
+from tools.filesystem import (
+    MAX_GLOB_RESULTS,
+    PathSecurityError,
+    create_filesystem_tools,
+    resolve_workspace_path,
+)
 
 
 def _tool_map(workdir: Path, **kwargs):
@@ -373,8 +378,9 @@ def test_search_exclusions_and_normalized_relative_paths(tmp_path: Path) -> None
 def test_coding_agent_registers_and_invokes_new_filesystem_tools(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import config as cfg_mod
     import langchain.chat_models as lcm
+
+    import config as cfg_mod
 
     workdir = tmp_path / "my_project"
     fake_cfg = cfg_mod.AppConfig(

@@ -8,9 +8,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-from langchain_core.runnables import RunnableConfig
-from langgraph.types import Command
+from langchain_core.messages import AIMessage, HumanMessage
 
 from agent.diagnostics import (
     MAX_DIAGNOSTIC_ERROR_CATEGORIES,
@@ -23,7 +21,7 @@ from agent.diagnostics import (
     format_process_status,
 )
 from agent.planning import create_task_plan, update_task_plan_step
-from agent.tracing import TraceEvent, make_trace_event
+from agent.tracing import make_trace_event
 
 
 def _setup_agent(
@@ -35,8 +33,9 @@ def _setup_agent(
     tavily_secret: str = "tvly-FakeDiagTavilySecret12345",
     aai_secret: str = "CUSTOM_AAI_DIAG_SECRET_999",
 ):
-    import config as cfg_mod
     import langchain.chat_models as lcm
+
+    import config as cfg_mod
 
     workdir = tmp_path / "my_project"
     fake_cfg = cfg_mod.AppConfig(

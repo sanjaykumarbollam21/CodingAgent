@@ -128,7 +128,7 @@ def _validate_int_bound(
     max_value: int,
 ) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"Error [invalid_arguments]: {name} must be an integer.")
+        raise TypeError(f"Error [invalid_arguments]: {name} must be an integer.")
     if value < min_value or value > max_value:
         raise ValueError(
             f"Error [invalid_arguments]: {name} must be between {min_value} and {max_value}."
@@ -139,7 +139,7 @@ def _validate_int_bound(
 def _validate_git_ref(raw_ref: Any) -> str:
     """Strictly validate a single Git ref or revision name without accepting options/ranges."""
     if not isinstance(raw_ref, str):
-        raise ValueError("Error [invalid_arguments]: ref must be a string.")
+        raise TypeError("Error [invalid_arguments]: ref must be a string.")
     cleaned = raw_ref.strip()
     if not cleaned:
         raise ValueError("Error [invalid_arguments]: ref must not be empty.")
@@ -162,7 +162,7 @@ def _validate_optional_file_path(
     if file_path is None:
         return None
     if not isinstance(file_path, str):
-        raise ValueError("Error [invalid_arguments]: file_path must be a string or None.")
+        raise TypeError("Error [invalid_arguments]: file_path must be a string or None.")
     if not file_path.strip():
         raise ValueError("Error [invalid_arguments]: file_path must not be empty.")
     resolved = resolve_workspace_path(resolved_workdir, file_path, allow_root=True)
@@ -685,7 +685,7 @@ def _inspect_and_neutralize_repo_filters(
 
     filter_names: set[str] = set()
     for _origin, key, _val in all_entries:
-        if not key[:7].casefold() == "filter.":
+        if key[:7].casefold() != "filter.":
             continue
         rest = key[7:]
         if "." not in rest:
@@ -1191,7 +1191,7 @@ def create_git_tools(
             return _safe_error(exc, "path_security")
         except TimeoutError as exc:
             return _safe_error(exc, "timeout")
-        except (ValueError, OSError) as exc:
+        except (TypeError, ValueError, OSError) as exc:
             return _safe_error(exc, "invalid_arguments" if isinstance(exc, ValueError) else "command_failed")
 
     @tool
@@ -1286,7 +1286,7 @@ def create_git_tools(
             return _safe_error(exc, "path_security")
         except TimeoutError as exc:
             return _safe_error(exc, "timeout")
-        except (ValueError, OSError) as exc:
+        except (TypeError, ValueError, OSError) as exc:
             return _safe_error(exc, "invalid_arguments" if isinstance(exc, ValueError) else "command_failed")
 
     @tool
@@ -1362,7 +1362,7 @@ def create_git_tools(
             return _safe_error(exc, "path_security")
         except TimeoutError as exc:
             return _safe_error(exc, "timeout")
-        except (ValueError, OSError) as exc:
+        except (TypeError, ValueError, OSError) as exc:
             return _safe_error(exc, "invalid_arguments" if isinstance(exc, ValueError) else "command_failed")
 
     return [git_status, git_diff, git_log]

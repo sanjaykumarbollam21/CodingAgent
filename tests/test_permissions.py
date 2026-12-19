@@ -28,8 +28,9 @@ def _setup_agent_with_mock_model(
     google_secret: str = "test-google-key",
     tavily_secret: str = "",
 ):
-    import config as cfg_mod
     import langchain.chat_models as lcm
+
+    import config as cfg_mod
 
     workdir = tmp_path / "my_project"
     fake_cfg = cfg_mod.AppConfig(

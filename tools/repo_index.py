@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import ast
 import os
-import re
 import sys
 import threading
 import time
@@ -374,7 +373,7 @@ def _validate_int_param(
     max_value: int,
 ) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"Error [invalid_arguments]: {name} must be an integer.")
+        raise TypeError(f"Error [invalid_arguments]: {name} must be an integer.")
     if value < min_value or value > max_value:
         raise ValueError(
             f"Error [invalid_arguments]: {name} must be between {min_value} and {max_value}."
@@ -612,8 +611,7 @@ def _extract_assign_names(targets: list[ast.expr]) -> list[str]:
             if node.id != "_":
                 names.append(node.id)
         elif isinstance(node, (ast.Tuple, ast.List)):
-            for elt in reversed(node.elts):
-                stack.append(elt)
+            stack.extend(reversed(node.elts))
         elif isinstance(node, ast.Starred):
             stack.append(node.value)
     return names
@@ -641,8 +639,7 @@ def _extract_target_names_recursive(target: ast.AST) -> list[str]:
         if isinstance(node, ast.Name):
             names.append(node.id)
         elif isinstance(node, (ast.Tuple, ast.List)):
-            for elt in reversed(node.elts):
-                stack.append(elt)
+            stack.extend(reversed(node.elts))
         elif isinstance(node, ast.Starred):
             stack.append(node.value)
     return names
@@ -1080,8 +1077,7 @@ def _extract_raw_file_ast(
                     )
                 )
             elif isinstance(t, (ast.Tuple, ast.List)):
-                for elt in reversed(t.elts):
-                    stack.append(elt)
+                stack.extend(reversed(t.elts))
             elif isinstance(t, ast.Starred):
                 stack.append(t.value)
             elif isinstance(t, ast.Subscript):
@@ -1188,11 +1184,7 @@ def _extract_raw_file_ast(
     def _iter_block_statements(stmt: ast.stmt) -> list[tuple[list[ast.stmt], bool]]:
         """Return child control-flow blocks under a non-definition compound statement."""
         blocks: list[tuple[list[ast.stmt], bool]] = []
-        if isinstance(stmt, ast.If):
-            blocks.append((stmt.body, True))
-            if stmt.orelse:
-                blocks.append((stmt.orelse, True))
-        elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+        if isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While)):
             blocks.append((stmt.body, True))
             if stmt.orelse:
                 blocks.append((stmt.orelse, True))
@@ -1650,9 +1642,7 @@ def _extract_raw_file_ast(
                             _collect_expr_refs(tgt.slice, cur_sid, "name_read")
             else:
                 # Extract expressions & targets from compound statements before entering child blocks
-                if isinstance(stmt, ast.If):
-                    _collect_expr_refs(stmt.test, cur_sid, "name_read")
-                elif isinstance(stmt, ast.While):
+                if isinstance(stmt, (ast.If, ast.While)):
                     _collect_expr_refs(stmt.test, cur_sid, "name_read")
                 elif isinstance(stmt, (ast.For, ast.AsyncFor)):
                     _collect_expr_refs(stmt.iter, cur_sid, "name_read")
@@ -1844,14 +1834,12 @@ def _compute_tarjan_cycles(
                     on_stack.add(w)
                     call_stack.append((w, 0))
                 elif w in on_stack:
-                    if indices[w] < lowlink[v]:
-                        lowlink[v] = indices[w]
+                    lowlink[v] = min(lowlink[v], indices[w])
             else:
                 call_stack.pop()
                 if call_stack:
                     parent = call_stack[-1][0]
-                    if lowlink[v] < lowlink[parent]:
-                        lowlink[parent] = lowlink[v]
+                    lowlink[parent] = min(lowlink[parent], lowlink[v])
 
                 if lowlink[v] == indices[v]:
                     comp: list[str] = []
@@ -2689,7 +2677,7 @@ def create_repo_intelligence_tools(
     def _resolve_symbol_query(full_snap: RepoIndexSnapshot, raw_symbol: str) -> SymbolRecord:
         """Resolve a symbol target to one canonical SymbolRecord or fail with explicit ambiguity."""
         if not isinstance(raw_symbol, str):
-            raise ValueError("Error [invalid_arguments]: symbol must be a string.")
+            raise TypeError("Error [invalid_arguments]: symbol must be a string.")
         cleaned = raw_symbol.strip()
         if not cleaned:
             raise ValueError("Error [invalid_arguments]: symbol must not be empty.")
@@ -3904,7 +3892,7 @@ def create_repo_intelligence_tools(
     ) -> str:
         """Resolve an import_graph target specified as workspace file path or dotted module name."""
         if not isinstance(raw_target, str):
-            raise ValueError("Error [invalid_arguments]: target must be a string or None.")
+            raise TypeError("Error [invalid_arguments]: target must be a string or None.")
         cleaned = raw_target.strip()
         if not cleaned:
             raise ValueError("Error [invalid_arguments]: target must not be empty.")
@@ -3976,7 +3964,7 @@ def create_repo_intelligence_tools(
             snap = _build_index(search_root)
         except PathSecurityError as exc:
             return _safe_error(exc, "path_security")
-        except (ValueError, OSError) as exc:
+        except (TypeError, ValueError, OSError) as exc:
             return _safe_error(exc, "invalid_arguments" if isinstance(exc, ValueError) else "internal_error")
 
         parse_errors = [m for m in snap.modules_by_path.values() if m.parse_error]
@@ -4150,7 +4138,7 @@ def create_repo_intelligence_tools(
                 include_symbols=False,
                 target_rel_path=target_rel,
             )
-        except (ValueError, OSError) as exc:
+        except (TypeError, ValueError, OSError) as exc:
             return _safe_error(exc, "invalid_arguments" if isinstance(exc, ValueError) else "internal_error")
 
         partial_notes = _partial_reasons(snap, include_edges=True)
@@ -4403,7 +4391,7 @@ def create_repo_intelligence_tools(
                 )
         except PathSecurityError as exc:
             return _safe_error(exc, "path_security")
-        except (ValueError, OSError) as exc:
+        except (TypeError, ValueError, OSError) as exc:
             return _safe_error(exc, "invalid_arguments" if isinstance(exc, ValueError) else "internal_error")
 
         partial_notes = _partial_reasons(snap, include_symbols=True)
@@ -4554,7 +4542,7 @@ def create_repo_intelligence_tools(
                 include_symbols=True,
                 target_rel_path=target_rel,
             )
-        except (ValueError, OSError) as exc:
+        except (TypeError, ValueError, OSError) as exc:
             return _safe_error(exc, "invalid_arguments" if isinstance(exc, ValueError) else "internal_error")
 
         scope_rel = _to_rel_posix(scope_target, resolved_workdir)
@@ -4678,7 +4666,7 @@ def create_repo_intelligence_tools(
             eff_max = _validate_int_param(
                 max_results, "max_results", min_value=1, max_value=DEFAULT_MAX_RESULTS
             )
-        except ValueError as exc:
+        except (TypeError, ValueError) as exc:
             return _safe_error(exc, "invalid_arguments")
 
         source_label = "explicit paths"

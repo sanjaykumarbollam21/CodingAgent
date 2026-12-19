@@ -177,9 +177,8 @@ def _walk_and_validate_ancestors(candidate: Path, resolved_workdir: Path, raw_pa
     current = resolved_workdir
     for part in rel.parts:
         current = current / part
-        if current.exists() or _is_reparse_link(current):
-            if _is_reparse_link(current):
-                _ensure_link_stays_inside_workdir(current, resolved_workdir, raw_path)
+        if _is_reparse_link(current):
+            _ensure_link_stays_inside_workdir(current, resolved_workdir, raw_path)
 
 
 def resolve_workspace_path(
@@ -485,11 +484,14 @@ def _assert_snapshot_matches(
         max_file_bytes=max_file_bytes,
         read_text=read_text,
     )
-    if expected.rel_path and current.rel_path:
-        if ntpath.normcase(current.rel_path) != ntpath.normcase(expected.rel_path):
-            raise StaleFileError(
-                f"Error: target path '{current.rel_path}' does not match expected '{expected.rel_path}'."
-            )
+    if (
+        expected.rel_path
+        and current.rel_path
+        and ntpath.normcase(current.rel_path) != ntpath.normcase(expected.rel_path)
+    ):
+        raise StaleFileError(
+            f"Error: target path '{current.rel_path}' does not match expected '{expected.rel_path}'."
+        )
 
     if current.status == "blocked":
         raise StaleFileError(current.error or f"Error: {raw_path} resolves outside the workspace.")

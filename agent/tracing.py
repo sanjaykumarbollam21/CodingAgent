@@ -5,16 +5,16 @@ import re
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from langchain_core.messages import BaseMessage
 from langgraph.errors import GraphRecursionError
 
 from agent.errors import (
+    VALID_ERROR_CATEGORIES,
     Recoverability,
     ToolErrorCategory,
-    VALID_ERROR_CATEGORIES,
     redact_and_bound_error_text,
 )
 from agent.recovery import compute_args_digest, compute_turn_anchor
@@ -111,7 +111,7 @@ class TraceValidationError(ValueError):
 def utc_timestamp_iso() -> str:
     """Return a millisecond-precision UTC ISO-8601 timestamp ending in Z."""
     return (
-        datetime.now(timezone.utc)
+        datetime.now(UTC)
         .isoformat(timespec="milliseconds")
         .replace("+00:00", "Z")
     )
@@ -158,9 +158,7 @@ def _sanitize_metrics(raw_metrics: Mapping[str, Any] | None) -> dict[str, int | 
         ks = str(k)
         if ks not in _ALLOWED_METRIC_KEYS:
             continue
-        if isinstance(v, bool):
-            cleaned[ks] = v
-        elif isinstance(v, int) and v >= 0:
+        if isinstance(v, bool) or isinstance(v, int) and v >= 0:
             cleaned[ks] = v
     return cleaned or None
 
@@ -750,10 +748,8 @@ def format_execution_trace(
     redact_fn: Callable[[str], str] | None = None,
 ) -> str:
     """Format trace events chronologically within deterministic event and character bounds."""
-    if max_events < 1:
-        max_events = 1
-    if max_chars < 1:
-        max_chars = 1
+    max_events = max(max_events, 1)
+    max_chars = max(max_chars, 1)
 
     normalized: list[TraceEvent] = []
     for entry in events:

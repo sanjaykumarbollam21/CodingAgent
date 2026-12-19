@@ -6,7 +6,6 @@ import json
 import math
 import os
 import subprocess
-import time
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 from unittest.mock import patch
@@ -838,11 +837,13 @@ def test_finding_e_model_and_deserialization_strictness() -> None:
         {"files_skipped": None},
         {"diagnostics_truncated": "false"},
         {"duration_seconds": True},
-        {"digest": "0000000000000000"},
     ):
         tampered = {**valid_dict, **bad_patch}
-        with pytest.raises(ValueError):
+        with pytest.raises(TypeError):
             VerificationCheckResult.from_dict(tampered)
+
+    with pytest.raises(ValueError):
+        VerificationCheckResult.from_dict({**valid_dict, "digest": "0000000000000000"})
 
     # Missing required fields raise ValueError (not KeyError)
     with pytest.raises(ValueError):
@@ -1108,11 +1109,11 @@ def test_runtime_verification_hitl_isolation_recovery_and_workspace_switch(
     import importlib
     from unittest.mock import MagicMock
 
+    import langchain.chat_models as lcm
     from langchain_core.messages import AIMessage, HumanMessage
     from langgraph.types import Command
 
     import config as cfg_mod
-    import langchain.chat_models as lcm
 
     ws1 = tmp_path / "ws1"
     ws2 = tmp_path / "ws2"
@@ -1258,12 +1259,12 @@ def test_finding_8c23_strict_tool_types_and_timeout_bounds(tmp_path: Path, monke
     import importlib
     from unittest.mock import MagicMock
 
+    import langchain.chat_models as lcm
     from langchain_core.messages import AIMessage, HumanMessage
     from langgraph.types import Command
     from pydantic import ValidationError
 
     import config as cfg_mod
-    import langchain.chat_models as lcm
 
     workdir = tmp_path / "ws"
     (workdir / "tests").mkdir(parents=True)
@@ -1390,6 +1391,7 @@ def test_run_pyright_and_ruff_success_diagnostics_and_check_only(
     tmp_path: Path, monkeypatch
 ) -> None:
     import json
+
     import tools.verification as tv
 
     (tmp_path / "app.py").write_text("x: int = 'bad'\n", encoding="utf-8")
@@ -1461,6 +1463,7 @@ def test_run_pyright_and_ruff_reject_cmd_bat_shims_and_handle_missing_executable
     import importlib.util
     import shutil
     import sys
+
     import tools.verification as tv
 
     (tmp_path / "mod.py").write_text("x = 1\n", encoding="utf-8")
@@ -1502,6 +1505,7 @@ def test_run_pyright_and_ruff_validation_security_timeouts_malformed_json_and_re
     tmp_path: Path, monkeypatch
 ) -> None:
     from pydantic import ValidationError
+
     import tools.verification as tv
 
     (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
@@ -1574,10 +1578,12 @@ def test_run_pyright_and_ruff_agent_non_hitl_recovery_and_execution_report(
     import importlib
     import json
     from unittest.mock import MagicMock
-    import config as cfg_mod
+
     import langchain.chat_models as lcm
+    from langchain_core.messages import AIMessage
+
+    import config as cfg_mod
     import tools.verification as tv
-    from langchain_core.messages import AIMessage, HumanMessage
 
     (tmp_path / "app.py").write_text("x: int = 'bad'\n", encoding="utf-8")
     fake_cfg = cfg_mod.AppConfig(

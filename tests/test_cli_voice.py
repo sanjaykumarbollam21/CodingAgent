@@ -22,8 +22,9 @@ def _setup_agent(
     tavily_secret: str = "",
     aai_secret: str = "FAKE_AAI_KEY_999",
 ):
-    import config as cfg_mod
     import langchain.chat_models as lcm
+
+    import config as cfg_mod
 
     workdir = tmp_path / "my_project"
     fake_cfg = cfg_mod.AppConfig(
@@ -448,8 +449,9 @@ def test_tts_starts_disabled_and_toggles_cleanly(tmp_path: Path, monkeypatch, ca
 def test_tts_runtime_exception_and_keyboard_interrupt_never_crash_cli(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
-    import voice.audio as va
     from rich.console import Console
+
+    import voice.audio as va
 
     # 1. Direct voice.audio.speak(): handles Exception and KeyboardInterrupt and stops engine
     stop_calls = {"n": 0}
@@ -541,6 +543,7 @@ def test_confirm_yes_no_renders_bracket_and_validates_inputs(
     tmp_path: Path, monkeypatch
 ) -> None:
     import io
+
     from rich.console import Console
 
     orig_cwd = Path.cwd()

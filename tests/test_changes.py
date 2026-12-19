@@ -7,7 +7,6 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 from langchain_core.messages import AIMessage, HumanMessage
-from langgraph.types import Command
 
 from agent.changes import (
     MAX_CHANGE_OUTPUT_CHARS,
@@ -32,8 +31,9 @@ def _snap(rel_path: str, status: str, sha: str = "", size: int = 0) -> FileSnaps
 
 
 def _setup_agent(tmp_path: Path, monkeypatch, side_effect, *, google_secret: str = "AIzaFakeChangesTestKey1234567890"):
-    import config as cfg_mod
     import langchain.chat_models as lcm
+
+    import config as cfg_mod
 
     workdir = tmp_path / "ws"
     workdir.mkdir(parents=True, exist_ok=True)
@@ -521,6 +521,7 @@ def test_rollback_preserves_crlf_lf_and_mixed_line_endings_and_sha256(
     tmp_path: Path, monkeypatch
 ) -> None:
     import hashlib
+
     from agent.changes import execute_rollback, sync_turn_change_state
 
     orig_cwd = Path.cwd()
@@ -579,6 +580,7 @@ def test_rollback_sha256_verification_failure_fails_closed(
     tmp_path: Path, monkeypatch
 ) -> None:
     import hashlib
+
     import agent.changes as changes_mod
     from agent.changes import FileChangeRecord, TurnChangeState, execute_rollback
     from tools.filesystem import capture_file_snapshot_and_text
@@ -652,6 +654,7 @@ def test_rollback_refuses_external_modification_between_validation_and_write(
     tmp_path: Path, monkeypatch
 ) -> None:
     import hashlib
+
     import agent.changes as changes_mod
     from agent.changes import FileChangeRecord, TurnChangeState, execute_rollback
     from tools.filesystem import capture_file_snapshot_and_text

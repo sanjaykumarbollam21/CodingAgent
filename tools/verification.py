@@ -222,7 +222,7 @@ def _sanitize_text(
 ) -> str:
     """Redact secrets, mask dotenv tokens and external paths, and bound length."""
     if not isinstance(text, str):
-        raise ValueError("text value must be a string.")
+        raise TypeError("text value must be a string.")
     resolved_workdir = workdir.resolve(strict=False) if workdir is not None else None
 
     cleaned = _strip_control_chars(text, preserve_newlines=preserve_newlines)
@@ -250,7 +250,7 @@ def _sanitize_diagnostic_path(
     if raw_path is None:
         return None
     if not isinstance(raw_path, str):
-        raise ValueError("file_path must be a string or None.")
+        raise TypeError("file_path must be a string or None.")
     cleaned = _strip_control_chars(raw_path, preserve_newlines=False).strip()
     if not cleaned:
         return None
@@ -294,7 +294,7 @@ def _validate_positive_int(value: Any, field_name: str) -> int | None:
 def _validate_nonnegative_float(value: Any, field_name: str) -> float:
     """Validate finite non-negative float duration values."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{field_name} must be a finite non-negative number.")
+        raise TypeError(f"{field_name} must be a finite non-negative number.")
     as_float = float(value)
     if not math.isfinite(as_float) or as_float < 0.0:
         raise ValueError(f"{field_name} must be finite and >= 0.0.")
@@ -319,14 +319,14 @@ def _require_dict_field(data: dict[str, Any], key: str) -> Any:
 def _require_strict_bool(value: Any, field_name: str) -> bool:
     """Validate a strict bool value without coercing strings or integers."""
     if not isinstance(value, bool):
-        raise ValueError(f"{field_name} must be a boolean.")
+        raise TypeError(f"{field_name} must be a boolean.")
     return value
 
 
 def _require_strict_int(value: Any, field_name: str) -> int:
     """Validate a strict int value without accepting booleans or strings."""
     if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"{field_name} must be an integer.")
+        raise TypeError(f"{field_name} must be an integer.")
     return value
 
 
@@ -410,7 +410,7 @@ class VerificationDiagnostic:
         if self.category not in DIAGNOSTIC_CATEGORIES:
             raise ValueError(f"Invalid diagnostic category: {self.category!r}")
         if not isinstance(self.message, str):
-            raise ValueError("Diagnostic message must be a string.")
+            raise TypeError("Diagnostic message must be a string.")
 
         norm_message = _sanitize_text(
             self.message,
@@ -479,10 +479,10 @@ class VerificationDiagnostic:
     def from_dict(cls, data: dict[str, Any]) -> VerificationDiagnostic:
         """Reconstruct and validate a VerificationDiagnostic from a mapping."""
         if not isinstance(data, dict):
-            raise ValueError("VerificationDiagnostic payload must be a dict.")
+            raise TypeError("VerificationDiagnostic payload must be a dict.")
         raw_fp = data.get("fingerprint", "")
         if not isinstance(raw_fp, str):
-            raise ValueError("Diagnostic fingerprint must be a string.")
+            raise TypeError("Diagnostic fingerprint must be a string.")
         return cls(
             category=_require_dict_field(data, "category"),
             message=_require_dict_field(data, "message"),
@@ -519,7 +519,7 @@ class VerificationCheckResult:
         if self.outcome not in CHECK_OUTCOMES:
             raise ValueError(f"Invalid check outcome: {self.outcome!r}")
         if not isinstance(self.command_label, str):
-            raise ValueError("command_label must be a string.")
+            raise TypeError("command_label must be a string.")
 
         norm_label = _sanitize_text(
             self.command_label,
@@ -537,11 +537,11 @@ class VerificationCheckResult:
         norm_duration = _validate_nonnegative_float(self.duration_seconds, "duration_seconds")
 
         if not isinstance(self.diagnostics, (tuple, list)):
-            raise ValueError("diagnostics must be a sequence of VerificationDiagnostic.")
+            raise TypeError("diagnostics must be a sequence of VerificationDiagnostic.")
         diag_list: list[VerificationDiagnostic] = []
         for item in self.diagnostics:
             if not isinstance(item, VerificationDiagnostic):
-                raise ValueError("Each diagnostic must be a VerificationDiagnostic instance.")
+                raise TypeError("Each diagnostic must be a VerificationDiagnostic instance.")
             diag_list.append(item)
 
         _require_strict_bool(self.diagnostics_truncated, "diagnostics_truncated")
@@ -562,11 +562,11 @@ class VerificationCheckResult:
             was_truncated = True
 
         if not isinstance(self.summary, str):
-            raise ValueError("summary must be a string.")
+            raise TypeError("summary must be a string.")
         if not isinstance(self.excerpt, str):
-            raise ValueError("excerpt must be a string.")
+            raise TypeError("excerpt must be a string.")
         if not isinstance(self.partial_reason, str):
-            raise ValueError("partial_reason must be a string.")
+            raise TypeError("partial_reason must be a string.")
 
         _require_strict_int(self.files_checked, "files_checked")
         if self.files_checked < 0:
@@ -659,10 +659,10 @@ class VerificationCheckResult:
     def from_dict(cls, data: dict[str, Any]) -> VerificationCheckResult:
         """Reconstruct and validate a VerificationCheckResult from a mapping."""
         if not isinstance(data, dict):
-            raise ValueError("VerificationCheckResult payload must be a dict.")
+            raise TypeError("VerificationCheckResult payload must be a dict.")
         raw_diags = data.get("diagnostics", ())
         if not isinstance(raw_diags, (list, tuple)):
-            raise ValueError("diagnostics must be a list or tuple.")
+            raise TypeError("diagnostics must be a list or tuple.")
         diags = tuple(VerificationDiagnostic.from_dict(item) for item in raw_diags)
 
         raw_truncated = data.get("diagnostics_truncated", False)
@@ -679,7 +679,7 @@ class VerificationCheckResult:
 
         raw_digest = data.get("digest", "")
         if not isinstance(raw_digest, str):
-            raise ValueError("digest must be a string.")
+            raise TypeError("digest must be a string.")
 
         return cls(
             kind=_require_dict_field(data, "kind"),
@@ -714,11 +714,11 @@ class VerificationSuiteResult:
         if self.status not in SUITE_STATUSES:
             raise ValueError(f"Invalid suite status: {self.status!r}")
         if not isinstance(self.checks, (tuple, list)):
-            raise ValueError("checks must be a sequence of VerificationCheckResult.")
+            raise TypeError("checks must be a sequence of VerificationCheckResult.")
         norm_checks: list[VerificationCheckResult] = []
         for item in self.checks:
             if not isinstance(item, VerificationCheckResult):
-                raise ValueError("Each check must be a VerificationCheckResult instance.")
+                raise TypeError("Each check must be a VerificationCheckResult instance.")
             norm_checks.append(item)
 
         _require_strict_bool(self.diagnostics_truncated, "diagnostics_truncated")
@@ -793,7 +793,7 @@ class VerificationSuiteResult:
                 )
 
         if not isinstance(self.summary, str):
-            raise ValueError("summary must be a string.")
+            raise TypeError("summary must be a string.")
         norm_summary = _sanitize_text(
             self.summary,
             max_chars=MAX_VERIFY_SUMMARY_CHARS,
@@ -838,10 +838,10 @@ class VerificationSuiteResult:
     def from_dict(cls, data: dict[str, Any]) -> VerificationSuiteResult:
         """Reconstruct and validate a VerificationSuiteResult from a mapping."""
         if not isinstance(data, dict):
-            raise ValueError("VerificationSuiteResult payload must be a dict.")
+            raise TypeError("VerificationSuiteResult payload must be a dict.")
         raw_checks = _require_dict_field(data, "checks")
         if not isinstance(raw_checks, (list, tuple)):
-            raise ValueError("checks must be a list or tuple.")
+            raise TypeError("checks must be a list or tuple.")
         checks = tuple(VerificationCheckResult.from_dict(item) for item in raw_checks)
 
         raw_truncated = data.get("diagnostics_truncated", False)
@@ -849,7 +849,7 @@ class VerificationSuiteResult:
 
         raw_digest = data.get("digest", "")
         if not isinstance(raw_digest, str):
-            raise ValueError("digest must be a string.")
+            raise TypeError("digest must be a string.")
 
         return cls(
             status=_require_dict_field(data, "status"),
@@ -1368,7 +1368,7 @@ def parse_pyright_json(
 
     try:
         parsed = json.loads(raw_json)
-    except Exception:
+    except (json.JSONDecodeError, TypeError, RecursionError):
         diag = _make_diagnostic(
             "infrastructure_failure",
             "Malformed or truncated Pyright JSON output.",
@@ -1580,7 +1580,7 @@ def parse_ruff_json(
 
     try:
         parsed = json.loads(raw_json)
-    except Exception:
+    except (json.JSONDecodeError, TypeError, RecursionError):
         diag = _make_diagnostic(
             "infrastructure_failure",
             "Malformed or truncated Ruff JSON output.",
@@ -2393,7 +2393,7 @@ def _validate_pytest_targets(
     seen: set[str] = set()
     for raw_entry in paths:
         if not isinstance(raw_entry, str):
-            raise ValueError("Error [invalid_arguments]: each test path must be a string.")
+            raise TypeError("Error [invalid_arguments]: each test path must be a string.")
         cleaned = raw_entry.strip()
         if not cleaned or "\x00" in cleaned or "\n" in cleaned or "\r" in cleaned:
             raise ValueError("Error [invalid_arguments]: test path must be non-empty single-line text.")
@@ -2447,7 +2447,7 @@ def _validate_pytest_keyword(keyword: str | None) -> str | None:
     if keyword is None:
         return None
     if not isinstance(keyword, str):
-        raise ValueError("Error [invalid_arguments]: keyword must be a string or None.")
+        raise TypeError("Error [invalid_arguments]: keyword must be a string or None.")
     cleaned = keyword.strip()
     if not cleaned:
         raise ValueError("Error [invalid_arguments]: keyword must not be empty when provided.")
@@ -2505,7 +2505,7 @@ def _validate_analyzer_paths(
     seen: set[str] = set()
     for raw_entry in paths:
         if not isinstance(raw_entry, str):
-            raise ValueError("Error [invalid_arguments]: each path must be a string.")
+            raise TypeError("Error [invalid_arguments]: each path must be a string.")
         cleaned = raw_entry.strip()
         if not cleaned or "\x00" in cleaned or "\n" in cleaned or "\r" in cleaned:
             raise ValueError("Error [invalid_arguments]: path must be non-empty single-line text.")
@@ -2547,7 +2547,7 @@ def _validate_ruff_select(select: list[str] | None) -> list[str]:
     seen: set[str] = set()
     for raw_code in select:
         if not isinstance(raw_code, str):
-            raise ValueError("Error [invalid_arguments]: each Ruff rule code must be a string.")
+            raise TypeError("Error [invalid_arguments]: each Ruff rule code must be a string.")
         cleaned = raw_code.strip()
         if not cleaned or not _RUFF_RULE_CODE_RE.match(cleaned):
             raise ValueError(
@@ -3068,12 +3068,12 @@ def create_verification_tools(
             return _safe_tool_error(exc, "path_security")
         except FileNotFoundError as exc:
             return _safe_tool_error(exc, "not_found")
-        except ValueError as exc:
+        except (TypeError, ValueError) as exc:
             msg = str(exc)
             if "Error [" in msg:
                 return _sanitize_text(msg, workdir=resolved_workdir, redact_fn=redact_fn, max_chars=eff_output_chars)
             return _safe_tool_error(exc, "invalid_arguments")
-        except Exception as exc:  # pragma: no cover - defensive boundary
+        except Exception as exc:  # noqa: BLE001 - pragma: no cover - defensive @tool boundary
             return _safe_tool_error(exc, "internal_error")
 
     def _format_subprocess_result(result: VerificationCheckResult) -> str:
@@ -3126,12 +3126,12 @@ def create_verification_tools(
             return _safe_tool_error(exc, "path_security")
         except FileNotFoundError as exc:
             return _safe_tool_error(exc, "not_found")
-        except ValueError as exc:
+        except (TypeError, ValueError) as exc:
             msg = str(exc)
             if "Error [" in msg:
                 return _sanitize_text(msg, workdir=resolved_workdir, redact_fn=redact_fn, max_chars=eff_output_chars)
             return _safe_tool_error(exc, "invalid_arguments")
-        except Exception as exc:  # pragma: no cover - defensive boundary
+        except Exception as exc:  # noqa: BLE001 - pragma: no cover - defensive @tool boundary
             return _safe_tool_error(exc, "internal_error")
 
     @tool("run_pyright")
@@ -3161,12 +3161,12 @@ def create_verification_tools(
             return _safe_tool_error(exc, "path_security")
         except FileNotFoundError as exc:
             return _safe_tool_error(exc, "not_found")
-        except ValueError as exc:
+        except (TypeError, ValueError) as exc:
             msg = str(exc)
             if "Error [" in msg:
                 return _sanitize_text(msg, workdir=resolved_workdir, redact_fn=redact_fn, max_chars=eff_output_chars)
             return _safe_tool_error(exc, "invalid_arguments")
-        except Exception as exc:  # pragma: no cover - defensive boundary
+        except Exception as exc:  # noqa: BLE001 - pragma: no cover - defensive @tool boundary
             return _safe_tool_error(exc, "internal_error")
 
     @tool("run_ruff")
@@ -3199,12 +3199,12 @@ def create_verification_tools(
             return _safe_tool_error(exc, "path_security")
         except FileNotFoundError as exc:
             return _safe_tool_error(exc, "not_found")
-        except ValueError as exc:
+        except (TypeError, ValueError) as exc:
             msg = str(exc)
             if "Error [" in msg:
                 return _sanitize_text(msg, workdir=resolved_workdir, redact_fn=redact_fn, max_chars=eff_output_chars)
             return _safe_tool_error(exc, "invalid_arguments")
-        except Exception as exc:  # pragma: no cover - defensive boundary
+        except Exception as exc:  # noqa: BLE001 - pragma: no cover - defensive @tool boundary
             return _safe_tool_error(exc, "internal_error")
 
     return [verify_syntax, run_pytest, run_pyright, run_ruff]
@@ -3213,15 +3213,12 @@ def create_verification_tools(
 __all__ = [
     "CHECK_KINDS",
     "CHECK_OUTCOMES",
-    "CheckKind",
-    "CheckOutcome",
     "DEFAULT_SYNTAX_SCAN_DEADLINE_SECONDS",
     "DIAGNOSTIC_CATEGORIES",
-    "DiagnosticCategory",
-    "MAX_DIAGNOSTIC_MESSAGE_CHARS",
-    "MAX_DIAGNOSTIC_PATH_CHARS",
     "MAX_DIAGNOSTICS_PER_CHECK",
     "MAX_DIAGNOSTICS_PER_SUITE",
+    "MAX_DIAGNOSTIC_MESSAGE_CHARS",
+    "MAX_DIAGNOSTIC_PATH_CHARS",
     "MAX_EXPLICIT_SYNTAX_PATHS",
     "MAX_PYTEST_KEYWORD_CHARS",
     "MAX_PYTEST_MAXFAIL",
@@ -3236,6 +3233,9 @@ __all__ = [
     "MAX_VERIFY_SUMMARY_CHARS",
     "PYTHON_SYNTAX_EXTENSIONS",
     "SUITE_STATUSES",
+    "CheckKind",
+    "CheckOutcome",
+    "DiagnosticCategory",
     "SuiteStatus",
     "VerificationCheckResult",
     "VerificationDiagnostic",

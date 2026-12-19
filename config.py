@@ -65,7 +65,7 @@ def validate_workspace_path(raw_workdir: str | Path) -> Path:
     elif isinstance(raw_workdir, str):
         raw_text = raw_workdir
     else:
-        raise ValueError("Workspace path must be a non-empty string or Path.")
+        raise TypeError("Workspace path must be a non-empty string or Path.")
 
     cleaned = raw_text.strip()
     if not cleaned:
@@ -125,7 +125,7 @@ def validate_workspace_path(raw_workdir: str | Path) -> Path:
 def validate_thread_id(raw_thread_id: Any) -> str:
     """Validate an explicit thread identifier without silently accepting blank or malformed IDs."""
     if not isinstance(raw_thread_id, str):
-        raise ValueError("Thread ID must be a non-empty string.")
+        raise TypeError("Thread ID must be a non-empty string.")
     if raw_thread_id != raw_thread_id.strip():
         cleaned = raw_thread_id.strip()
         if not cleaned:

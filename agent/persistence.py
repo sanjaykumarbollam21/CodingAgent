@@ -53,7 +53,7 @@ class WorkspaceScopedSqliteSaver(SqliteSaver):
         return thread_id if thread_id.startswith(self._prefix) else f"{self._prefix}{thread_id}"
 
     def _unscope_tid(self, thread_id: str) -> str:
-        return thread_id[len(self._prefix) :] if thread_id.startswith(self._prefix) else thread_id
+        return thread_id.removeprefix(self._prefix)
 
     def _validate_workspace_config(self, config: RunnableConfig | None) -> None:
         active_ws = self._active_workspace_fn() if self._active_workspace_fn is not None else ""
@@ -201,7 +201,7 @@ class WorkspaceScopedSqliteSaver(SqliteSaver):
         try:
             with self.lock:
                 self.conn.close()
-        except Exception:
+        except sqlite3.Error:
             pass
 
 
@@ -230,7 +230,7 @@ def create_sqlite_checkpointer(
         if conn is not None:
             try:
                 conn.close()
-            except Exception:
+            except sqlite3.Error:
                 pass
         if isinstance(exc, PersistenceError):
             raise

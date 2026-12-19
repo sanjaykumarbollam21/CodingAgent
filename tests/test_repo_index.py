@@ -1584,12 +1584,12 @@ def test_runtime_integration_registration_rebinding_workflow_recovery_and_hitl(
     from collections import Counter
     from unittest.mock import MagicMock
 
+    import langchain.chat_models as lcm
     import pytest
     from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
     from langgraph.types import Command
 
     import config as cfg_mod
-    import langchain.chat_models as lcm
     from agent.prompts import build_system_prompt
 
     ws_default = tmp_path / "default_ws"
@@ -1767,6 +1767,7 @@ def test_runtime_integration_registration_rebinding_workflow_recovery_and_hitl(
         )
         bounded_sr = next(t for t in bounded_tools if t.name == "symbol_references")
         from langgraph.prebuilt import ToolNode
+
         from agent.errors import build_tool_error_handler
 
         tight_node = ToolNode(
@@ -2385,6 +2386,7 @@ def test_parsed_cache_backward_mtime_refresh(tmp_path: Path, monkeypatch) -> Non
 def test_parsed_cache_concurrent_stale_vs_new_insertion_race(tmp_path: Path, monkeypatch) -> None:
     import threading
     from concurrent.futures import ThreadPoolExecutor
+
     import tools.repo_index as repo_index_mod
 
     ws = tmp_path / "race_ws"
@@ -2599,9 +2601,11 @@ def test_impact_analysis_deleted_module_never_confirmed_and_reports_unresolved(t
 
 
 def test_impact_analysis_git_status_dedup_rename_and_edge_cases(tmp_path: Path) -> None:
-    import pytest
     import shutil
     import subprocess
+
+    import pytest
+
     from tools.git import collect_workspace_git_changes
 
     if shutil.which("git") is None:

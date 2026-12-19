@@ -114,6 +114,10 @@ def test_validate_workspace_path_accepts_canonical_and_rejects_unsafe_paths(
     dotenv_dir = repo / ".env.local"
     dotenv_dir.mkdir()
 
+    for bad_type in (123, None):
+        with pytest.raises(TypeError):
+            validate_workspace_path(bad_type)  # type: ignore[arg-type]
+
     for bad in (
         "",
         "   ",
@@ -168,6 +172,10 @@ def test_validate_thread_id_and_generate_default_thread_id() -> None:
     for good in ("1", "feature-auth", "bug_42/part:1.0"):
         assert validate_thread_id(good) == good
 
+    for bad_type in (123, None):
+        with pytest.raises(TypeError):
+            validate_workspace_path(bad_type)  # type: ignore[arg-type]
+
     for bad in (
         "",
         "   ",
@@ -179,10 +187,13 @@ def test_validate_thread_id_and_generate_default_thread_id() -> None:
         "../escape",
         "[red]markup[/red]",
         "a" * 129,
-        123,
     ):
         with pytest.raises(ValueError):
             validate_thread_id(bad)
+
+    for bad_type in (123, None):
+        with pytest.raises(TypeError):
+            validate_thread_id(bad_type)
 
     t1 = generate_default_thread_id()
     t2 = generate_default_thread_id()

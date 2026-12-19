@@ -8,7 +8,7 @@ import sys
 import threading
 from collections.abc import Callable
 from pathlib import Path
-from typing import IO, Any, Union
+from typing import IO, Any
 
 from langchain.tools import tool
 
@@ -109,7 +109,7 @@ def _apply_redaction(
     return redact_fn(text) if redact_fn is not None else text
 
 
-def _normalize_commands(commands: Union[str, list[str]]) -> tuple[str, bool]:
+def _normalize_commands(commands: str | list[str]) -> tuple[str, bool]:
     """Normalize str or list[str] command input into a single command string."""
     if isinstance(commands, str):
         return commands.strip(), False
@@ -250,7 +250,7 @@ def _decode_stream(chunks: list[bytes], truncated: bool, max_output_bytes: int) 
 
 def run_terminal_command(
     workdir: Path,
-    commands: Union[str, list[str]],
+    commands: str | list[str],
     *,
     working_dir: str | None = None,
     timeout_seconds: int | None = None,
@@ -392,7 +392,7 @@ def create_terminal_tool(
 
     @tool("terminal")
     def terminal(
-        commands: Union[str, list[str]],
+        commands: str | list[str],
         working_dir: str | None = None,
         timeout_seconds: int | None = None,
     ) -> str:

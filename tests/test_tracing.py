@@ -4,13 +4,12 @@ import dataclasses
 import importlib
 import json
 import os
-import sys
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.types import Command
 
@@ -40,8 +39,9 @@ def _setup_agent(
     google_secret: str = "AIzaSyFakeTracingSecretKey1234567",
     tavily_secret: str = "tvly-FakeTracingTavilySecret12345",
 ):
-    import config as cfg_mod
     import langchain.chat_models as lcm
+
+    import config as cfg_mod
 
     workdir = tmp_path / "my_project"
     fake_cfg = cfg_mod.AppConfig(
@@ -551,8 +551,9 @@ def test_configured_secret_embedded_in_invalid_tool_name_is_redacted(
     orig_cwd = Path.cwd()
     try:
         custom_aai = "CUSTOM_CONFIGURED_UNPREFIXED_SECRET_777"
-        import config as cfg_mod
         import langchain.chat_models as lcm
+
+        import config as cfg_mod
 
         workdir = tmp_path / "my_project"
         fake_cfg = cfg_mod.AppConfig(
@@ -679,8 +680,9 @@ def test_trace_checkpoint_revalidation_redacts_secrets_dotenv_and_dedups(
         custom_aai = "AAI_TRACE_UNPREFIXED_SECRET_888"
         google_sec = "AIzaSyTraceCliSecretKey888888888"
         tavily_sec = "tvly-TraceCliTavilySecret88888"
-        import config as cfg_mod
         import langchain.chat_models as lcm
+
+        import config as cfg_mod
 
         workdir = tmp_path / "my_project"
         fake_cfg = cfg_mod.AppConfig(
@@ -789,7 +791,7 @@ def test_trace_cli_commands_scopes_hitl_precommit_error_and_clear_isolation(
 ) -> None:
     orig_cwd = Path.cwd()
     try:
-        agent, workdir, bound_model = _setup_agent(
+        agent, _workdir, bound_model = _setup_agent(
             tmp_path,
             monkeypatch,
             [

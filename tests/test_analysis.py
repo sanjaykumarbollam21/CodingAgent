@@ -9,7 +9,11 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
 
 from agent.prompts import build_system_prompt
-from tools.analysis import MAX_OUTLINE_CHARS, MAX_OVERVIEW_ENTRIES, create_analysis_tools
+from tools.analysis import (
+    MAX_OUTLINE_CHARS,
+    MAX_OVERVIEW_ENTRIES,
+    create_analysis_tools,
+)
 
 
 def _analysis_map(workdir: Path, **kwargs):
@@ -171,8 +175,9 @@ def test_analysis_tools_reject_traversal_and_external_symlinks(
 def test_prompt_builder_and_coding_agent_integration_preserve_hitl(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import config as cfg_mod
     import langchain.chat_models as lcm
+
+    import config as cfg_mod
 
     workdir = tmp_path / "my_project"
     workdir.mkdir()
