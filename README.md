@@ -21,18 +21,19 @@ START ─▶ llm ─▶ route ─┬─ (no tool calls) ────────
                                                                 └─ (denied) ───▶ llm
 ```
 
-1. **Part 1 — LLM & Workspace Tools (`WORKDIR = my_project`)**:
-   - `read_file`, `write_file` (`FileManagementToolkit`, rooted at `WORKDIR`)
-   - `glob_search`, `grep_search` (`FilesystemFileSearchMiddleware`, rooted at `WORKDIR`; leading `/` in returned paths is stripped before calling file tools)
-   - `edit_file` (exact single-match string replacement; verifies `p.is_relative_to(WORKDIR)`)
-   - `shell` / `terminal` (`ShellTool`, executed inside `WORKDIR`)
-   - `tavily_search` (optional `TavilySearch`, enabled when `TAVILY_API_KEY` or `tavilyAPI` is set)
-   - `save_memory` (appends user preferences and corrections to `my_project/MEMORY.md`)
+1. **Part 1 — LLM & Workspace Tools (`WORKDIR = my_project` by default)**:
+   - **Filesystem tools:** `read_file`, `write_file`, `edit_file`, `glob_search`, `grep_search` (workspace-scoped, blocks `.env`/`.env.*` and external symlinks/junctions)
+   - **Repository intelligence tools:** `project_overview`, `python_outline`, `repo_map`, `import_graph`, `symbol_search`, `symbol_references` (AST-based, non-executing)
+   - **Read-only Git tools:** `git_status`, `git_diff`, `git_log` (confined to `WORKDIR`)
+   - **Planning tools:** `create_plan`, `update_plan_step`, `get_plan`, `clear_plan` (in-thread planning state; does not modify workspace files)
+   - **Verification tools:** `verify_syntax` (static AST syntax check) and `run_pytest` (approval-gated structured pytest runner)
+   - **Terminal and web search tools:** `terminal` (executed inside `WORKDIR`; runs with current Windows user permissions, not an OS security sandbox) and `tavily_search` (optional `TavilySearch`, enabled when `TAVILY_API_KEY` or `tavilyAPI` is set)
+   - **Memory:** `save_memory` (appends user preferences and corrections to `MEMORY.md` in the active `WORKDIR` without an approval prompt)
 2. **Part 2 — Human-in-the-Loop, Persistence & Memory**:
-   - **Permission gating**: Risky tools (`write_file`, `edit_file`, `terminal`, `tavily_search`) pause at `human_review` using `langgraph.types.interrupt(...)` and resume via `Command(resume=answer)`:
-     1. **Yes** — approve this call once
-     2. **Yes, and don't ask again** — approve for the rest of the current process (`PERMISSION_STORE` is process-scoped and does not persist across restarts; `terminal`/`shell` approval is scoped to that exact command)
-     3. **No** — reject the tool call and return a denial `ToolMessage` to the LLM
+   - **Permission gating**: Risky tools (`write_file`, `edit_file`, `run_pytest`, `terminal`, `tavily_search`) pause at `human_review` using `langgraph.types.interrupt(...)` and resume via `Command(resume=answer)`:
+     1. **Yes (once)** — approve this call once
+     2. **Always (allow ...)** — applies to the exact normalized tool name and arguments, is scoped to the current thread, and exists only within the current process (`PERMISSION_STORE` does not survive application restarts)
+     3. **No (deny this action)** — reject the tool call and return a denial `ToolMessage` to the LLM
    - **SQLite Checkpoints, Isolation & Restart Recovery**: `WorkspaceScopedSqliteSaver` persists conversation history, `task_plan`, `change_state`, `failure_state`, and `trace_state` across restarts in `CONFIG.base_dir/.codingagent/checkpoints.db`, isolated by workspace and `--thread` ID. When resuming after a restart:
      - Restored pending approvals require explicit confirmation again (with pre-approval `FileSnapshot` checks).
      - Interrupted `tools` execution (such as `terminal` or `run_pytest`, which may have already had side effects) requires explicit user confirmation before resuming.
@@ -43,10 +44,12 @@ START ─▶ llm ─▶ route ─┬─ (no tool calls) ────────
    - `ask_permission()` renders a Rich `Panel` to collect `1`, `2`, or `3`.
 4. **Part 4 — Voice Dictation, Text-to-Speech & Multi-Language (`CodingAgent.py`)**:
    - **Language Selection (`/lang`)**: Switch at runtime between **English (`en`)**, **Telugu (`te` / తెలుగు)**, and **Hindi (`hi` / हिन्दी)** using `/lang` (interactive menu) or `/lang te` / `/lang hi` / `/lang en`. `system_prompt()` instructs the LLM to reply in the active language while preserving file paths, code, and commands.
-   - **Speech-to-Text (`/voice`)**: `record_voice()` captures mono 16 kHz microphone audio via `sounddevice` until `Enter` is pressed and writes `my_project/voice.wav` via `soundfile`. `speech_to_text()` transcribes it in the active language via AssemblyAI (`universal-2`) and submits the text as a normal task.
-   - **Text-to-Speech (`/tts`)**: When a task finishes, `speak()` reads the agent's final response out loud using `pyttsx3` (English) or `gTTS` + Windows MCI playback (Telugu and Hindi) — toggle on/off at runtime with `/tts`.
+   - **Speech-to-Text (`/voice`)**: `record_voice()` captures mono 16 kHz microphone audio via `sounddevice` until `Enter` is pressed and writes a temporary WAV file via `soundfile` (cleaned up automatically afterward). `speech_to_text()` transcribes it in the active language via AssemblyAI (`universal-2`) and submits the text as a normal task.
+   - **Text-to-Speech (`/tts`)**: Starts muted (disabled) by default. When enabled with `/tts`, `speak()` reads the agent's final response out loud using `pyttsx3` (English) or `gTTS` + Windows MCI playback (Telugu and Hindi).
 
 ## Setup
+
+**Prerequisites:** Windows PowerShell, Python 3.13+ (verified on Python 3.15.2), and Git (required for `git_status`, `git_diff`, and `git_log`).
 
 1. **Create and activate a virtual environment**:
 
@@ -63,7 +66,7 @@ START ─▶ llm ─▶ route ─┬─ (no tool calls) ────────
    pip install -r requirements-dev.txt
    ```
 
-3. **Configure `.env`** in the project root (ignored by Git):
+3. **Configure `.env`** in the project root (ignored by Git; see [`.env.example`](.env.example)):
 
    ```env
    GOOGLE_API_KEY=your_google_gemini_api_key
@@ -71,6 +74,12 @@ START ─▶ llm ─▶ route ─┬─ (no tool calls) ────────
    TAVILY_API_KEY=your_tavily_api_key
    # Optional: enables /voice speech-to-text transcription
    ASSEMBLYAI_API_KEY=your_assemblyai_api_key
+   ```
+
+4. **Run the automated test suite** (after installing `requirements-dev.txt`; no live LLM API calls required):
+
+   ```powershell
+   .\.venv\Scripts\python.exe -m pytest -v
    ```
 
 ## Usage
@@ -106,5 +115,5 @@ Available commands at `>`:
 - `/clear` — clear the active thread's chat history, approvals, traces, and plan
 - `/lang` — switch language (`en` English, `te` Telugu, `hi` Hindi; or e.g. `/lang te`)
 - `/voice` — record from microphone (press `Enter` to stop) and transcribe via AssemblyAI
-- `/tts` — toggle spoken responses on/off
+- `/tts` — toggle spoken responses on/off (starts muted by default)
 - `/exit` — quit the agent

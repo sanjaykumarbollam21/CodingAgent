@@ -1,4 +1,2 @@
 -r requirements.txt
 pytest>=9.2.0
-# Optional for persistent conversation checkpoints across restarts (evaluated in Phase 1; not mandatory yet):
-# langgraph-checkpoint-sqlite
