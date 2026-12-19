@@ -329,6 +329,7 @@ def capture_file_snapshot_and_text(
     *,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     read_text: bool = True,
+    normalize_newlines: bool = True,
 ) -> tuple[FileSnapshot, str | None]:
     """Safely capture a file snapshot (and optional UTF-8 text) from one opened descriptor."""
     resolved_workdir = workdir.resolve()
@@ -440,7 +441,8 @@ def capture_file_snapshot_and_text(
             error=f"Error: {raw_path} appears to be a binary file.",
         ), None
     try:
-        decoded_text = raw.decode("utf-8").replace("\r\n", "\n")
+        raw_text = raw.decode("utf-8")
+        decoded_text = raw_text.replace("\r\n", "\n") if normalize_newlines else raw_text
         decoded = decoded_text if read_text else None
     except UnicodeDecodeError:
         return FileSnapshot(

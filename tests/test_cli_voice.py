@@ -67,6 +67,7 @@ def test_slash_commands_help_status_lang_tts_unknown_and_exit(
                 "/help",
                 "/status",
                 "/tts",
+                "/tts",
                 "/lang te",
                 "/lang hi",
                 "/lang en",
@@ -84,6 +85,8 @@ def test_slash_commands_help_status_lang_tts_unknown_and_exit(
         # None of the slash commands or unknown commands invoked the LLM
         assert bound_model.invoke.call_count == 0
         assert "/help" in out and "/status" in out and "/clear" in out
+        assert "TTS: muted" in out
+        assert "Text-to-speech enabled." in out
         assert "Text-to-speech muted." in out
         assert "Language set to Telugu" in out
         assert "Language set to Hindi" in out
@@ -410,5 +413,166 @@ def test_ask_permission_interrupt_denies_safely(
             ]
         )
         assert decisions == ["no", "no"]
+    finally:
+        os.chdir(orig_cwd)
+
+
+def test_tts_starts_disabled_and_toggles_cleanly(tmp_path: Path, monkeypatch, capsys) -> None:
+    orig_cwd = Path.cwd()
+    try:
+        agent, _wd, _ = _setup_agent(
+            tmp_path,
+            monkeypatch,
+            [
+                AIMessage(content="First silent reply."),
+                AIMessage(content="Second spoken reply."),
+                AIMessage(content="Third silent reply."),
+            ],
+        )
+        spoken: list[tuple[str, str]] = []
+        monkeypatch.setattr(agent, "speak", lambda text, lang="en": spoken.append((text, lang)))
+
+        inputs = iter(["turn 1", "/tts", "turn 2", "/tts", "turn 3", "/exit"])
+        monkeypatch.setattr(agent.console, "input", lambda *_a, **_kw: next(inputs))
+
+        agent.chat(thread_id="tts-toggle")
+        out = capsys.readouterr().out
+
+        assert spoken == [("Second spoken reply.", "en")]
+        assert "Text-to-speech enabled." in out
+        assert "Text-to-speech muted." in out
+    finally:
+        os.chdir(orig_cwd)
+
+
+def test_tts_runtime_exception_and_keyboard_interrupt_never_crash_cli(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    import voice.audio as va
+    from rich.console import Console
+
+    # 1. Direct voice.audio.speak(): handles Exception and KeyboardInterrupt and stops engine
+    stop_calls = {"n": 0}
+
+    class FakeEngine:
+        def say(self, _text: str) -> None:
+            pass
+
+        def runAndWait(self) -> None:
+            raise KeyboardInterrupt
+
+        def stop(self) -> None:
+            stop_calls["n"] += 1
+
+    buf_console = Console(record=True)
+    monkeypatch.setattr(va.pyttsx3, "init", lambda: FakeEngine())
+    va.speak("hello world", "en", console=buf_console)
+    assert stop_calls["n"] == 1
+    assert "Speech playback interrupted." in buf_console.export_text()
+
+    buf_console2 = Console(record=True)
+    monkeypatch.setattr(
+        va.pyttsx3,
+        "init",
+        lambda: (_ for _ in ()).throw(RuntimeError("audio failure secret_tok")),
+    )
+    va.speak(
+        "hello world",
+        "en",
+        console=buf_console2,
+        redact_fn=lambda s: s.replace("secret_tok", "[REDACTED]"),
+    )
+    err_text = buf_console2.export_text()
+    assert "TTS unavailable:" in err_text
+    assert "secret_tok" not in err_text
+    assert "[REDACTED]" in err_text
+
+    # 2. CLI chat loop survives both RuntimeError and KeyboardInterrupt from speak()
+    orig_cwd = Path.cwd()
+    try:
+        agent, _wd, _ = _setup_agent(
+            tmp_path,
+            monkeypatch,
+            [
+                AIMessage(content="Reply 1"),
+                AIMessage(content="Reply 2"),
+                AIMessage(content="Reply 3"),
+            ],
+            google_secret="SUPER_SECRET_TTS_KEY",
+        )
+        calls = {"n": 0}
+
+        def flaky_speak(_text: str, _lang: str = "en") -> None:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("boom SUPER_SECRET_TTS_KEY")
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(agent, "speak", flaky_speak)
+        inputs = iter(["/tts", "q1", "q2", "/tts", "q3", "/exit"])
+        monkeypatch.setattr(agent.console, "input", lambda *_a, **_kw: next(inputs))
+
+        agent.chat(thread_id="tts-resilience")
+        out = capsys.readouterr().out
+
+        assert calls["n"] == 2
+        assert "TTS unavailable:" in out
+        assert "SUPER_SECRET_TTS_KEY" not in out
+        assert "Speech playback interrupted." in out
+        assert "Reply 3" in out
+        assert "Goodbye!" in out
+    finally:
+        os.chdir(orig_cwd)
+
+
+def test_system_prompt_encourages_concise_non_repetitive_responses(tmp_path: Path) -> None:
+    from agent.prompts import build_system_prompt
+
+    content = str(build_system_prompt(tmp_path).content)
+    assert "RESPONSE STYLE:" in content
+    assert "concise and direct" in content
+    assert "explicitly requested" in content
+    assert "Do not narrate obvious tool operations" in content
+    assert "Do not repeat the same explanation before and after tool execution" in content
+    assert "one final answer" in content
+
+
+def test_confirm_yes_no_renders_bracket_and_validates_inputs(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import io
+    from rich.console import Console
+
+    orig_cwd = Path.cwd()
+    try:
+        agent, _, _ = _setup_agent(tmp_path, monkeypatch, [AIMessage(content="ok")])
+        buf = io.StringIO()
+        test_console = Console(file=buf, force_terminal=False, color_system=None)
+        monkeypatch.setattr(agent, "console", test_console)
+
+        # 1) Invalid input re-prompts, then 'y' confirms; rendered prompt shows '[y/N]'
+        inputs = iter(["maybe", "y"])
+        monkeypatch.setattr("builtins.input", lambda *_a, **_kw: next(inputs))
+        assert agent._confirm_yes_no("Proceed with rollback?") is True
+        rendered = buf.getvalue()
+        assert "Proceed with rollback? [y/N]:" in rendered
+        assert "Invalid choice. Please enter y or n (default: N)." in rendered
+
+        # 2) 'yes' confirms; empty Enter, 'n', 'no', and KeyboardInterrupt default to False
+        buf.truncate(0)
+        buf.seek(0)
+        monkeypatch.setattr("builtins.input", lambda *_a, **_kw: "YES")
+        assert agent._confirm_yes_no("Resume pending tool execution?") is True
+        assert "Resume pending tool execution? [y/N]:" in buf.getvalue()
+
+        for val in ("", "n", "NO"):
+            monkeypatch.setattr("builtins.input", lambda *_a, v=val, **_kw: v)
+            assert agent._confirm_yes_no("Proceed with rollback?") is False
+
+        def _raise_ki(*_a, **_kw):
+            raise KeyboardInterrupt()
+
+        monkeypatch.setattr("builtins.input", _raise_ki)
+        assert agent._confirm_yes_no("Proceed with rollback?") is False
     finally:
         os.chdir(orig_cwd)

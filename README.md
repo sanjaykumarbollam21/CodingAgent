@@ -4,15 +4,15 @@ An interactive AI coding agent built with **LangGraph**, **LangChain**, and **Go
 
 ## Repository Structure
 
-- [`CodingAgent.py`](CodingAgent.py) — **Complete standalone CLI agent** with Rich UI, workspace-scoped tools, HITL permissions, persistent memory, multi-language support (`English`, `Telugu`, `Hindi` via `/lang`), local voice dictation (`/voice` via `sounddevice` + `soundfile` + AssemblyAI), and spoken final responses (`pyttsx3` for English, `gTTS` for Telugu/Hindi, with `/tts` toggle).
+- [`CodingAgent.py`](CodingAgent.py) — **Complete standalone CLI agent** with Rich UI, workspace-scoped tools, HITL permissions, SQLite checkpoint persistence and resumption, persistent memory, multi-language support (`English`, `Telugu`, `Hindi` via `/lang`), local voice dictation (`/voice` via `sounddevice` + `soundfile` + AssemblyAI), and spoken final responses (`pyttsx3` for English, `gTTS` for Telugu/Hindi, with `/tts` toggle).
 - [`requirements.txt`](requirements.txt) — Python dependencies for the CLI agent, voice dictation, and TTS.
-- `my_project/` — Sandboxed agent workspace (`WORKDIR`, gitignored and auto-seeded locally by `CodingAgent.py` with `hello.py`, an intentionally buggy `add.py` (`a - b`) for debugging demos, `utils/calculator.py`, and `CLAUDE.md`).
+- `my_project/` — Workspace-scoped agent workspace (`WORKDIR`, gitignored and auto-seeded locally by `CodingAgent.py` with `hello.py`, an intentionally buggy `add.py` (`a - b`) for debugging demos, `utils/calculator.py`, and `CLAUDE.md`).
 - [`.vscode/settings.json`](.vscode/settings.json) — Configures VS Code to load `.env` and use `.venv\Scripts\python.exe`.
-- [`.gitignore`](.gitignore) — Excludes `.env`, `.env.*`, `.vscode/`, `__pycache__/`, `*.pyc`, `*.wav`, `.ipynb_checkpoints/`, and `my_project/`.
+- [`.gitignore`](.gitignore) — Excludes `.env`, `.env.*`, `.codingagent/`, `.vscode/`, `__pycache__/`, `*.pyc`, `*.wav`, `.ipynb_checkpoints/`, and `my_project/`.
 
 ## Architecture & Workflow
 
-The agent runs as a **LangGraph `StateGraph`** backed by **`InMemorySaver`** (`thread_id="1"`):
+The agent runs as a **LangGraph `StateGraph`** backed by **`WorkspaceScopedSqliteSaver`** (`langgraph-checkpoint-sqlite`) stored at `CONFIG.base_dir/.codingagent/checkpoints.db` (outside target workspaces):
 
 ```text
 START ─▶ llm ─▶ route ─┬─ (no tool calls) ──────────────▶ END
@@ -28,12 +28,16 @@ START ─▶ llm ─▶ route ─┬─ (no tool calls) ────────
    - `shell` / `terminal` (`ShellTool`, executed inside `WORKDIR`)
    - `tavily_search` (optional `TavilySearch`, enabled when `TAVILY_API_KEY` or `tavilyAPI` is set)
    - `save_memory` (appends user preferences and corrections to `my_project/MEMORY.md`)
-2. **Part 2 — Human-in-the-Loop & Memory**:
+2. **Part 2 — Human-in-the-Loop, Persistence & Memory**:
    - **Permission gating**: Risky tools (`write_file`, `edit_file`, `terminal`, `tavily_search`) pause at `human_review` using `langgraph.types.interrupt(...)` and resume via `Command(resume=answer)`:
      1. **Yes** — approve this call once
-     2. **Yes, and don't ask again** — approve for the rest of the session (`terminal`/`shell` approval is scoped to that exact command)
+     2. **Yes, and don't ask again** — approve for the rest of the current process (`PERMISSION_STORE` is process-scoped and does not persist across restarts; `terminal`/`shell` approval is scoped to that exact command)
      3. **No** — reject the tool call and return a denial `ToolMessage` to the LLM
-   - **Conversation & Cross-Session Memory**: `InMemorySaver` preserves conversation state per `thread_id`, while `system_prompt()` re-reads `my_project/CLAUDE.md` (project rules) and `my_project/MEMORY.md` (agent notes) before every LLM call.
+   - **SQLite Checkpoints, Isolation & Restart Recovery**: `WorkspaceScopedSqliteSaver` persists conversation history, `task_plan`, `change_state`, `failure_state`, and `trace_state` across restarts in `CONFIG.base_dir/.codingagent/checkpoints.db`, isolated by workspace and `--thread` ID. When resuming after a restart:
+     - Restored pending approvals require explicit confirmation again (with pre-approval `FileSnapshot` checks).
+     - Interrupted `tools` execution (such as `terminal` or `run_pytest`, which may have already had side effects) requires explicit user confirmation before resuming.
+     - Process-scoped `"Always"` approvals (`PERMISSION_STORE`) and uncaught runtime error traces (`RUNTIME_TRACE_STORE`) do not persist across restarts.
+   - **Checkpoints vs. `CLAUDE.md` / `MEMORY.md`**: SQLite checkpoints (`CONFIG.base_dir/.codingagent/checkpoints.db`) store per-workspace, per-thread conversation and task-resumption state across restarts, whereas `CLAUDE.md` (project rules) and `MEMORY.md` (agent notes) are Markdown files inside the active workspace re-read before every LLM call as context data only.
 3. **Part 3 — Rich Terminal UI**:
    - `show_messages()` streams AI text (`⚪`), tool invocations (`🟢`), and the first line of each tool output.
    - `ask_permission()` renders a Rich `Panel` to collect `1`, `2`, or `3`.
@@ -55,6 +59,8 @@ START ─▶ llm ─▶ route ─┬─ (no tool calls) ────────
 
    ```powershell
    pip install -r requirements.txt
+   # Optional for running the automated pytest test suite (also includes requirements.txt):
+   pip install -r requirements-dev.txt
    ```
 
 3. **Configure `.env`** in the project root (ignored by Git):
@@ -77,7 +83,7 @@ Run [CodingAgent.py](CodingAgent.py) in a local VS Code or PowerShell terminal (
 
 Optional CLI flags:
 - `--workdir PATH` — run scoped strictly to an existing project directory (does not create starter files; defaults to `./my_project`)
-- `--thread ID` — use or resume a specific conversation thread ID within the current session (defaults to a generated safe session ID)
+- `--thread ID` — use or resume a persisted conversation thread ID for the selected workspace (defaults to a generated safe session ID)
 - `--help` — show CLI options and exit
 
 Examples:
@@ -89,6 +95,15 @@ Examples:
 
 Available commands at `>`:
 - Type any coding task directly
+- `/help` — show available commands
+- `/plan` — show the active task plan for the current thread
+- `/changes` — show files created or modified by the agent during the current turn
+- `/rollback [file_path]` — preview and request explicit confirmation before reverting a supported tracked file change (`write_file`/`edit_file`; refuses if externally modified)
+- `/report` — show a concise execution report for the current turn
+- `/status` — show model, workspace, thread ID, language, TTS, and feature modes
+- `/diagnostics` — show process, thread, and current-turn failure/trace diagnostics
+- `/trace` / `/trace all` — show bounded execution trace events for the current turn or retained thread history
+- `/clear` — clear the active thread's chat history, approvals, traces, and plan
 - `/lang` — switch language (`en` English, `te` Telugu, `hi` Hindi; or e.g. `/lang te`)
 - `/voice` — record from microphone (press `Enter` to stop) and transcribe via AssemblyAI
 - `/tts` — toggle spoken responses on/off

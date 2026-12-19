@@ -544,7 +544,10 @@ def test_workspace_scoped_saver_permission_and_trace_stores_partition_same_threa
     cfg_a = agent.build_run_config(thread_id="same-thread")
     res_a = agent.claude_code.invoke({"messages": [HumanMessage(content="turn a")]}, cfg_a)
     assert len(res_a["messages"]) == 2
-    assert any(k.startswith(f"{ws_a_id}:same-thread") for k in agent.checkpointer.storage.keys())
+    assert any(
+        row[0].startswith(f"{ws_a_id}:same-thread")
+        for row in agent.checkpointer.conn.execute("SELECT DISTINCT thread_id FROM checkpoints")
+    )
 
     # Switching to repo_b keeps same thread_id cleanly isolated under ws_b_id.
     agent.configure_workspace(repo_b)
@@ -555,7 +558,10 @@ def test_workspace_scoped_saver_permission_and_trace_stores_partition_same_threa
     assert agent.get_thread_trace(cfg_b) == []
     res_b = agent.claude_code.invoke({"messages": [HumanMessage(content="turn b")]}, cfg_b)
     assert len(res_b["messages"]) == 2
-    assert any(k.startswith(f"{ws_b_id}:same-thread") for k in agent.checkpointer.storage.keys())
+    assert any(
+        row[0].startswith(f"{ws_b_id}:same-thread")
+        for row in agent.checkpointer.conn.execute("SELECT DISTINCT thread_id FROM checkpoints")
+    )
 
     # 2. Verify ThreadPermissionStore and ThreadRuntimeTraceStore isolate identical thread IDs
     # across workspaces WITHOUT relying on full-store clear().

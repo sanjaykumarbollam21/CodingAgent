@@ -1,4 +1,5 @@
 import argparse
+import atexit
 import os
 import re
 import sys
@@ -42,6 +43,16 @@ from agent.diagnostics import (
     format_agent_diagnostics,
     format_process_status,
 )
+from agent.changes import (
+    TurnChangeState,
+    UNTRACKED_SIDE_EFFECT_TOOLS,
+    execute_rollback,
+    format_turn_changes,
+    prepare_rollback,
+    record_file_change,
+    record_untracked_execution,
+    sync_turn_change_state,
+)
 from agent.errors import (
     ClassifiedToolError,
     ToolCallValidationResult,
@@ -62,12 +73,20 @@ from agent.permissions import (
     parse_resume_decisions,
     permission_key,
 )
+from agent.persistence import (
+    PersistenceError,
+    WorkspaceIsolationError,
+    create_sqlite_checkpointer,
+    default_checkpoint_db_path,
+)
 from agent.planning import (
     PLANNING_TOOL_NAMES,
     create_planning_tools,
     format_task_plan,
+    parse_task_plan,
 )
 from agent.prompts import build_system_prompt
+from agent.reports import build_execution_report, format_execution_report
 from agent.recovery import (
     BatchStepOutcome,
     MAX_INVALID_TOOL_CALL_REPAIRS,
@@ -180,10 +199,6 @@ def needs_asking(
     )
 
 
-class WorkspaceIsolationError(RuntimeError):
-    """Raised when a stale graph or cross-workspace config targets a different workspace."""
-
-
 def _assert_active_workspace_config(config: RunnableConfig | None) -> None:
     """Fail closed if a config carries a workspace_id different from active WORKSPACE_ID."""
     cfg_ws = get_workspace_id(config)
@@ -243,6 +258,7 @@ class AgentState(MessagesState):
     expected_file_states: NotRequired[dict[str, dict[str, Any]]]
     failure_state: NotRequired[dict[str, Any]]
     trace_state: NotRequired[dict[str, Any]]
+    change_state: NotRequired[dict[str, Any]]
 
 
 def llm(state: AgentState, config: RunnableConfig | None = None):
@@ -428,6 +444,7 @@ def tools(state: AgentState, config: RunnableConfig):
     last_msg = state["messages"][-1]
     fs = sync_turn_failure_state(state.get("failure_state"), state["messages"])
     ts = sync_turn_trace_state(state.get("trace_state"), state["messages"])
+    cs = sync_turn_change_state(state.get("change_state"), state["messages"])
     thread_id = get_thread_id(config)
     if not isinstance(last_msg, AIMessage):
         return {
@@ -437,6 +454,7 @@ def tools(state: AgentState, config: RunnableConfig):
             "expected_file_states": {},
             "failure_state": fs.to_dict(),
             "trace_state": ts.to_dict(),
+            "change_state": cs.to_dict(),
         }
 
     all_usable, validations, valid_calls = _validate_batch_calls(last_msg.tool_calls)
@@ -449,6 +467,7 @@ def tools(state: AgentState, config: RunnableConfig):
             "expected_file_states": {},
             "failure_state": fs.to_dict(),
             "trace_state": ts.to_dict(),
+            "change_state": cs.to_dict(),
         }
 
     ai_idx = len(state["messages"]) - 1
@@ -759,6 +778,9 @@ def tools(state: AgentState, config: RunnableConfig):
         single_ai = AIMessage(content=last_msg.content, tool_calls=[call])
         step_messages: dict[str, ToolMessage] = {}
         step_updates: dict[str, Any] = {}
+        pre_snapshot: FileSnapshot | None = None
+        pre_content: str | None = None
+        raw_fp = ""
         t_tool_start = time.perf_counter()
         try:
             if name in FILESYSTEM_MUTATION_TOOLS:
@@ -802,8 +824,17 @@ def tools(state: AgentState, config: RunnableConfig):
                             )
                         )
                         continue
+                    if snapshot.status == "existing":
+                        cur_snap, cur_text = capture_file_snapshot_and_text(
+                            WORKDIR, raw_fp, read_text=True, normalize_newlines=False
+                        )
+                        if cur_snap.status == "existing" and cur_snap.sha256 == snapshot.sha256:
+                            pre_content = cur_text
                 else:
-                    snapshot, _ = capture_file_snapshot_and_text(WORKDIR, raw_fp, read_text=False)
+                    snapshot, pre_content = capture_file_snapshot_and_text(
+                        WORKDIR, raw_fp, read_text=True, normalize_newlines=False
+                    )
+                pre_snapshot = snapshot
                 with bind_expected_file_snapshot(snapshot):
                     exec_result = TOOL_NODE.invoke({**working_state, "messages": [single_ai]}, config)
             else:
@@ -900,6 +931,19 @@ def tools(state: AgentState, config: RunnableConfig):
             executed_by_id[cid] = norm_msg
             fs = record_execution_outcome(fs, name, call_args, classified_err)
             if classified_err is None:
+                if name in FILESYSTEM_MUTATION_TOOLS and pre_snapshot is not None:
+                    after_snapshot, _ = capture_file_snapshot_and_text(WORKDIR, raw_fp, read_text=False)
+                    cs = record_file_change(
+                        cs,
+                        rel_path=after_snapshot.rel_path or pre_snapshot.rel_path or raw_fp,
+                        tool_name=name,
+                        before_snapshot=pre_snapshot,
+                        after_snapshot=after_snapshot,
+                        before_content=pre_content,
+                        redact_fn=_redact_secret_text,
+                    )
+                elif name in UNTRACKED_SIDE_EFFECT_TOOLS:
+                    cs = record_untracked_execution(cs, name)
                 ts = ts.append_event(
                     idempotency_key=f"{ts.turn_anchor}:tool:{ai_idx}:{cid}:exec",
                     thread_id=thread_id,
@@ -997,6 +1041,7 @@ def tools(state: AgentState, config: RunnableConfig):
         "expected_file_states": {},
         "failure_state": fs.to_dict(),
         "trace_state": ts.to_dict(),
+        "change_state": cs.to_dict(),
         **state_updates,
     }
 
@@ -1687,7 +1732,15 @@ def configure_runtime(
     PERMISSION_STORE.clear_workspace(WORKSPACE_ID)
     RUNTIME_TRACE_STORE.set_active_workspace(WORKSPACE_ID)
     RUNTIME_TRACE_STORE.clear_workspace(WORKSPACE_ID)
-    checkpointer = WorkspaceScopedSaver(WORKSPACE_ID)
+    close_fn = getattr(checkpointer, "close", None)
+    if callable(close_fn):
+        close_fn()
+    db_path = default_checkpoint_db_path(CONFIG.base_dir)
+    checkpointer = create_sqlite_checkpointer(
+        db_path=db_path,
+        workspace_id=WORKSPACE_ID,
+        active_workspace_fn=lambda: WORKSPACE_ID,
+    )
     compiled = builder.compile(checkpointer=checkpointer)
     claude_code = WorkspaceBoundGraph(
         workspace_id=WORKSPACE_ID,
@@ -1695,6 +1748,15 @@ def configure_runtime(
         graph=compiled,
     )
     return WORKDIR
+
+
+def _close_active_checkpointer() -> None:
+    close_fn = getattr(checkpointer, "close", None)
+    if callable(close_fn):
+        close_fn()
+
+
+atexit.register(_close_active_checkpointer)
 
 
 def configure_workspace(
@@ -1781,6 +1843,22 @@ def _format_call_details(call: dict[str, Any]) -> str:
     else:
         lines.append(f"  {escape(_redact_secret_text(str(args)))}")
     return "\n".join(lines)
+
+
+def _confirm_yes_no(prompt: str) -> bool:
+    """Prompt for a visible [y/N] confirmation, defaulting safely to False."""
+    rendered = f"{escape(prompt)} \\[y/N]: "
+    while True:
+        try:
+            choice = console.input(rendered).strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            console.print()
+            return False
+        if choice in {"y", "yes"}:
+            return True
+        if choice in {"", "n", "no"}:
+            return False
+        console.print("[yellow]Invalid choice. Please enter y or n (default: N).[/]")
 
 
 def ask_permission(calls: list[dict[str, Any]]) -> list[str]:
@@ -1895,6 +1973,8 @@ def format_runtime_error(exc: Exception) -> str:
     redacted = _redact_secret_text(str(exc)).strip()
     lowered = f"{type(exc).__name__} {redacted}".lower()
 
+    if isinstance(exc, PersistenceError):
+        return f"Persistence error: {redacted or 'checkpoint database operation failed.'}"
     if isinstance(exc, GraphRecursionError) or "recursion limit" in lowered:
         return (
             "Reached the maximum reasoning/tool-call recursion limit before finishing. "
@@ -1925,6 +2005,9 @@ def show_help() -> None:
         Panel(
             "[bold]/help[/]            Show this command list\n"
             "[bold]/plan[/]            Show the active task plan for the current thread\n"
+            "[bold]/changes[/]         Show files changed by the agent in the current turn\n"
+            "[bold]/rollback \\[path][/] Show changed files or safely roll back a file\n"
+            "[bold]/report[/]          Show current-turn execution report\n"
             "[bold]/status[/]          Show current model, workspace, thread, language, and modes\n"
             "[bold]/diagnostics[/]     Show process, thread, and current-turn diagnostics\n"
             "[bold]/trace \\[all][/]     Show current-turn trace (or retained thread history with 'all')\n"
@@ -1946,7 +2029,7 @@ def get_thread_plan(config: RunnableConfig) -> dict[str, Any] | None:
         if isinstance(snapshot.values, Mapping):
             plan = snapshot.values.get("task_plan")
             return dict(plan) if isinstance(plan, Mapping) else None
-    except WorkspaceIsolationError:
+    except (WorkspaceIsolationError, PersistenceError):
         raise
     except Exception:
         pass
@@ -1955,7 +2038,7 @@ def get_thread_plan(config: RunnableConfig) -> dict[str, Any] | None:
         if tup and isinstance(tup.checkpoint, dict):
             plan = tup.checkpoint.get("channel_values", {}).get("task_plan")
             return dict(plan) if isinstance(plan, Mapping) else None
-    except WorkspaceIsolationError:
+    except (WorkspaceIsolationError, PersistenceError):
         raise
     except Exception:
         pass
@@ -1964,8 +2047,155 @@ def get_thread_plan(config: RunnableConfig) -> dict[str, Any] | None:
 
 def show_plan(config: RunnableConfig) -> None:
     """Display the active thread's task plan locally."""
-    plan = get_thread_plan(config)
+    try:
+        plan = get_thread_plan(config)
+    except PersistenceError as exc:
+        console.print(f"[red]{escape(format_runtime_error(exc))}[/]")
+        return
     console.print(Panel(escape(format_task_plan(plan)), title="Task Plan"))
+
+
+def _load_turn_change_state(config: RunnableConfig) -> TurnChangeState:
+    """Load and turn-synchronize TurnChangeState from checkpoint without calling the LLM."""
+    _assert_active_workspace_config(config)
+    raw_changes: Any = None
+    checkpoint_messages: list[BaseMessage] | None = None
+    try:
+        snapshot = claude_code.get_state(config)
+        if isinstance(snapshot.values, Mapping):
+            raw_changes = snapshot.values.get("change_state")
+            msgs = snapshot.values.get("messages")
+            if isinstance(msgs, Sequence) and not isinstance(msgs, (str, bytes)):
+                checkpoint_messages = [m for m in msgs if isinstance(m, BaseMessage)]
+    except (WorkspaceIsolationError, PersistenceError):
+        raise
+    except Exception:
+        pass
+    if raw_changes is None or checkpoint_messages is None:
+        try:
+            tup = checkpointer.get_tuple(config)
+            if tup and isinstance(tup.checkpoint, dict):
+                ch = tup.checkpoint.get("channel_values", {})
+                if raw_changes is None:
+                    raw_changes = ch.get("change_state")
+                if checkpoint_messages is None:
+                    msgs = ch.get("messages")
+                    if isinstance(msgs, Sequence) and not isinstance(msgs, (str, bytes)):
+                        checkpoint_messages = [m for m in msgs if isinstance(m, BaseMessage)]
+        except (WorkspaceIsolationError, PersistenceError):
+            raise
+        except Exception:
+            pass
+    if checkpoint_messages is not None:
+        return sync_turn_change_state(raw_changes, checkpoint_messages)
+    return sync_turn_change_state(raw_changes, [])
+
+
+def get_thread_changes(config: RunnableConfig) -> str:
+    """Read and format the active turn's tracked file changes without invoking the LLM."""
+    cs = _load_turn_change_state(config)
+    return format_turn_changes(cs, redact_fn=_redact_secret_text)
+
+
+def show_changes(config: RunnableConfig) -> None:
+    """Display tracked current-turn agent file changes locally without invoking the LLM."""
+    try:
+        text = get_thread_changes(config)
+    except PersistenceError as exc:
+        console.print(f"[red]{escape(format_runtime_error(exc))}[/]")
+        return
+    console.print(Panel(escape(text), title="Turn File Changes"))
+
+
+def get_thread_report(config: RunnableConfig) -> str:
+    """Build and format the current-turn execution report without invoking the LLM."""
+    _assert_active_workspace_config(config)
+    cs = _load_turn_change_state(config)
+    trace_events = get_thread_trace(config, current_turn_only=True)
+    checkpoint_messages: list[BaseMessage] = []
+    try:
+        snapshot = claude_code.get_state(config)
+        if isinstance(snapshot.values, Mapping):
+            msgs = snapshot.values.get("messages")
+            if isinstance(msgs, Sequence) and not isinstance(msgs, (str, bytes)):
+                checkpoint_messages = [m for m in msgs if isinstance(m, BaseMessage)]
+    except (WorkspaceIsolationError, PersistenceError):
+        raise
+    except Exception:
+        pass
+    if not checkpoint_messages:
+        try:
+            tup = checkpointer.get_tuple(config)
+            if tup and isinstance(tup.checkpoint, dict):
+                msgs = tup.checkpoint.get("channel_values", {}).get("messages")
+                if isinstance(msgs, Sequence) and not isinstance(msgs, (str, bytes)):
+                    checkpoint_messages = [m for m in msgs if isinstance(m, BaseMessage)]
+        except (WorkspaceIsolationError, PersistenceError):
+            raise
+        except Exception:
+            pass
+    report = build_execution_report(
+        thread_id=get_thread_id(config),
+        change_state=cs,
+        trace_events=trace_events,
+        messages=checkpoint_messages,
+        redact_fn=_redact_secret_text,
+    )
+    return format_execution_report(report, redact_fn=_redact_secret_text)
+
+
+def show_report(config: RunnableConfig) -> None:
+    """Display the current-turn execution report locally without invoking the LLM."""
+    try:
+        text = get_thread_report(config)
+    except PersistenceError as exc:
+        console.print(f"[red]{escape(format_runtime_error(exc))}[/]")
+        return
+    console.print(Panel(escape(text), title="Execution Report"))
+
+
+def rollback_file(config: RunnableConfig, raw_path: str = "") -> None:
+    """List current-turn changes or preview, confirm, and safely roll back one file locally."""
+    try:
+        cs = _load_turn_change_state(config)
+    except PersistenceError as exc:
+        console.print(f"[red]{escape(format_runtime_error(exc))}[/]")
+        return
+    cleaned = raw_path.strip()
+    if not cleaned:
+        console.print(
+            Panel(escape(format_turn_changes(cs, redact_fn=_redact_secret_text)), title="Turn File Changes")
+        )
+        if cs.changes:
+            console.print(
+                "[cyan]Use /rollback <file_path> to preview and confirm rolling back a specific file.[/]"
+            )
+        return
+
+    plan = prepare_rollback(WORKDIR, cs, cleaned, redact_fn=_redact_secret_text)
+    if not plan.allowed:
+        console.print(Panel(escape(plan.reason), title="Rollback Refused"))
+        return
+
+    console.print(Panel(escape(plan.preview), title="Confirm Rollback"))
+    if not _confirm_yes_no("Proceed with rollback?"):
+        console.print("[yellow]Rollback cancelled.[/]")
+        return
+
+    ok, msg, updated_cs = execute_rollback(WORKDIR, cs, cleaned, redact_fn=_redact_secret_text)
+    if ok:
+        try:
+            claude_code.update_state(config, {"change_state": updated_cs.to_dict()})
+        except PersistenceError as exc:
+            console.print(f"[green]{escape(msg)}[/]")
+            console.print(
+                f"[yellow]Warning:[/] File rollback succeeded on disk, but checkpoint state could not be updated "
+                f"({escape(format_runtime_error(exc))})."
+            )
+            return
+        console.print(f"[green]{escape(msg)}[/]")
+    else:
+        console.print(f"[red]{escape(msg)}[/]")
 
 
 def show_status(
@@ -1997,7 +2227,7 @@ def show_status(
 def get_thread_diagnostics(
     config: RunnableConfig,
     *,
-    tts_enabled: bool = True,
+    tts_enabled: bool = False,
     recursion_limit: int = DEFAULT_RECURSION_LIMIT,
 ) -> AgentDiagnosticsReport:
     """Read-only aggregation of process, thread, and current-turn diagnostics without calling the LLM."""
@@ -2074,7 +2304,7 @@ def get_thread_diagnostics(
 def show_diagnostics(
     config: RunnableConfig,
     *,
-    tts_enabled: bool = True,
+    tts_enabled: bool = False,
     recursion_limit: int = DEFAULT_RECURSION_LIMIT,
 ) -> None:
     """Display structured, secret-free diagnostics locally without calling the LLM."""
@@ -2205,7 +2435,11 @@ def clear_conversation(thread_id: str) -> None:
     ws = WORKSPACE_ID or None
     delete_fn = getattr(checkpointer, "delete_thread", None)
     if callable(delete_fn):
-        delete_fn(thread_id)
+        try:
+            delete_fn(thread_id)
+        except PersistenceError as exc:
+            console.print(f"[red]{escape(format_runtime_error(exc))}[/]")
+            return
     PERMISSION_STORE.clear_thread(thread_id, workspace_id=ws)
     RUNTIME_TRACE_STORE.clear_thread(thread_id, workspace_id=ws)
     console.print(
@@ -2264,6 +2498,152 @@ def _record_runtime_trace_exception(
     )
 
 
+def _resume_interrupts(
+    result: dict[str, Any],
+    config: RunnableConfig,
+    shown: int,
+) -> tuple[dict[str, Any] | None, int]:
+    """Handle HITL permission interrupts cleanly until completion or cancellation."""
+    while "__interrupt__" in result:
+        interrupts = result.get("__interrupt__") or []
+        if not interrupts:
+            console.print("[red]Agent error:[/] Empty permission interrupt payload.")
+            return None, shown
+        answer = ask_permission(interrupts[0].value)
+        t_resume = time.perf_counter()
+        try:
+            with console.status("[cyan]Executing approved actions...[/]", spinner="dots"):
+                result = claude_code.invoke(Command(resume=answer), config)
+        except WorkspaceIsolationError:
+            raise
+        except KeyboardInterrupt as exc:
+            _record_runtime_trace_exception(exc, config, stage="resume", started_at=t_resume)
+            console.print("\n[yellow]Turn interrupted by user.[/]")
+            return None, _checkpoint_message_count(config, shown)
+        except Exception as exc:
+            _record_runtime_trace_exception(exc, config, stage="resume", started_at=t_resume)
+            console.print(f"[red]Resume error:[/] {escape(format_runtime_error(exc))}")
+            return None, _checkpoint_message_count(config, shown)
+
+        if not isinstance(result, dict) or not isinstance(result.get("messages"), list):
+            RUNTIME_TRACE_STORE.record(
+                get_thread_id(config),
+                turn_anchor=_checkpoint_turn_anchor(config),
+                event_type="turn_runtime_error",
+                outcome="error",
+                idempotency_key=f"{_checkpoint_turn_anchor(config)}:rt:resume:invalid_response",
+                duration_ms=max(0.0, (time.perf_counter() - t_resume) * 1000.0),
+                error_category="internal_error",
+                recoverability="non_recoverable",
+                summary="Agent workflow returned an invalid response after HITL resume.",
+                workspace_id=WORKSPACE_ID or None,
+            )
+            console.print("[red]Agent error:[/] Received an invalid response after resume.")
+            return None, _checkpoint_message_count(config, shown)
+
+        shown = show_messages(result["messages"], shown)
+
+    return result, shown
+
+
+def _inspect_and_recover_session(config: RunnableConfig, thread_id: str) -> int:
+    """Inspect persisted checkpoint state on startup and safely handle interrupted turns."""
+    try:
+        snapshot = claude_code.get_state(config)
+    except PersistenceError as exc:
+        console.print(
+            f"[red]{escape(format_runtime_error(exc))}[/]\n"
+            "[yellow]Persisted state could not be loaded. Use /clear or restart with a new --thread ID.[/]"
+        )
+        return 0
+    except Exception as exc:
+        console.print(
+            f"[red]Failed to inspect saved session:[/] {escape(_redact_secret_text(str(exc)))}"
+        )
+        return 0
+
+    values = snapshot.values if isinstance(getattr(snapshot, "values", None), Mapping) else {}
+    msgs = values.get("messages")
+    if not isinstance(msgs, Sequence) or isinstance(msgs, (str, bytes)) or not msgs:
+        return 0
+
+    shown = len(msgs)
+    plan = parse_task_plan(values.get("task_plan"))
+    plan_note = ""
+    if plan is not None and plan.steps:
+        done_cnt = sum(1 for s in plan.steps if s.status == "completed")
+        plan_note = f" | Plan: {done_cnt}/{len(plan.steps)} step(s) completed"
+    console.print(
+        f"[cyan]Resumed saved thread '{escape(thread_id)}' ({shown} message(s){plan_note}).[/]"
+    )
+
+    pending_interrupts = [
+        intr
+        for t in (getattr(snapshot, "tasks", ()) or ())
+        for intr in (getattr(t, "interrupts", ()) or ())
+    ]
+    if pending_interrupts:
+        console.print(
+            "[yellow]Found pending tool approval(s) from an interrupted session. "
+            "Explicit confirmation is required before executing:[/]"
+        )
+        try:
+            answer = ask_permission(pending_interrupts[0].value)
+            with console.status("[cyan]Resuming approved actions...[/]", spinner="dots"):
+                res = claude_code.invoke(Command(resume=answer), config)
+        except WorkspaceIsolationError:
+            raise
+        except KeyboardInterrupt:
+            console.print("\n[yellow]Session recovery interrupted by user.[/]")
+            return _checkpoint_message_count(config, shown)
+        except Exception as exc:
+            console.print(f"[red]Resume error:[/] {escape(format_runtime_error(exc))}")
+            return _checkpoint_message_count(config, shown)
+        if isinstance(res, dict) and isinstance(res.get("messages"), list):
+            shown = show_messages(res["messages"], shown)
+            _, shown = _resume_interrupts(res, config, shown)
+        return shown
+
+    next_nodes = tuple(getattr(snapshot, "next", ()) or ())
+    if "tools" in next_nodes:
+        last_msg = msgs[-1]
+        tool_names = [
+            str(c.get("name", "tool"))
+            for c in (getattr(last_msg, "tool_calls", None) or [])
+            if isinstance(c, Mapping)
+        ]
+        label = ", ".join(tool_names) if tool_names else "pending tool(s)"
+        console.print(
+            Panel(
+                f"Previous session was interrupted before tool execution completed ({escape(label)}).\n"
+                "Note: terminal or pytest commands may have already started before interruption.",
+                title="Interrupted Tool Execution",
+            )
+        )
+        if _confirm_yes_no("Resume pending tool execution?"):
+            try:
+                with console.status("[cyan]Resuming pending tool execution...[/]", spinner="dots"):
+                    res = claude_code.invoke(None, config)
+            except WorkspaceIsolationError:
+                raise
+            except KeyboardInterrupt:
+                console.print("\n[yellow]Session recovery interrupted by user.[/]")
+                return _checkpoint_message_count(config, shown)
+            except Exception as exc:
+                console.print(f"[red]Resume error:[/] {escape(format_runtime_error(exc))}")
+                return _checkpoint_message_count(config, shown)
+            if isinstance(res, dict) and isinstance(res.get("messages"), list):
+                shown = show_messages(res["messages"], shown)
+                _, shown = _resume_interrupts(res, config, shown)
+        else:
+            console.print(
+                "[yellow]Pending tool execution was NOT resumed. "
+                "Use /clear or start a new --thread ID to discard the interrupted step.[/]"
+            )
+
+    return shown
+
+
 def _run_agent_turn(
     prompt_text: str,
     config: RunnableConfig,
@@ -2306,47 +2686,7 @@ def _run_agent_turn(
         return None, _checkpoint_message_count(config, shown)
 
     shown = show_messages(result["messages"], shown)
-
-    while "__interrupt__" in result:
-        interrupts = result.get("__interrupt__") or []
-        if not interrupts:
-            console.print("[red]Agent error:[/] Empty permission interrupt payload.")
-            return None, shown
-        answer = ask_permission(interrupts[0].value)
-        t_resume = time.perf_counter()
-        try:
-            with console.status("[cyan]Executing approved actions...[/]", spinner="dots"):
-                result = claude_code.invoke(Command(resume=answer), config)
-        except WorkspaceIsolationError:
-            raise
-        except KeyboardInterrupt as exc:
-            _record_runtime_trace_exception(exc, config, stage="resume", started_at=t_resume)
-            console.print("\n[yellow]Turn interrupted by user.[/]")
-            return None, _checkpoint_message_count(config, shown)
-        except Exception as exc:
-            _record_runtime_trace_exception(exc, config, stage="resume", started_at=t_resume)
-            console.print(f"[red]Resume error:[/] {escape(format_runtime_error(exc))}")
-            return None, _checkpoint_message_count(config, shown)
-
-        if not isinstance(result, dict) or not isinstance(result.get("messages"), list):
-            RUNTIME_TRACE_STORE.record(
-                get_thread_id(config),
-                turn_anchor=_checkpoint_turn_anchor(config),
-                event_type="turn_runtime_error",
-                outcome="error",
-                idempotency_key=f"{_checkpoint_turn_anchor(config)}:rt:resume:invalid_response",
-                duration_ms=max(0.0, (time.perf_counter() - t_resume) * 1000.0),
-                error_category="internal_error",
-                recoverability="non_recoverable",
-                summary="Agent workflow returned an invalid response after HITL resume.",
-                workspace_id=WORKSPACE_ID or None,
-            )
-            console.print("[red]Agent error:[/] Received an invalid response after resume.")
-            return None, _checkpoint_message_count(config, shown)
-
-        shown = show_messages(result["messages"], shown)
-
-    return result, shown
+    return _resume_interrupts(result, config, shown)
 
 
 def build_cli_parser() -> argparse.ArgumentParser:
@@ -2424,8 +2764,8 @@ def chat(
         "Languages: English (en), Telugu (te), Hindi (hi)\n"
         "Type /help for commands, /voice to speak, /exit to quit."))
     config = build_run_config(thread_id=active_thread_id, recursion_limit=recursion_limit)
-    shown = 0
-    tts_enabled = True
+    shown = _inspect_and_recover_session(config, active_thread_id)
+    tts_enabled = False
 
     while True:
         lang_name = SUPPORTED_LANGUAGES[CURRENT_LANGUAGE]["name"]
@@ -2448,6 +2788,16 @@ def chat(
                 continue
             if cmd == "/plan":
                 show_plan(config)
+                continue
+            if cmd == "/changes":
+                show_changes(config)
+                continue
+            if cmd == "/rollback":
+                rollback_arg = task[len("/rollback"):].strip()
+                rollback_file(config, rollback_arg)
+                continue
+            if cmd == "/report":
+                show_report(config)
                 continue
             if cmd == "/status":
                 show_status(
@@ -2527,7 +2877,14 @@ def chat(
         if messages:
             final_msg = messages[-1]
             if tts_enabled and isinstance(final_msg, AIMessage) and final_msg.text and not final_msg.tool_calls:
-                speak(final_msg.text, CURRENT_LANGUAGE)
+                try:
+                    speak(final_msg.text, CURRENT_LANGUAGE)
+                except KeyboardInterrupt:
+                    console.print("\n[yellow]Speech playback interrupted.[/]")
+                except Exception as exc:
+                    console.print(
+                        f"[yellow]TTS unavailable:[/] {escape(_redact_secret_text(str(exc)))}"
+                    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -2535,7 +2892,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     validated_workdir, active_thread_id = parse_cli_args(argv)
     try:
         configure_workspace(validated_workdir)
-    except ValueError as exc:
+    except (ValueError, PersistenceError) as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 1
     chat(thread_id=active_thread_id)

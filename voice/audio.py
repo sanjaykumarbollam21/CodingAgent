@@ -154,30 +154,41 @@ def speak(
     redact_fn: Callable[[str], str] | None = None,
 ) -> None:
     """Read the agent's final response out loud in the active language."""
-    from gtts import gTTS
-
     cleaned = text.replace("`", "").replace("*", "").replace("#", "").strip()
     if not cleaned:
         return
+    engine = None
+    tmp_path: str | None = None
     try:
         if language_code == "en":
             engine = pyttsx3.init()
             engine.say(cleaned)
             engine.runAndWait()
-            engine.stop()
             return
         if language_code not in SUPPORTED_LANGUAGES:
             raise ValueError(f"Unsupported TTS language: {language_code}")
+        from gtts import gTTS
+
         tts_code = SUPPORTED_LANGUAGES[language_code]["tts_code"]
         with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
             tmp_path = tmp.name
-        try:
-            gTTS(text=cleaned, lang=tts_code).save(tmp_path)
-            _play_mp3_windows(tmp_path)
-        finally:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
+        gTTS(text=cleaned, lang=tts_code).save(tmp_path)
+        _play_mp3_windows(tmp_path)
+    except KeyboardInterrupt:
+        if console is not None:
+            console.print("\n[yellow]Speech playback interrupted.[/]")
     except Exception as exc:
         if console is not None:
             msg = redact_fn(str(exc)) if redact_fn else str(exc)
             console.print(f"[yellow]TTS unavailable:[/] {escape(msg)}")
+    finally:
+        if engine is not None:
+            try:
+                engine.stop()
+            except Exception:
+                pass
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
