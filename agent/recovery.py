@@ -231,6 +231,15 @@ def canonicalize_tool_args(tool_name: str, args: Any) -> dict[str, Any]:
             out["paths"] = [_normalize_rel_path(p) for p in out["paths"]]
         return out
 
+    if tool_name == "impact_analysis":
+        out = {str(k): v for k, v in args.items()}
+        if isinstance(out.get("paths"), list):
+            out["paths"] = [
+                _normalize_rel_path(p) if isinstance(p, str) else p
+                for p in out["paths"]
+            ]
+        return out
+
     if tool_name == "run_pytest":
         raw_paths = args.get("paths")
         norm_paths = (
@@ -257,6 +266,29 @@ def canonicalize_tool_args(tool_name: str, args: Any) -> dict[str, Any]:
             "maxfail": maxfail_val,
             "timeout_seconds": timeout_val,
         }
+
+    if tool_name in {"run_pyright", "run_ruff"}:
+        raw_paths = args.get("paths")
+        norm_paths = (
+            [_normalize_rel_path(p) for p in raw_paths]
+            if isinstance(raw_paths, list)
+            else raw_paths
+        )
+        raw_timeout = args.get("timeout_seconds")
+        timeout_val = (
+            int(raw_timeout)
+            if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool)
+            else raw_timeout
+        )
+        out: dict[str, Any] = {"paths": norm_paths, "timeout_seconds": timeout_val}
+        if tool_name == "run_ruff":
+            raw_select = args.get("select")
+            out["select"] = (
+                [str(s).strip() for s in raw_select]
+                if isinstance(raw_select, list)
+                else raw_select
+            )
+        return out
 
     if tool_name == "tavily_search":
         return {

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from langchain.tools import tool
+from pydantic import StrictInt, StrictStr
 
 from agent.approval_preview import default_redact_text
 from tools.analysis import _extract_pkg_name
@@ -27,6 +28,7 @@ from tools.filesystem import (
     is_protected_dotenv_path,
     resolve_workspace_path,
 )
+from tools.git import collect_workspace_git_changes
 
 DEFAULT_MAX_INDEX_FILES = 600
 MAX_INDEX_FILES_LIMIT = 2000
@@ -1864,6 +1866,114 @@ def _compute_tarjan_cycles(
 
     sccs.sort(key=lambda c: c[0])
     return tuple(sccs)
+
+
+_PYTHON_EXTENSIONS = frozenset({".py", ".pyi"})
+
+
+def _is_conftest_rel_path(rel_path: str) -> bool:
+    return Path(rel_path).name.casefold() == "conftest.py"
+
+
+def _is_test_rel_path(rel_path: str) -> bool:
+    p = Path(rel_path)
+    name = p.name.casefold()
+    if name == "conftest.py" or p.suffix.casefold() not in _PYTHON_EXTENSIONS:
+        return False
+    if name.startswith("test_") or name.endswith("_test.py"):
+        return True
+    return any(part.casefold() in {"tests", "test"} for part in p.parts[:-1])
+
+
+def _candidate_module_names_for_rel_path(
+    rel_path: str,
+    source_roots: tuple[str, ...],
+) -> tuple[str, ...]:
+    p = Path(rel_path)
+    if p.suffix.casefold() not in _PYTHON_EXTENSIONS:
+        return ()
+    candidates: list[str] = []
+    for root in source_roots:
+        rel_to_root = rel_path if root == "." else (
+            rel_path[len(root) + 1 :] if rel_path.startswith(f"{root}/") else ""
+        )
+        if not rel_to_root:
+            continue
+        rp = Path(rel_to_root)
+        parts = list(rp.parts)
+        if not parts:
+            continue
+        stem = rp.stem
+        if parts[-1].casefold() == "__init__.py":
+            mod_parts = parts[:-1]
+        else:
+            mod_parts = [*parts[:-1], stem]
+        if mod_parts:
+            mod = ".".join(mod_parts)
+            if mod not in candidates:
+                candidates.append(mod)
+    return tuple(candidates)
+
+
+def _discover_test_targets(
+    snap: RepoIndexSnapshot,
+    changed_python_paths: list[str],
+    confirmed_dependents: list[str],
+) -> tuple[list[str], list[str], list[str], list[str]]:
+    """Separate changed tests, confirmed test importers, heuristic matches, and conftest context."""
+    changed_tests: list[str] = []
+    seen_changed: set[str] = set()
+    for p in changed_python_paths:
+        if _is_test_rel_path(p) and p not in seen_changed:
+            seen_changed.add(p)
+            changed_tests.append(p)
+
+    confirmed_test_importers: list[str] = []
+    seen_confirmed_tests: set[str] = set()
+    for dep in confirmed_dependents:
+        if _is_test_rel_path(dep) and dep not in seen_changed and dep not in seen_confirmed_tests:
+            seen_confirmed_tests.add(dep)
+            confirmed_test_importers.append(dep)
+
+    non_test_stems: list[str] = []
+    for p in changed_python_paths:
+        if _is_test_rel_path(p) or _is_conftest_rel_path(p):
+            continue
+        stem = Path(p).stem.casefold()
+        if stem == "__init__" and len(Path(p).parts) >= 2:
+            stem = Path(p).parts[-2].casefold()
+        if len(stem) >= 2 and stem not in non_test_stems:
+            non_test_stems.append(stem)
+
+    heuristic_test_matches: list[str] = []
+    seen_heur: set[str] = set()
+    if non_test_stems:
+        for mod_path in sorted(snap.modules_by_path):
+            if (
+                mod_path in seen_changed
+                or mod_path in seen_confirmed_tests
+                or not _is_test_rel_path(mod_path)
+            ):
+                continue
+            test_stem = Path(mod_path).stem.casefold()
+            for src_stem in non_test_stems:
+                if (
+                    test_stem == f"test_{src_stem}"
+                    or test_stem.startswith(f"test_{src_stem}_")
+                    or test_stem == f"{src_stem}_test"
+                    or test_stem.endswith(f"_{src_stem}_test")
+                ):
+                    if mod_path not in seen_heur:
+                        seen_heur.add(mod_path)
+                        heuristic_test_matches.append(mod_path)
+                    break
+
+    supporting_conftest: list[str] = []
+    for mod_path in sorted(snap.modules_by_path):
+        if _is_conftest_rel_path(mod_path):
+            supporting_conftest.append(mod_path)
+
+    return changed_tests, confirmed_test_importers, heuristic_test_matches, supporting_conftest
 
 
 def create_repo_intelligence_tools(
@@ -4520,4 +4630,357 @@ def create_repo_intelligence_tools(
 
         return _bound_output(_apply_redaction("\n".join(lines), redact_fn), eff_output_cap)
 
-    return [repo_map, import_graph, symbol_search, symbol_references]
+
+    @tool("impact_analysis")
+    def impact_analysis(
+        paths: list[StrictStr] | None = None,
+        depth: StrictInt = 2,
+        max_results: StrictInt = 50,
+    ) -> str:
+        """Analyze changed files, affected modules/symbols, and recommended test targets (read-only; never runs tests)."""
+        try:
+            eff_depth = _validate_int_param(
+                depth, "depth", min_value=1, max_value=DEFAULT_MAX_TRAVERSAL_DEPTH
+            )
+            eff_max = _validate_int_param(
+                max_results, "max_results", min_value=1, max_value=DEFAULT_MAX_RESULTS
+            )
+        except ValueError as exc:
+            return _safe_error(exc, "invalid_arguments")
+
+        source_label = "explicit paths"
+        raw_inputs: list[tuple[str, str | None, tuple[str, ...]]] = []
+        git_truncated = False
+        input_paths_truncated = False
+
+        try:
+            if paths is not None:
+                if not isinstance(paths, list) or not paths:
+                    return _format_error_text(
+                        "Error [invalid_arguments]: paths must be a non-empty list of workspace-relative paths."
+                    )
+                if len(paths) > DEFAULT_MAX_RESULTS:
+                    return _format_error_text(
+                        f"Error [invalid_arguments]: paths cannot exceed {DEFAULT_MAX_RESULTS} entries."
+                    )
+                seen_inputs: set[str] = set()
+                for raw_p in paths:
+                    if not isinstance(raw_p, str) or not raw_p.strip():
+                        return _format_error_text(
+                            "Error [invalid_arguments]: each path must be a non-empty string."
+                        )
+                    cleaned = raw_p.strip()
+                    resolved = resolve_workspace_path(resolved_workdir, cleaned, allow_root=True)
+                    is_dir = resolved.is_dir() if resolved.exists() else False
+                    _ensure_not_ignored_scope(resolved, cleaned, is_dir=is_dir)
+                    if is_dir:
+                        return _format_error_text(
+                            f"Error [invalid_arguments]: '{cleaned}' is a directory; pass file paths."
+                        )
+                    rel = _to_rel_posix(resolved, resolved_workdir)
+                    key = rel.casefold() if os.name == "nt" else rel
+                    if key not in seen_inputs:
+                        seen_inputs.add(key)
+                        raw_inputs.append((rel, None, ("explicit",)))
+            else:
+                source_label = (
+                    "Git working-tree status (workspace-wide; distinct from current-turn /changes)"
+                )
+                is_repo, git_msg, git_changes, git_truncated = collect_workspace_git_changes(
+                    resolved_workdir
+                )
+                if not is_repo:
+                    return (
+                        f"Change Impact Analysis (Source: {source_label})\n"
+                        f"{git_msg or 'Not a Git repository.'} Pass explicit `paths` to analyze specific files."
+                    )
+                if git_msg is not None:
+                    return _apply_redaction(git_msg, redact_fn)
+                if not git_changes:
+                    return (
+                        f"Change Impact Analysis (Source: {source_label})\n"
+                        "No uncommitted Git changes found. Pass explicit `paths` to analyze specific files."
+                    )
+                if len(git_changes) > DEFAULT_MAX_RESULTS:
+                    input_paths_truncated = True
+                for ch in git_changes[:DEFAULT_MAX_RESULTS]:
+                    resolved = resolve_workspace_path(resolved_workdir, ch.path, allow_root=False)
+                    _ensure_not_ignored_scope(
+                        resolved, ch.path, is_dir=(resolved.is_dir() if resolved.exists() else False)
+                    )
+                    rel = _to_rel_posix(resolved, resolved_workdir)
+                    orig_rel: str | None = None
+                    if ch.orig_path:
+                        res_orig = resolve_workspace_path(resolved_workdir, ch.orig_path, allow_root=False)
+                        _ensure_not_ignored_scope(res_orig, ch.orig_path, is_dir=False)
+                        orig_rel = _to_rel_posix(res_orig, resolved_workdir)
+                    raw_inputs.append((rel, orig_rel, ch.statuses))
+        except PathSecurityError as exc:
+            return _safe_error(exc, "path_security")
+        except (OSError, ValueError) as exc:
+            return _safe_error(exc, "invalid_arguments" if isinstance(exc, ValueError) else "command_failed")
+
+        snap = _build_index(resolved_workdir)
+
+        analyzed_entries: list[str] = []
+        existing_indexed_py: list[str] = []
+        deleted_or_missing_py: list[str] = []
+        all_changed_py: list[str] = []
+        non_python_paths: list[str] = []
+        deleted_mod_names: set[str] = set()
+
+        for rel, orig_rel, statuses in raw_inputs:
+            full_path = resolved_workdir / rel
+            exists = full_path.exists() and full_path.is_file()
+            is_py = Path(rel).suffix.casefold() in _PYTHON_EXTENSIONS
+            status_tag = ", ".join(statuses)
+
+            if exists and is_py:
+                all_changed_py.append(rel)
+                if rel in snap.modules_by_path:
+                    kind_label = "existing_python"
+                    existing_indexed_py.append(rel)
+                else:
+                    kind_label = "untracked_or_unindexed_python"
+            elif not exists and is_py:
+                kind_label = "deleted_or_missing_python"
+                deleted_or_missing_py.append(rel)
+                all_changed_py.append(rel)
+                deleted_mod_names.update(_candidate_module_names_for_rel_path(rel, snap.source_roots))
+            elif not exists:
+                kind_label = "deleted_or_missing_non_python"
+                non_python_paths.append(rel)
+            else:
+                kind_label = "non_python"
+                non_python_paths.append(rel)
+
+            rename_note = ""
+            if orig_rel:
+                rename_note = f"; renamed from {orig_rel}"
+                if Path(orig_rel).suffix.casefold() in _PYTHON_EXTENSIONS and orig_rel not in snap.modules_by_path:
+                    deleted_mod_names.update(_candidate_module_names_for_rel_path(orig_rel, snap.source_roots))
+            analyzed_entries.append(f"  - {rel} [{kind_label}; {status_tag}{rename_note}]")
+
+        # Transitive reverse-import BFS for existing indexed Python modules.
+        # Only "local" edges may produce confirmed dependents; "ambiguous" edges
+        # are traversed separately and never promoted to confirmed.
+        confirmed_dependents: list[str] = []
+        dep_depth_map: dict[str, int] = {}
+        start_set = set(existing_indexed_py)
+        confirmed_queue: deque[tuple[str, int]] = deque((p, 0) for p in existing_indexed_py)
+        confirmed_visited: set[str] = set(existing_indexed_py)
+        while confirmed_queue:
+            cur_path, cur_d = confirmed_queue.popleft()
+            if cur_d >= eff_depth:
+                continue
+            for edge in snap.reverse_adj.get(cur_path, ()):
+                if edge.classification != "local":
+                    continue
+                nxt = edge.source
+                if nxt not in confirmed_visited:
+                    confirmed_visited.add(nxt)
+                    if nxt not in start_set:
+                        confirmed_dependents.append(nxt)
+                        dep_depth_map[nxt] = cur_d + 1
+                    confirmed_queue.append((nxt, cur_d + 1))
+
+        ambiguous_dependents: list[str] = []
+        ambiguous_depth_map: dict[str, int] = {}
+        ambiguous_visited: set[str] = set(confirmed_visited)
+        ambiguous_queue: deque[tuple[str, int]] = deque(
+            [(p, 0) for p in existing_indexed_py]
+            + [(dep, dep_depth_map[dep]) for dep in confirmed_dependents]
+        )
+        while ambiguous_queue:
+            cur_path, cur_d = ambiguous_queue.popleft()
+            if cur_d >= eff_depth:
+                continue
+            for edge in snap.reverse_adj.get(cur_path, ()):
+                nxt = edge.source
+                if nxt in ambiguous_visited:
+                    continue
+                if edge.classification == "ambiguous" or cur_path not in confirmed_visited:
+                    ambiguous_visited.add(nxt)
+                    ambiguous_dependents.append(nxt)
+                    ambiguous_depth_map[nxt] = cur_d + 1
+                    ambiguous_queue.append((nxt, cur_d + 1))
+
+        # Unresolved/ambiguous leads for deleted or renamed-from modules absent from index
+        unresolved_deleted_leads: list[str] = []
+        ambiguous_deleted_leads: list[str] = []
+        if deleted_mod_names:
+            seen_unres_leads: set[tuple[str, str]] = set()
+            seen_ambig_leads: set[tuple[str, str]] = set()
+            for mod_path, mod_rec in sorted(snap.modules_by_path.items()):
+                for imp in mod_rec.imports:
+                    if imp.classification not in {
+                        "unresolved",
+                        "unresolved_relative_escape",
+                        "ambiguous",
+                    }:
+                        continue
+                    targets = [t for t in (imp.module, *imp.candidate_modules) if t]
+                    for tgt in targets:
+                        if tgt in deleted_mod_names or any(tgt.startswith(f"{m}.") for m in deleted_mod_names):
+                            pair = (mod_path, tgt)
+                            if imp.classification == "ambiguous":
+                                if pair not in seen_ambig_leads:
+                                    seen_ambig_leads.add(pair)
+                                    ambiguous_deleted_leads.append(
+                                        f"  - {mod_path} [ambiguous_or_heuristic] may reference missing module '{tgt}'"
+                                    )
+                            else:
+                                if pair not in seen_unres_leads:
+                                    seen_unres_leads.add(pair)
+                                    unresolved_deleted_leads.append(
+                                        f"  - {mod_path} [unresolved_or_heuristic] references missing module '{tgt}'"
+                                    )
+                            break
+
+        # Symbols defined in existing changed Python files
+        defined_symbols: list[str] = []
+        changed_set = set(existing_indexed_py)
+        for sym in snap.symbols_by_id.values():
+            if sym.rel_path in changed_set and sym.kind in {"class", "function", "async_function", "method", "async_method"}:
+                defined_symbols.append(f"  - {sym.rel_path}:L{sym.lineno} {sym.canonical_qname} ({sym.kind})")
+
+        changed_tests, confirmed_test_importers, heuristic_test_matches, supporting_conftest = (
+            _discover_test_targets(snap, all_changed_py, confirmed_dependents)
+        )
+
+        # Non-test confirmed module dependents
+        non_test_dependents = [d for d in confirmed_dependents if d not in set(confirmed_test_importers)]
+
+        reasons = _partial_reasons(snap)
+        if git_truncated:
+            reasons.append("Git status stream truncated")
+        if input_paths_truncated:
+            reasons.append(f"Input paths capped at {DEFAULT_MAX_RESULTS}")
+        scan_label = f"partial ({'; '.join(reasons)})" if reasons else "complete"
+
+        remaining_budget = eff_max
+        total_omitted = 0
+
+        def _take_budget(items: list[str]) -> tuple[list[str], int]:
+            nonlocal remaining_budget, total_omitted
+            if remaining_budget <= 0:
+                omitted = len(items)
+                total_omitted += omitted
+                return [], omitted
+            taken = items[:remaining_budget]
+            omitted = len(items) - len(taken)
+            remaining_budget -= len(taken)
+            total_omitted += omitted
+            return taken, omitted
+
+        shown_changed, omit_changed = _take_budget(analyzed_entries)
+        lines: list[str] = [
+            f"Change Impact Analysis (Source: {source_label})",
+            f"Scan: {scan_label} | Depth: {eff_depth} | Analyzed Inputs: {len(analyzed_entries)}",
+            "Changed Files:",
+            *shown_changed,
+        ]
+        if omit_changed > 0:
+            lines.append(
+                f"  ... ({omit_changed} input file(s) omitted; shared max_results={eff_max} budget)"
+            )
+
+        if non_test_dependents:
+            shown_deps, omit_deps = _take_budget(non_test_dependents)
+            lines.append(
+                f"Confirmed Dependent Modules ({len(shown_deps)} of {len(non_test_dependents)}):"
+            )
+            for dep in shown_deps:
+                lines.append(f"  - {dep} [confirmed_import; hop={dep_depth_map[dep]}]")
+            if omit_deps > 0:
+                lines.append(
+                    f"  ... ({omit_deps} additional dependent module(s) omitted; shared max_results={eff_max} budget)"
+                )
+        else:
+            lines.append("Confirmed Dependent Modules: (none)")
+
+        if ambiguous_dependents:
+            shown_ambig, omit_ambig = _take_budget(ambiguous_dependents)
+            lines.append(
+                f"Ambiguous Dependent Modules (unconfirmed) ({len(shown_ambig)} of {len(ambiguous_dependents)}):"
+            )
+            for dep in shown_ambig:
+                lines.append(f"  - {dep} [ambiguous_import; hop={ambiguous_depth_map[dep]}]")
+            if omit_ambig > 0:
+                lines.append(
+                    f"  ... ({omit_ambig} additional ambiguous dependent(s) omitted; shared max_results={eff_max} budget)"
+                )
+
+        if deleted_or_missing_py or unresolved_deleted_leads or ambiguous_deleted_leads:
+            lines.append(
+                "Deleted/Missing Module Leads (unconfirmed; absent from current repository index):"
+            )
+            shown_unres_del, omit_unres_del = _take_budget(unresolved_deleted_leads)
+            shown_ambig_del, omit_ambig_del = _take_budget(ambiguous_deleted_leads)
+            if shown_unres_del or shown_ambig_del:
+                lines.extend(shown_unres_del)
+                lines.extend(shown_ambig_del)
+            elif not (unresolved_deleted_leads or ambiguous_deleted_leads):
+                lines.append(
+                    "  - No static import edges to the missing module name(s) were found in the indexed files."
+                )
+            omit_del_total = omit_unres_del + omit_ambig_del
+            if omit_del_total > 0:
+                lines.append(
+                    f"  ... ({omit_del_total} deleted-module lead(s) omitted; shared max_results={eff_max} budget)"
+                )
+
+        if defined_symbols:
+            shown_syms, omit_syms = _take_budget(defined_symbols)
+            lines.append(f"Affected File Symbols ({len(shown_syms)} of {len(defined_symbols)}):")
+            lines.extend(shown_syms)
+            if omit_syms > 0:
+                lines.append(
+                    f"  ... ({omit_syms} additional symbol(s) omitted; shared max_results={eff_max} budget)"
+                )
+
+        lines.append("Recommended Test Targets (advisory only; tests were not executed):")
+        all_test_lines = (
+            [f"  - {t} [changed_test_file]" for t in changed_tests]
+            + [f"  - {t} [confirmed_test_import; hop={dep_depth_map[t]}]" for t in confirmed_test_importers]
+            + [f"  - {t} [heuristic_test_match]" for t in heuristic_test_matches]
+        )
+        if all_test_lines:
+            shown_tests, omit_tests = _take_budget(all_test_lines)
+            lines.extend(shown_tests)
+            if omit_tests > 0:
+                lines.append(
+                    f"  ... ({omit_tests} test target(s) omitted; shared max_results={eff_max} budget)"
+                )
+        else:
+            lines.append("  - (none identified from static imports or naming conventions)")
+
+        if supporting_conftest:
+            lines.append("Supporting Test Context (fixtures/hooks; not an automatic test target):")
+            shown_cf, omit_cf = _take_budget(
+                [f"  - {cf} [supporting_context]" for cf in supporting_conftest]
+            )
+            lines.extend(shown_cf)
+            if omit_cf > 0:
+                lines.append(
+                    f"  ... ({omit_cf} supporting context file(s) omitted; shared max_results={eff_max} budget)"
+                )
+
+        if total_omitted > 0:
+            lines.append(
+                f"Result Budget Notice: total results truncated ({total_omitted} item(s) omitted; shared max_results={eff_max} budget exhausted)."
+            )
+
+        if non_python_paths:
+            lines.append(
+                "Non-Python Changes Note: AST import analysis does not track non-Python config/data dependencies "
+                f"({', '.join(non_python_paths[:10])})."
+            )
+        if reasons:
+            lines.append(
+                f"Partial Scan Warning: results may be incomplete ({'; '.join(reasons)})."
+            )
+
+        return _bound_output(_apply_redaction("\n".join(lines), redact_fn), eff_output_cap)
+
+    return [repo_map, import_graph, symbol_search, symbol_references, impact_analysis]

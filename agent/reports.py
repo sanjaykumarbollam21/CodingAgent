@@ -121,6 +121,14 @@ def _parse_verification_tool_message(
             summary=summary,
         )
 
+    _TOOL_KIND_MAP = {
+        "run_pytest": "pytest",
+        "run_pyright": "pyright",
+        "run_ruff": "ruff",
+        "verify_syntax": "syntax",
+    }
+    fallback_kind = _TOOL_KIND_MAP.get(tool_name, "syntax")
+
     first_line = next((ln.strip() for ln in content.splitlines() if ln.strip()), "")
     err_match = _ERROR_PREFIX_RE.match(first_line)
     if err_match:
@@ -128,7 +136,7 @@ def _parse_verification_tool_message(
         detail = _sanitize_report_text(err_match.group(2) or first_line, redact_fn=redact_fn)
         return VerificationRecord(
             tool_name=tool_name,
-            kind="pytest" if tool_name == "run_pytest" else "syntax",
+            kind=fallback_kind,
             label=tool_name,
             outcome=cat,
             summary=detail,
@@ -136,7 +144,7 @@ def _parse_verification_tool_message(
 
     return VerificationRecord(
         tool_name=tool_name,
-        kind="pytest" if tool_name == "run_pytest" else "syntax",
+        kind=fallback_kind,
         label=tool_name,
         outcome="error" if getattr(msg, "status", None) == "error" else "unknown",
         summary=_sanitize_report_text(first_line, redact_fn=redact_fn),
@@ -209,7 +217,12 @@ def build_execution_report(
 
     verification_runs: list[VerificationRecord] = []
     for msg in _extract_current_turn_messages(messages):
-        if isinstance(msg, ToolMessage) and getattr(msg, "name", None) in {"run_pytest", "verify_syntax"}:
+        if isinstance(msg, ToolMessage) and getattr(msg, "name", None) in {
+            "run_pytest",
+            "run_pyright",
+            "run_ruff",
+            "verify_syntax",
+        }:
             vrec = _parse_verification_tool_message(msg, redact_fn=redact_fn)
             verification_runs.append(vrec)
             if vrec.outcome != "passed":

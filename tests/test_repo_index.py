@@ -920,7 +920,13 @@ def test_symbol_references_imports_reexports_all_and_ambiguity(tmp_path: Path) -
     )
 
     tools = _index_map(ws)
-    assert set(tools) == {"repo_map", "import_graph", "symbol_search", "symbol_references"}
+    assert set(tools) == {
+        "repo_map",
+        "import_graph",
+        "symbol_search",
+        "symbol_references",
+        "impact_analysis",
+    }
 
     # CoreService resolved across full repo (including multi-hop __init__ re-exports)
     core_refs = tools["symbol_references"].invoke({"symbol": "pkg/inner/impl.py::CoreService"})
@@ -2508,3 +2514,367 @@ def test_parsed_cache_file_modified_during_parse_not_cached(tmp_path: Path, monk
     assert [s.name for s in cache["during.py"].raw_symbols] == [
         "recovered_v2_after_mid_parse_edit"
     ]
+
+
+def test_impact_analysis_explicit_paths_dependents_tests_conftest_and_non_python(tmp_path: Path) -> None:
+    ws = tmp_path / "impact_explicit_ws"
+    (ws / "pkg").mkdir(parents=True)
+    (ws / "tests").mkdir()
+
+    (ws / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (ws / "pkg" / "core.py").write_text(
+        "class Engine:\n    pass\n\ndef compute() -> int:\n    return 1\n",
+        encoding="utf-8",
+    )
+    (ws / "pkg" / "service.py").write_text(
+        "from pkg.core import compute\n\ndef run_service() -> int:\n    return compute()\n",
+        encoding="utf-8",
+    )
+    (ws / "pkg" / "cli.py").write_text(
+        "from pkg.service import run_service\n\ndef main() -> int:\n    return run_service()\n",
+        encoding="utf-8",
+    )
+    (ws / "tests" / "conftest.py").write_text(
+        "import pytest\n\ndef helper_fixture():\n    return 1\n",
+        encoding="utf-8",
+    )
+    (ws / "tests" / "test_service.py").write_text(
+        "from pkg.service import run_service\n\ndef test_svc():\n    assert run_service() == 1\n",
+        encoding="utf-8",
+    )
+    (ws / "tests" / "test_core_extra.py").write_text(
+        "# Heuristic match by stem only; no direct import\ndef test_core_stub():\n    assert True\n",
+        encoding="utf-8",
+    )
+    (ws / "tests" / "test_direct_edit.py").write_text(
+        "def test_edited():\n    assert True\n",
+        encoding="utf-8",
+    )
+    (ws / "config.yaml").write_text("mode: dev\n", encoding="utf-8")
+
+    tools = _index_map(ws)
+    out = tools["impact_analysis"].invoke(
+        {
+            "paths": ["pkg/core.py", "tests/test_direct_edit.py", "config.yaml"],
+            "depth": 3,
+        }
+    )
+
+    assert "Source: explicit paths" in out
+    assert "pkg/service.py [confirmed_import; hop=1]" in out
+    assert "pkg/cli.py [confirmed_import; hop=2]" in out
+    assert "tests/test_service.py [confirmed_test_import; hop=2]" in out
+    assert "tests/test_direct_edit.py [changed_test_file]" in out
+    assert "tests/test_core_extra.py [heuristic_test_match]" in out
+    assert "Supporting Test Context (fixtures/hooks; not an automatic test target):" in out
+    assert "tests/conftest.py [supporting_context]" in out
+    # conftest.py must never appear as a recommended test target
+    assert "tests/conftest.py [changed_test_file]" not in out
+    assert "tests/conftest.py [confirmed_test_import" not in out
+    assert "tests/conftest.py [heuristic_test_match]" not in out
+    assert "pkg/core.py:L1 pkg.core.Engine (class)" in out
+    assert "pkg/core.py:L4 pkg.core.compute (function)" in out
+    assert "Non-Python Changes Note:" in out
+    assert "config.yaml" in out
+    assert "advisory only; tests were not executed" in out
+
+
+def test_impact_analysis_deleted_module_never_confirmed_and_reports_unresolved(tmp_path: Path) -> None:
+    ws = tmp_path / "impact_deleted_ws"
+    (ws / "pkg").mkdir(parents=True)
+    (ws / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (ws / "pkg" / "caller.py").write_text(
+        "from pkg.removed import old_fn\n\ndef call() -> int:\n    return old_fn()\n",
+        encoding="utf-8",
+    )
+
+    tools = _index_map(ws)
+    out = tools["impact_analysis"].invoke({"paths": ["pkg/removed.py"]})
+
+    assert "[confirmed_import" not in out
+    assert "[confirmed_test_import" not in out
+    assert "Deleted/Missing Module Leads (unconfirmed; absent from current repository index):" in out
+    assert "pkg/removed.py [deleted_or_missing_python; explicit]" in out
+    assert "pkg/caller.py [unresolved_or_heuristic] references missing module 'pkg.removed'" in out
+
+
+def test_impact_analysis_git_status_dedup_rename_and_edge_cases(tmp_path: Path) -> None:
+    import pytest
+    import shutil
+    import subprocess
+    from tools.git import collect_workspace_git_changes
+
+    if shutil.which("git") is None:
+        pytest.skip("git binary not available")
+
+    def _git(cwd: Path, *args: str) -> None:
+        subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    # Non-git directory returns explicit error when paths=None
+    nongit_ws = tmp_path / "nongit_ws"
+    nongit_ws.mkdir()
+    (nongit_ws / "a.py").write_text("x = 1\n", encoding="utf-8")
+    nongit_tools = _index_map(nongit_ws)
+    nongit_out = nongit_tools["impact_analysis"].invoke({})
+    assert "Not a Git repository" in nongit_out
+    assert "Pass explicit `paths`" in nongit_out
+
+    # Clean git repository
+    ws = tmp_path / "git_impact_ws"
+    (ws / "pkg").mkdir(parents=True)
+    (ws / "tests").mkdir()
+    (ws / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (ws / "pkg" / "both.py").write_text("def val() -> int:\n    return 1\n", encoding="utf-8")
+    (ws / "pkg" / "old_name.py").write_text("def renamed_fn() -> int:\n    return 2\n", encoding="utf-8")
+    (ws / "pkg" / "to_delete.py").write_text("def gone() -> int:\n    return 3\n", encoding="utf-8")
+    (ws / "tests" / "test_both.py").write_text(
+        "from pkg.both import val\n\ndef test_v():\n    assert val() == 1\n",
+        encoding="utf-8",
+    )
+
+    _git(ws, "init")
+    _git(ws, "config", "core.autocrlf", "false")
+    _git(ws, "config", "user.email", "test@example.com")
+    _git(ws, "config", "user.name", "Test User")
+    _git(ws, "add", ".")
+    _git(ws, "commit", "-m", "initial")
+
+    tools = _index_map(ws)
+    clean_out = tools["impact_analysis"].invoke({})
+    assert "No uncommitted Git changes found." in clean_out
+
+    # 1. Both staged and unstaged modification to pkg/both.py (must deduplicate)
+    (ws / "pkg" / "both.py").write_text("def val() -> int:\n    return 10\n", encoding="utf-8")
+    _git(ws, "add", "pkg/both.py")
+    (ws / "pkg" / "both.py").write_text("def val() -> int:\n    return 11\n", encoding="utf-8")
+
+    # 2. Staged rename pkg/old_name.py -> pkg/new_name.py
+    _git(ws, "mv", "pkg/old_name.py", "pkg/new_name.py")
+
+    # 3. Deleted tracked file pkg/to_delete.py
+    (ws / "pkg" / "to_delete.py").unlink()
+
+    # 4. Untracked file pkg/fresh.py
+    (ws / "pkg" / "fresh.py").write_text("def brand_new() -> int:\n    return 4\n", encoding="utf-8")
+
+    is_repo, msg, changes, truncated = collect_workspace_git_changes(ws)
+    assert is_repo is True
+    assert msg is None
+    assert truncated is False
+    by_path = {c.path: c for c in changes}
+    assert set(by_path.keys()) == {
+        "pkg/both.py",
+        "pkg/new_name.py",
+        "pkg/to_delete.py",
+        "pkg/fresh.py",
+    }
+    assert len([c for c in changes if c.path == "pkg/both.py"]) == 1
+    assert set(by_path["pkg/both.py"].statuses) == {"staged:M", "unstaged:M"}
+    assert by_path["pkg/new_name.py"].orig_path == "pkg/old_name.py"
+    assert "staged:R" in by_path["pkg/new_name.py"].statuses
+    assert "unstaged:D" in by_path["pkg/to_delete.py"].statuses
+    assert "untracked" in by_path["pkg/fresh.py"].statuses
+
+    dirty_out = tools["impact_analysis"].invoke({})
+    assert "Git working-tree status (workspace-wide; distinct from current-turn /changes)" in dirty_out
+    assert "pkg/both.py [existing_python; staged:M, unstaged:M]" in dirty_out
+    assert "pkg/new_name.py [existing_python; staged:R; renamed from pkg/old_name.py]" in dirty_out
+    assert "pkg/to_delete.py [deleted_or_missing_python; unstaged:D]" in dirty_out
+    assert "pkg/fresh.py [existing_python; untracked]" in dirty_out
+    assert "tests/test_both.py [confirmed_test_import; hop=1]" in dirty_out
+    assert "pkg/new_name.py:L1 pkg.new_name.renamed_fn (function)" in dirty_out
+    assert "Deleted/Missing Module Leads (unconfirmed; absent from current repository index):" in dirty_out
+
+
+def test_impact_analysis_security_bounds_partial_scan_and_runtime_integration(tmp_path: Path) -> None:
+    import CodingAgent
+    from agent.recovery import canonicalize_tool_args
+    from tools.repo_index import create_repo_intelligence_tools
+
+    ws = tmp_path / "impact_sec_ws"
+    (ws / "pkg").mkdir(parents=True)
+    (ws / ".venv").mkdir()
+    (ws / ".env").write_text("SECRET=abc\n", encoding="utf-8")
+    (ws / ".venv" / "x.py").write_text("x = 1\n", encoding="utf-8")
+    (ws / "pkg" / "a.py").write_text("def fn_a() -> int:\n    return 1\n", encoding="utf-8")
+    (ws / "pkg" / "b.py").write_text("from pkg.a import fn_a\n", encoding="utf-8")
+    (ws / "pkg" / "c.py").write_text("from pkg.a import fn_a\n", encoding="utf-8")
+
+    tools = _index_map(ws)
+    assert "Error [path_security]" in tools["impact_analysis"].invoke({"paths": ["../outside.py"]})
+    assert "Error [path_security]" in tools["impact_analysis"].invoke({"paths": [".env"]})
+    assert "Error [path_security]" in tools["impact_analysis"].invoke({"paths": [".venv/x.py"]})
+    assert "Error [invalid_arguments]" in tools["impact_analysis"].invoke({"paths": ["pkg"]})
+    assert "Error [invalid_arguments]" in tools["impact_analysis"].invoke({"paths": []})
+    assert "Error [invalid_arguments]" in tools["impact_analysis"].invoke({"paths": ["pkg/a.py"], "depth": 0})
+    assert "Error [invalid_arguments]" in tools["impact_analysis"].invoke({"paths": ["pkg/a.py"], "max_results": 0})
+
+    # Partial scan honesty when max_index_files=1
+    partial_tools = {
+        t.name: t for t in create_repo_intelligence_tools(ws, max_index_files=1)
+    }
+    partial_out = partial_tools["impact_analysis"].invoke({"paths": ["pkg/a.py"]})
+    assert "Partial Scan Warning:" in partial_out
+
+    # Deterministic output truncation notice when max_output_chars is small
+    capped_tools = {
+        t.name: t for t in create_repo_intelligence_tools(ws, max_output_chars=260)
+    }
+    capped_out = capped_tools["impact_analysis"].invoke({"paths": ["pkg/a.py"]})
+    assert "... [output truncated at " in capped_out
+
+    # Runtime registration and canonicalization
+    assert "impact_analysis" in CodingAgent.KNOWN_TOOL_NAMES
+    assert "impact_analysis" not in CodingAgent.NEEDS_PERMISSION
+    norm = canonicalize_tool_args("impact_analysis", {"paths": ["./pkg\\a.py", "pkg/b.py"]})
+    assert norm["paths"] == ["pkg/a.py", "pkg/b.py"]
+
+
+def test_impact_analysis_ambiguous_edges_not_promoted_to_confirmed(tmp_path: Path) -> None:
+    ws = tmp_path / "impact_ambig_ws"
+    (ws / "src" / "dup").mkdir(parents=True)
+    (ws / "dup").mkdir()
+
+    # Two competing source roots for `dup.mod` produce an "ambiguous" GraphEdge
+    (ws / "src" / "dup" / "__init__.py").write_text("", encoding="utf-8")
+    (ws / "src" / "dup" / "mod.py").write_text("def fn() -> int:\n    return 1\n", encoding="utf-8")
+    (ws / "dup" / "__init__.py").write_text("", encoding="utf-8")
+    (ws / "dup" / "mod.py").write_text("def fn() -> int:\n    return 2\n", encoding="utf-8")
+    (ws / "consumer.py").write_text(
+        "from dup.mod import fn\n\ndef use_fn() -> int:\n    return fn()\n",
+        encoding="utf-8",
+    )
+    (ws / "downstream.py").write_text(
+        "from consumer import use_fn\n\ndef call() -> int:\n    return use_fn()\n",
+        encoding="utf-8",
+    )
+
+    tools = _index_map(ws)
+    out = tools["impact_analysis"].invoke({"paths": ["src/dup/mod.py"], "depth": 3})
+
+    assert "consumer.py [confirmed_import" not in out
+    assert "downstream.py [confirmed_import" not in out
+    assert "Ambiguous Dependent Modules (unconfirmed)" in out
+    assert "consumer.py [ambiguous_import; hop=1]" in out
+    assert "downstream.py [ambiguous_import; hop=2]" in out
+
+
+def test_impact_analysis_deleted_module_filters_local_and_separates_ambiguous(tmp_path: Path) -> None:
+    ws = tmp_path / "impact_del_class_ws"
+    (ws / "pkg").mkdir(parents=True)
+    (ws / "dup").mkdir()
+    (ws / "src" / "dup").mkdir(parents=True)
+
+    # Single-root pkg: `from pkg import missing_only` resolves locally to pkg/__init__.py ("local")
+    (ws / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (ws / "local_user.py").write_text("from pkg import missing_only\n", encoding="utf-8")
+    # Genuinely unresolved import
+    (ws / "unres_user.py").write_text("from pkg.missing_only import gone\n", encoding="utf-8")
+
+    # Two-root dup: `from dup import helper` is "ambiguous" between dup/__init__.py and src/dup/__init__.py
+    (ws / "dup" / "__init__.py").write_text("", encoding="utf-8")
+    (ws / "src" / "dup" / "__init__.py").write_text("", encoding="utf-8")
+    (ws / "src" / "dup" / "helper.py").write_text("def h() -> int:\n    return 1\n", encoding="utf-8")
+    (ws / "ambig_user.py").write_text("from dup import helper\n", encoding="utf-8")
+
+    tools = _index_map(ws)
+    out = tools["impact_analysis"].invoke(
+        {"paths": ["pkg/missing_only.py", "dup/helper.py"]}
+    )
+
+    assert "[confirmed_import" not in out
+    assert "local_user.py [unresolved_or_heuristic]" not in out
+    assert "local_user.py [ambiguous_or_heuristic]" not in out
+    assert "unres_user.py [unresolved_or_heuristic] references missing module 'pkg.missing_only'" in out
+    assert "ambig_user.py [ambiguous_or_heuristic] may reference missing module 'dup.helper'" in out
+
+
+def test_impact_analysis_shared_max_results_budget(tmp_path: Path) -> None:
+    ws = tmp_path / "impact_budget_ws"
+    (ws / "pkg").mkdir(parents=True)
+    (ws / "tests").mkdir()
+
+    (ws / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (ws / "pkg" / "a.py").write_text(
+        "def f1(): pass\ndef f2(): pass\ndef f3(): pass\n",
+        encoding="utf-8",
+    )
+    (ws / "pkg" / "b.py").write_text("from pkg.a import f1\n", encoding="utf-8")
+    (ws / "pkg" / "c.py").write_text("from pkg.a import f2\n", encoding="utf-8")
+    (ws / "tests" / "test_a.py").write_text("from pkg.a import f1\ndef test_1(): pass\n", encoding="utf-8")
+
+    tools = _index_map(ws)
+    out = tools["impact_analysis"].invoke({"paths": ["pkg/a.py", "pkg/b.py"], "max_results": 3})
+
+    assert "Changed Files:" in out
+    assert "Confirmed Dependent Modules" in out
+    assert "Affected File Symbols" in out
+    assert "Recommended Test Targets" in out
+    assert "Result Budget Notice: total results truncated (" in out
+    assert "shared max_results=3 budget exhausted)." in out
+
+    item_lines = [
+        ln
+        for ln in out.splitlines()
+        if ln.startswith("  - ")
+        and "(none identified" not in ln
+        and "No static import edges" not in ln
+    ]
+    assert len(item_lines) == 3
+
+
+def test_impact_analysis_input_cap_honesty_exact_vs_exceeded(tmp_path: Path, monkeypatch) -> None:
+    import tools.repo_index as repo_index_mod
+    from tools.git import WorkspaceGitChange
+    from tools.repo_index import DEFAULT_MAX_RESULTS
+
+    ws = tmp_path / "impact_cap_honesty_ws"
+    ws.mkdir()
+    all_paths: list[str] = []
+    for i in range(DEFAULT_MAX_RESULTS + 1):
+        name = f"m_{i:03d}.py"
+        (ws / name).write_text(f"X_{i} = {i}\n", encoding="utf-8")
+        all_paths.append(name)
+
+    tools = _index_map(ws)
+
+    # 1. Explicit paths at exact DEFAULT_MAX_RESULTS limit must NOT report truncation
+    exact_explicit_out = tools["impact_analysis"].invoke(
+        {"paths": all_paths[:DEFAULT_MAX_RESULTS]}
+    )
+    assert f"Input paths capped at {DEFAULT_MAX_RESULTS}" not in exact_explicit_out
+    assert "Scan: complete" in exact_explicit_out
+
+    # 2. Git-status records at exact DEFAULT_MAX_RESULTS limit must NOT report truncation
+    exact_git_changes = [
+        WorkspaceGitChange(path=p, statuses=("unstaged:M",), unstaged=True)
+        for p in all_paths[:DEFAULT_MAX_RESULTS]
+    ]
+    monkeypatch.setattr(
+        repo_index_mod,
+        "collect_workspace_git_changes",
+        lambda _wd: (True, None, exact_git_changes, False),
+    )
+    exact_git_out = tools["impact_analysis"].invoke({})
+    assert f"Input paths capped at {DEFAULT_MAX_RESULTS}" not in exact_git_out
+    assert "Scan: complete" in exact_git_out
+
+    # 3. More than DEFAULT_MAX_RESULTS Git-status records MUST report input-cap truncation
+    over_git_changes = [
+        WorkspaceGitChange(path=p, statuses=("unstaged:M",), unstaged=True)
+        for p in all_paths
+    ]
+    monkeypatch.setattr(
+        repo_index_mod,
+        "collect_workspace_git_changes",
+        lambda _wd: (True, None, over_git_changes, False),
+    )
+    over_git_out = tools["impact_analysis"].invoke({})
+    assert f"Input paths capped at {DEFAULT_MAX_RESULTS}" in over_git_out
+    assert "Scan: partial (" in over_git_out

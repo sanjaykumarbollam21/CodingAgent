@@ -162,11 +162,14 @@ repo_map: Any = None
 import_graph: Any = None
 symbol_search: Any = None
 symbol_references: Any = None
+impact_analysis: Any = None
 git_status: Any = None
 git_diff: Any = None
 git_log: Any = None
 verify_syntax: Any = None
 run_pytest: Any = None
+run_pyright: Any = None
+run_ruff: Any = None
 create_plan: Any = None
 update_plan_step: Any = None
 get_plan: Any = None
@@ -1636,9 +1639,9 @@ def configure_runtime(
     global CONFIG, WORKDIR, WORKSPACE_ID, model
     global read_file, write_file, glob_search, grep_search, edit_file
     global project_overview, python_outline
-    global repo_map, import_graph, symbol_search, symbol_references
+    global repo_map, import_graph, symbol_search, symbol_references, impact_analysis
     global git_status, git_diff, git_log
-    global verify_syntax, run_pytest
+    global verify_syntax, run_pytest, run_pyright, run_ruff
     global create_plan, update_plan_step, get_plan, clear_plan
     global shell, web_search, save_memory
     global TOOLS, KNOWN_TOOL_NAMES, TOOL_NODE
@@ -1660,7 +1663,7 @@ def configure_runtime(
         WORKDIR
     )
     project_overview, python_outline = create_analysis_tools(WORKDIR)
-    repo_map, import_graph, symbol_search, symbol_references = create_repo_intelligence_tools(
+    repo_map, import_graph, symbol_search, symbol_references, impact_analysis = create_repo_intelligence_tools(
         WORKDIR,
         redact_fn=_redact_secret_text,
     )
@@ -1668,7 +1671,7 @@ def configure_runtime(
         WORKDIR,
         redact_fn=_redact_secret_text,
     )
-    verify_syntax, run_pytest = create_verification_tools(
+    verify_syntax, run_pytest, run_pyright, run_ruff = create_verification_tools(
         WORKDIR,
         redact_fn=_redact_secret_text,
     )
@@ -1702,11 +1705,14 @@ def configure_runtime(
         import_graph,
         symbol_search,
         symbol_references,
+        impact_analysis,
         git_status,
         git_diff,
         git_log,
         verify_syntax,
         run_pytest,
+        run_pyright,
+        run_ruff,
         create_plan,
         update_plan_step,
         get_plan,

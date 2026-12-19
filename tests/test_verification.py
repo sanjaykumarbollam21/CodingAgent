@@ -414,7 +414,7 @@ def test_verify_syntax_valid_broken_and_multi_file_paths(tmp_path: Path) -> None
     (workdir / "pkg" / "broken.py").write_text("def broken(\n    x = 1\n", encoding="utf-8")
 
     tools = create_verification_tools(workdir)
-    assert [t.name for t in tools] == ["verify_syntax", "run_pytest"]
+    assert [t.name for t in tools] == ["verify_syntax", "run_pytest", "run_pyright", "run_ruff"]
     verify_syntax_tool = _get_tool(tools, "verify_syntax")
 
     ok_out = verify_syntax_tool.invoke({"paths": ["pkg/ok.py", "pkg/stub.pyi"]})
@@ -1352,3 +1352,347 @@ def test_finding_8c23_strict_tool_types_and_timeout_bounds(tmp_path: Path, monke
             assert res["messages"][-1].content == "Handled invalid arguments."
             msg = next(m for m in res["messages"] if getattr(m, "tool_call_id", None) == cid)
             assert msg.content.startswith("Error [invalid_arguments]:")
+
+
+def _fake_popen_factory(stdout_bytes: bytes, stderr_bytes: bytes = b"", returncode: int = 0, *, hang: bool = False):
+    import io
+
+    captured_cmds: list[list[str]] = []
+    captured_kwargs: list[dict[str, object]] = []
+
+    class _FakeProc:
+        def __init__(self, argv, **kwargs):
+            captured_cmds.append(list(argv))
+            captured_kwargs.append(dict(kwargs))
+            self.stdout = io.BytesIO(stdout_bytes)
+            self.stderr = io.BytesIO(stderr_bytes)
+            self.pid = 99999
+            self._rc = None if hang else returncode
+
+        def wait(self, timeout=None):
+            if hang:
+                raise subprocess.TimeoutExpired(cmd="fake", timeout=timeout or 1)
+            return self._rc
+
+        def poll(self):
+            return self._rc
+
+        def terminate(self):
+            self._rc = -1
+
+        def kill(self):
+            self._rc = -9
+
+    return _FakeProc, captured_cmds, captured_kwargs
+
+
+def test_run_pyright_and_ruff_success_diagnostics_and_check_only(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import json
+    import tools.verification as tv
+
+    (tmp_path / "app.py").write_text("x: int = 'bad'\n", encoding="utf-8")
+    tools_map = {t.name: t for t in create_verification_tools(tmp_path)}
+    pyright_tool = tools_map["run_pyright"]
+    ruff_tool = tools_map["run_ruff"]
+
+    monkeypatch.setattr(tv, "_resolve_analyzer_command", lambda name, **_kw: [f"C:/tools/{name}.exe"])
+
+    # 1) Pyright pass + fail
+    fake_ok, cmds_ok, kwargs_ok = _fake_popen_factory(
+        json.dumps({"generalDiagnostics": [], "summary": {"errorCount": 0}}).encode("utf-8"),
+        returncode=0,
+    )
+    with patch.object(subprocess, "Popen", fake_ok):
+        out_ok = pyright_tool.invoke({"paths": ["app.py"]})
+    assert "Kind: pyright | Outcome: passed" in out_ok
+    assert "--outputjson" in cmds_ok[0]
+    assert kwargs_ok[0]["shell"] is False
+
+    pyright_fail_payload = {
+        "generalDiagnostics": [
+            {
+                "file": str(tmp_path / "app.py"),
+                "severity": "error",
+                "message": "Type 'str' cannot be assigned to declared type 'int'",
+                "rule": "reportAssignmentType",
+                "range": {"start": {"line": 0, "character": 9}},
+            }
+        ],
+        "summary": {"errorCount": 1},
+    }
+    fake_fail, _, _ = _fake_popen_factory(json.dumps(pyright_fail_payload).encode("utf-8"), returncode=1)
+    with patch.object(subprocess, "Popen", fake_fail):
+        out_fail = pyright_tool.invoke({"paths": ["app.py"]})
+    assert "Kind: pyright | Outcome: failed" in out_fail
+    assert "reportAssignmentType" in out_fail
+    assert "app.py:L1:C10" in out_fail
+
+    # 2) Ruff pass + fail + --no-fix enforcement
+    fake_ruff_ok, cmds_ruff_ok, kwargs_ruff_ok = _fake_popen_factory(b"[]", returncode=0)
+    with patch.object(subprocess, "Popen", fake_ruff_ok):
+        r_ok = ruff_tool.invoke({"paths": ["app.py"], "select": ["E", "F401"]})
+    assert "Kind: ruff | Outcome: passed" in r_ok
+    assert cmds_ruff_ok[0][1:5] == ["check", "--no-fix", "--output-format", "json"]
+    assert "--select" in cmds_ruff_ok[0] and "E,F401" in cmds_ruff_ok[0]
+    assert "--fix" not in cmds_ruff_ok[0]
+    assert kwargs_ruff_ok[0]["shell"] is False
+
+    ruff_fail_payload = [
+        {
+            "filename": str(tmp_path / "app.py"),
+            "code": "F401",
+            "message": "`os` imported but unused",
+            "location": {"row": 1, "column": 8},
+        }
+    ]
+    fake_ruff_fail, _, _ = _fake_popen_factory(json.dumps(ruff_fail_payload).encode("utf-8"), returncode=1)
+    with patch.object(subprocess, "Popen", fake_ruff_fail):
+        r_fail = ruff_tool.invoke({"paths": ["app.py"]})
+    assert "Kind: ruff | Outcome: failed" in r_fail
+    assert "F401" in r_fail
+    assert "app.py:L1:C8" in r_fail
+
+
+def test_run_pyright_and_ruff_reject_cmd_bat_shims_and_handle_missing_executables(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import importlib.util
+    import shutil
+    import sys
+    import tools.verification as tv
+
+    (tmp_path / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    shim_dir = tmp_path / "shims"
+    shim_dir.mkdir()
+    cmd_shim = shim_dir / "pyright.cmd"
+    bat_shim = shim_dir / "ruff.bat"
+    cmd_shim.write_text("@echo off\n", encoding="utf-8")
+    bat_shim.write_text("@echo off\n", encoding="utf-8")
+
+    # Isolated mode (-I) must be included before -m when resolving Python modules
+    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: object())
+    assert tv._resolve_analyzer_command("pyright") == [sys.executable, "-I", "-m", "pyright"]
+    assert tv._resolve_analyzer_command("ruff") == [sys.executable, "-I", "-m", "ruff"]
+
+    fake_mod_ok, mod_cmds, _ = _fake_popen_factory(b"[]", returncode=0)
+    with patch.object(subprocess, "Popen", fake_mod_ok):
+        tv.run_pyright_verification(tmp_path, paths=["mod.py"])
+        tv.run_ruff_verification(tmp_path, paths=["mod.py"])
+    assert mod_cmds[0][:4] == [sys.executable, "-I", "-m", "pyright"]
+    assert mod_cmds[1][:4] == [sys.executable, "-I", "-m", "ruff"]
+
+    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: None)
+    monkeypatch.setattr(shutil, "which", lambda name: str(cmd_shim if name == "pyright" else bat_shim))
+
+    # .cmd and .bat shims must NEVER be resolved or launched
+    if os.name == "nt":
+        assert tv._resolve_analyzer_command("pyright", python_executable=shim_dir / "python.exe") is None
+        assert tv._resolve_analyzer_command("ruff", python_executable=shim_dir / "python.exe") is None
+        assert tv._resolve_analyzer_command("pyright", executable_override=cmd_shim) is None
+
+    monkeypatch.setattr(tv, "_resolve_analyzer_command", lambda *_a, **_kw: None)
+    tools_map = {t.name: t for t in create_verification_tools(tmp_path)}
+    assert tools_map["run_pyright"].invoke({"paths": ["mod.py"]}).startswith("Error [not_found]:")
+    assert tools_map["run_ruff"].invoke({"paths": ["mod.py"]}).startswith("Error [not_found]:")
+
+
+def test_run_pyright_and_ruff_validation_security_timeouts_malformed_json_and_redaction(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from pydantic import ValidationError
+    import tools.verification as tv
+
+    (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (tmp_path / "notes.txt").write_text("hi\n", encoding="utf-8")
+
+    tools_map = {
+        t.name: t
+        for t in create_verification_tools(
+            tmp_path,
+            max_output_chars=1200,
+            redact_fn=lambda s: s.replace("SECRET_VAL", "[REDACTED]"),
+        )
+    }
+    pyright_tool = tools_map["run_pyright"]
+    ruff_tool = tools_map["run_ruff"]
+
+    with patch.object(subprocess, "Popen", side_effect=AssertionError("Must not launch Popen")):
+        for bad_args in ({"timeout_seconds": True}, {"timeout_seconds": "5"}, {"paths": "app.py"}):
+            with pytest.raises(ValidationError):
+                pyright_tool.invoke(bad_args)
+            with pytest.raises(ValidationError):
+                ruff_tool.invoke(bad_args)
+
+        assert pyright_tool.invoke({"paths": ["../escape.py"]}).startswith("Error [path_security]:")
+        assert ruff_tool.invoke({"paths": [".env"]}).startswith("Error [path_security]:")
+        assert pyright_tool.invoke({"paths": ["-flag"]}).startswith("Error [invalid_arguments]:")
+        assert ruff_tool.invoke({"paths": ["notes.txt"]}).startswith("Error [invalid_arguments]:")
+        assert ruff_tool.invoke({"select": ["--fix"]}).startswith("Error [invalid_arguments]:")
+        assert ruff_tool.invoke({"select": ["e501"]}).startswith("Error [invalid_arguments]:")
+        assert ruff_tool.invoke({"select": [f"E{i}" for i in range(21)]}).startswith("Error [invalid_arguments]:")
+        assert pyright_tool.invoke({"timeout_seconds": 999}).startswith("Error [invalid_arguments]:")
+
+    monkeypatch.setattr(tv, "_resolve_analyzer_command", lambda name, **_kw: [f"C:/tools/{name}.exe"])
+
+    # Timeout triggers tree termination and returns Error [timeout]
+    fake_hang, _, _ = _fake_popen_factory(b"", hang=True)
+    with patch.object(subprocess, "Popen", fake_hang), patch.object(tv, "_terminate_process_tree") as mock_kill:
+        t_out = pyright_tool.invoke({"paths": ["app.py"], "timeout_seconds": 1})
+        assert mock_kill.called
+        assert t_out.startswith("Error [timeout]:")
+
+    # Malformed JSON returns Error [command_failed]
+    fake_bad_json, _, _ = _fake_popen_factory(b"{not-json", returncode=1)
+    with patch.object(subprocess, "Popen", fake_bad_json):
+        bad_out = ruff_tool.invoke({"paths": ["app.py"]})
+        assert bad_out.startswith("Error [command_failed]:")
+
+    # Output bounds and secret redaction
+    secret_payload = [
+        {
+            "filename": str(tmp_path / "app.py"),
+            "code": "E999",
+            "message": f"Leaked SECRET_VAL {'x' * 500}",
+            "location": {"row": i + 1, "column": 1},
+        }
+        for i in range(30)
+    ]
+    import json
+    fake_big, _, _ = _fake_popen_factory(json.dumps(secret_payload).encode("utf-8"), returncode=1)
+    with patch.object(subprocess, "Popen", fake_big):
+        bounded_out = ruff_tool.invoke({"paths": ["app.py"]})
+    assert "SECRET_VAL" not in bounded_out
+    assert len(bounded_out) <= 1200
+
+
+def test_run_pyright_and_ruff_agent_non_hitl_recovery_and_execution_report(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import importlib
+    import json
+    from unittest.mock import MagicMock
+    import config as cfg_mod
+    import langchain.chat_models as lcm
+    import tools.verification as tv
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    (tmp_path / "app.py").write_text("x: int = 'bad'\n", encoding="utf-8")
+    fake_cfg = cfg_mod.AppConfig(
+        base_dir=tmp_path,
+        workdir=tmp_path,
+        google_api_key="AIzaFakePhase9ATestKey1234567890",
+        tavily_api_key="",
+        assemblyai_api_key="",
+    )
+    monkeypatch.setattr(cfg_mod, "load_config", lambda *_a, **_kw: fake_cfg)
+    monkeypatch.setattr(tv, "_resolve_analyzer_command", lambda name, **_kw: [f"C:/tools/{name}.exe"])
+
+    scripted = [
+        AIMessage(
+            content="",
+            tool_calls=[
+                {"id": "c_pr", "name": "run_pyright", "args": {"paths": ["app.py"]}},
+                {"id": "c_rf", "name": "run_ruff", "args": {"paths": ["app.py"]}},
+            ],
+        ),
+        AIMessage(content="Found type and lint diagnostics."),
+    ]
+    bound_model = MagicMock()
+    bound_model.invoke.side_effect = lambda *_a, **_kw: scripted.pop(0)
+    fake_model = MagicMock()
+    fake_model.bind_tools.return_value = bound_model
+    monkeypatch.setattr(lcm, "init_chat_model", lambda *_a, **_kw: fake_model)
+
+    import CodingAgent
+
+    importlib.reload(CodingAgent)
+    CodingAgent.PERMISSION_STORE.clear()
+    CodingAgent.RUNTIME_TRACE_STORE.clear()
+
+    pyright_json = json.dumps(
+        {
+            "generalDiagnostics": [
+                {
+                    "file": str(tmp_path / "app.py"),
+                    "severity": "error",
+                    "message": "Type mismatch",
+                    "rule": "reportAssignmentType",
+                    "range": {"start": {"line": 0, "character": 0}},
+                }
+            ]
+        }
+    ).encode("utf-8")
+    ruff_json = b"[]"
+
+    call_idx = {"n": 0}
+
+    class _FakeDualProc:
+        def __init__(self, argv, **_kw):
+            import io
+            call_idx["n"] += 1
+            is_pyright = "pyright" in argv[0]
+            self.stdout = io.BytesIO(pyright_json if is_pyright else ruff_json)
+            self.stderr = io.BytesIO(b"")
+            self.pid = 7777
+            self._rc = 1 if is_pyright else 0
+
+        def wait(self, timeout=None):
+            return self._rc
+
+        def poll(self):
+            return self._rc
+
+    cfg = CodingAgent.build_run_config("t-9a-report")
+    with patch.object(subprocess, "Popen", _FakeDualProc):
+        res, _ = CodingAgent._run_agent_turn("check app.py", cfg, 0)
+
+    assert res is not None
+    assert "__interrupt__" not in res
+    report_text = CodingAgent.get_thread_report(cfg)
+    assert "pyright failed" in report_text
+    assert "ruff passed" in report_text
+    CodingAgent._close_active_checkpointer()
+
+
+def test_run_pyright_and_ruff_use_restricted_env_excluding_secrets(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import tools.verification as tv
+
+    (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.setenv("GOOGLE_API_KEY", "AIzaSecretGoogleKey123456")
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly-secret-token")
+    monkeypatch.setenv("ASSEMBLYAI_API_KEY", "aai-secret-token")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-token")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_secret_token")
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.internal:8080")
+
+    monkeypatch.setattr(tv, "_resolve_analyzer_command", lambda name, **_kw: [f"C:/tools/{name}.exe"])
+    tools_map = {t.name: t for t in create_verification_tools(tmp_path)}
+
+    fake_pr, _, pr_kwargs = _fake_popen_factory(b"{}", returncode=0)
+    with patch.object(subprocess, "Popen", fake_pr):
+        tools_map["run_pyright"].invoke({"paths": ["app.py"]})
+
+    fake_rf, _, rf_kwargs = _fake_popen_factory(b"[]", returncode=0)
+    with patch.object(subprocess, "Popen", fake_rf):
+        tools_map["run_ruff"].invoke({"paths": ["app.py"]})
+
+    for kw in (pr_kwargs[0], rf_kwargs[0]):
+        child_env = kw["env"]
+        assert isinstance(child_env, dict)
+        assert child_env.get("PYTHONDONTWRITEBYTECODE") == "1"
+        assert child_env.get("PIP_NO_INDEX") == "1"
+        assert "PATH" in child_env
+        for secret_key in (
+            "GOOGLE_API_KEY",
+            "TAVILY_API_KEY",
+            "ASSEMBLYAI_API_KEY",
+            "OPENAI_API_KEY",
+            "GITHUB_TOKEN",
+            "HTTP_PROXY",
+        ):
+            assert secret_key not in child_env

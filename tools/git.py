@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import threading
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -928,6 +929,134 @@ def _parse_porcelain_v2_status(
             untracked.append(_sanitize_inline(path, max_len=240))
 
     return branch, tracking_info, staged, unstaged, untracked, unmerged
+
+
+@dataclass(frozen=True)
+class WorkspaceGitChange:
+    """Deduplicated read-only Git working-tree change record."""
+
+    path: str
+    orig_path: str | None = None
+    statuses: tuple[str, ...] = ()
+    staged: bool = False
+    unstaged: bool = False
+    untracked: bool = False
+    unmerged: bool = False
+
+
+def collect_workspace_git_changes(
+    workdir: Path,
+    *,
+    max_capture_bytes: int = DEFAULT_GIT_MAX_CAPTURE_BYTES,
+    timeout_seconds: int = DEFAULT_GIT_TIMEOUT_SECONDS,
+) -> tuple[bool, str | None, list[WorkspaceGitChange], bool]:
+    """Collect deduplicated Git working-tree changes using existing safe Git helpers.
+
+    Returns (is_repo, error_or_non_repo_message, changes, stream_truncated).
+    """
+    resolved_workdir = workdir.resolve()
+    eff_capture_bytes = max(1024, min(int(max_capture_bytes), DEFAULT_GIT_MAX_CAPTURE_BYTES))
+    is_repo, non_repo_msg, config_overrides = _prepare_workspace_repo(
+        resolved_workdir,
+        timeout_seconds=timeout_seconds,
+    )
+    if not is_repo:
+        return False, non_repo_msg or "Not a Git repository.", [], False
+
+    rc, out_b, err_b, stream_truncated = _run_git_bytes(
+        resolved_workdir,
+        [
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "-z",
+            "--untracked-files=all",
+            "--",
+            ".",
+            *_DOTENV_EXCLUDE_PATHSPECS,
+        ],
+        extra_config_args=config_overrides,
+        timeout_seconds=timeout_seconds,
+        max_capture_bytes=eff_capture_bytes,
+    )
+    if rc != 0:
+        err_clean = _sanitize_inline(_decode_git(err_b), max_len=240)
+        return (
+            True,
+            f"Error [command_failed]: git status failed ({err_clean or f'exit code {rc}'}).",
+            [],
+            False,
+        )
+
+    if stream_truncated and out_b and not out_b.endswith(b"\x00"):
+        out_b = out_b.rsplit(b"\x00", 1)[0] + b"\x00" if b"\x00" in out_b else b""
+
+    _branch, _ab, staged, unstaged, untracked, unmerged = _parse_porcelain_v2_status(
+        out_b,
+        resolved_workdir,
+    )
+
+    merged: dict[str, dict[str, Any]] = {}
+
+    def _add_entry(raw_item: str, bucket: str) -> None:
+        code = ""
+        body = raw_item
+        if bucket != "untracked" and raw_item.startswith("["):
+            end_br = raw_item.find("]")
+            if end_br > 1:
+                code = raw_item[1:end_br].strip()
+                body = raw_item[end_br + 1 :].strip()
+        orig_path: str | None = None
+        path = body
+        if " -> " in body:
+            orig_part, new_part = body.split(" -> ", 1)
+            orig_path = orig_part.strip() or None
+            path = new_part.strip()
+        if not path:
+            return
+        key = path.casefold() if os.name == "nt" else path
+        rec = merged.get(key)
+        if rec is None:
+            rec = {
+                "path": path,
+                "orig_path": orig_path,
+                "statuses": [],
+                "staged": False,
+                "unstaged": False,
+                "untracked": False,
+                "unmerged": False,
+            }
+            merged[key] = rec
+        elif orig_path and not rec["orig_path"]:
+            rec["orig_path"] = orig_path
+
+        rec[bucket] = True
+        status_label = f"{bucket}:{code}" if code else bucket
+        if status_label not in rec["statuses"]:
+            rec["statuses"].append(status_label)
+
+    for item in staged:
+        _add_entry(item, "staged")
+    for item in unstaged:
+        _add_entry(item, "unstaged")
+    for item in untracked:
+        _add_entry(item, "untracked")
+    for item in unmerged:
+        _add_entry(item, "unmerged")
+
+    changes = [
+        WorkspaceGitChange(
+            path=rec["path"],
+            orig_path=rec["orig_path"],
+            statuses=tuple(rec["statuses"]),
+            staged=rec["staged"],
+            unstaged=rec["unstaged"],
+            untracked=rec["untracked"],
+            unmerged=rec["unmerged"],
+        )
+        for rec in merged.values()
+    ]
+    return True, None, changes, stream_truncated
 
 
 def create_git_tools(

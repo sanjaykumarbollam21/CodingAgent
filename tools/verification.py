@@ -14,16 +14,18 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import importlib.util
 import json
 import math
 import ntpath
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, get_args
@@ -102,6 +104,9 @@ MAX_VERIFY_COMMAND_LABEL_CHARS: int = 120
 MAX_VERIFY_SUMMARY_CHARS: int = 400
 MAX_PYTEST_KEYWORD_CHARS: int = 120
 MAX_PYTEST_MAXFAIL: int = 100
+MAX_RUFF_SELECT_CODES: int = 20
+
+_RUFF_RULE_CODE_RE = re.compile(r"^[A-Z]{1,8}[0-9]{0,5}$")
 
 MAX_SYNTAX_SCAN_FILES: int = DEFAULT_MAX_INDEX_FILES
 MAX_SYNTAX_SCAN_FILES_LIMIT: int = MAX_INDEX_FILES_LIMIT
@@ -2461,6 +2466,195 @@ def _validate_pytest_keyword(keyword: str | None) -> str | None:
     return cleaned
 
 
+def _validate_timeout_seconds(
+    timeout_seconds: int | None,
+    *,
+    default_timeout: int,
+    max_timeout: int,
+) -> int:
+    """Validate optional timeout_seconds against configured bounds."""
+    if timeout_seconds is not None:
+        if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int):
+            raise ValueError("Error [invalid_arguments]: timeout_seconds must be an integer.")
+        if timeout_seconds <= 0 or timeout_seconds > max_timeout:
+            raise ValueError(
+                f"Error [invalid_arguments]: timeout_seconds must be between 1 and {max_timeout}."
+            )
+        return timeout_seconds
+    return max(1, min(default_timeout, max_timeout))
+
+
+def _validate_analyzer_paths(
+    resolved_workdir: Path,
+    paths: list[str] | None,
+    ignored_dirs: frozenset[str],
+) -> list[str]:
+    """Validate optional workspace-relative file/directory paths for static analyzers."""
+    if paths is None:
+        return []
+    if not isinstance(paths, list) or not paths:
+        raise ValueError(
+            "Error [invalid_arguments]: paths must be a non-empty list of workspace paths."
+        )
+    if len(paths) > MAX_EXPLICIT_SYNTAX_PATHS:
+        raise ValueError(
+            f"Error [invalid_arguments]: paths cannot exceed {MAX_EXPLICIT_SYNTAX_PATHS} entries."
+        )
+
+    validated: list[str] = []
+    seen: set[str] = set()
+    for raw_entry in paths:
+        if not isinstance(raw_entry, str):
+            raise ValueError("Error [invalid_arguments]: each path must be a string.")
+        cleaned = raw_entry.strip()
+        if not cleaned or "\x00" in cleaned or "\n" in cleaned or "\r" in cleaned:
+            raise ValueError("Error [invalid_arguments]: path must be non-empty single-line text.")
+        if cleaned.startswith("-"):
+            raise ValueError(
+                "Error [invalid_arguments]: path must not start with '-' (option injection is disallowed)."
+            )
+        resolved = resolve_workspace_path(resolved_workdir, cleaned, allow_root=True)
+        if not resolved.exists():
+            raise FileNotFoundError(f"Error [not_found]: '{cleaned}' does not exist.")
+        is_dir = resolved.is_dir()
+        _ensure_not_ignored_scope(
+            resolved, resolved_workdir, cleaned, is_dir=is_dir, ignored_dirs=ignored_dirs
+        )
+        if not is_dir and resolved.suffix.casefold() not in PYTHON_SYNTAX_EXTENSIONS:
+            raise ValueError(
+                f"Error [invalid_arguments]: '{cleaned}' must be a directory or Python (.py/.pyi) file."
+            )
+        rel_target = _to_rel_posix(resolved, resolved_workdir)
+        if rel_target not in seen:
+            seen.add(rel_target)
+            validated.append(rel_target)
+    return validated
+
+
+def _validate_ruff_select(select: list[str] | None) -> list[str]:
+    """Validate optional Ruff rule-code allowlist without permitting CLI option injection."""
+    if select is None:
+        return []
+    if not isinstance(select, list) or not select:
+        raise ValueError(
+            "Error [invalid_arguments]: select must be a non-empty list of Ruff rule codes."
+        )
+    if len(select) > MAX_RUFF_SELECT_CODES:
+        raise ValueError(
+            f"Error [invalid_arguments]: select cannot exceed {MAX_RUFF_SELECT_CODES} rule codes."
+        )
+    validated: list[str] = []
+    seen: set[str] = set()
+    for raw_code in select:
+        if not isinstance(raw_code, str):
+            raise ValueError("Error [invalid_arguments]: each Ruff rule code must be a string.")
+        cleaned = raw_code.strip()
+        if not cleaned or not _RUFF_RULE_CODE_RE.match(cleaned):
+            raise ValueError(
+                f"Error [invalid_arguments]: invalid Ruff rule code {raw_code!r}; "
+                "expected uppercase prefix/code such as 'E', 'F401', or 'UP035'."
+            )
+        if cleaned not in seen:
+            seen.add(cleaned)
+            validated.append(cleaned)
+    return validated
+
+
+def _is_trusted_binary_path(candidate: Path) -> bool:
+    """Return True for regular trusted executable binaries, rejecting .cmd/.bat shims on Windows."""
+    if not candidate.is_file():
+        return False
+    if os.name == "nt":
+        return candidate.suffix.casefold() == ".exe"
+    return os.access(candidate, os.X_OK)
+
+
+def _resolve_analyzer_command(
+    tool_name: Literal["pyright", "ruff"],
+    *,
+    python_executable: str | Path | None = None,
+    executable_override: str | Path | None = None,
+) -> list[str] | None:
+    """Resolve a trusted local analyzer via active Python module or .exe binary (no .cmd/.bat/npx)."""
+    if executable_override is not None:
+        cand = Path(executable_override)
+        return [str(cand)] if _is_trusted_binary_path(cand) else None
+
+    py_exe = str(python_executable) if python_executable is not None else sys.executable
+    if python_executable is None and importlib.util.find_spec(tool_name) is not None:
+        return [py_exe, "-I", "-m", tool_name]
+
+    bin_name = f"{tool_name}.exe" if os.name == "nt" else tool_name
+    venv_bin = Path(py_exe).resolve().parent / bin_name
+    if _is_trusted_binary_path(venv_bin):
+        return [str(venv_bin)]
+
+    found = shutil.which(tool_name)
+    if found:
+        found_path = Path(found)
+        if _is_trusted_binary_path(found_path):
+            return [str(found_path)]
+
+    return None
+
+
+def _run_bounded_command(
+    argv: list[str],
+    *,
+    cwd: Path,
+    timeout_seconds: int,
+    max_output_bytes: int,
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, str, int | None, float, bool]:
+    """Execute a command with shell=False, bounded stdout/stderr, and timeout tree cleanup."""
+    creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+    started = time.monotonic()
+    proc: subprocess.Popen[bytes] = subprocess.Popen(
+        argv,
+        cwd=str(cwd),
+        env=dict(env) if env is not None else None,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        shell=False,
+        creationflags=creationflags,
+    )
+
+    stdout_chunks: list[bytes] = []
+    stderr_chunks: list[bytes] = []
+    stdout_truncated = [False]
+    stderr_truncated = [False]
+
+    t_out = threading.Thread(
+        target=_read_stream_bounded,
+        args=(proc.stdout, max_output_bytes, stdout_chunks, stdout_truncated),
+        daemon=True,
+    )
+    t_err = threading.Thread(
+        target=_read_stream_bounded,
+        args=(proc.stderr, max_output_bytes, stderr_chunks, stderr_truncated),
+        daemon=True,
+    )
+    t_out.start()
+    t_err.start()
+
+    timed_out = False
+    try:
+        exit_code: int | None = proc.wait(timeout=timeout_seconds)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _terminate_process_tree(proc)
+        exit_code = proc.poll()
+
+    t_out.join(timeout=2)
+    t_err.join(timeout=2)
+    duration = max(0.0, time.monotonic() - started)
+
+    stdout_text = _decode_bounded_process_stream(stdout_chunks, stdout_truncated[0], max_output_bytes)
+    stderr_text = _decode_bounded_process_stream(stderr_chunks, stderr_truncated[0], max_output_bytes)
+    return stdout_text, stderr_text, exit_code, duration, timed_out
+
+
 def run_pytest_verification(
     workdir: Path,
     *,
@@ -2488,16 +2682,11 @@ def run_pytest_verification(
                 f"Error [invalid_arguments]: maxfail must be between 1 and {MAX_PYTEST_MAXFAIL}."
             )
 
-    if timeout_seconds is not None:
-        if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int):
-            raise ValueError("Error [invalid_arguments]: timeout_seconds must be an integer.")
-        if timeout_seconds <= 0 or timeout_seconds > max_timeout:
-            raise ValueError(
-                f"Error [invalid_arguments]: timeout_seconds must be between 1 and {max_timeout}."
-            )
-        eff_timeout = timeout_seconds
-    else:
-        eff_timeout = max(1, min(default_timeout, max_timeout))
+    eff_timeout = _validate_timeout_seconds(
+        timeout_seconds,
+        default_timeout=default_timeout,
+        max_timeout=max_timeout,
+    )
 
     py_exe = str(python_executable) if python_executable is not None else sys.executable
     config_args = _resolve_pytest_config_args(resolved_workdir)
@@ -2526,19 +2715,15 @@ def run_pytest_verification(
 
     label = f"pytest ({len(targets)} target(s))" if targets else "pytest"
     env = _build_pytest_env()
-    creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
     started = time.monotonic()
 
     try:
-        proc: subprocess.Popen[bytes] = subprocess.Popen(
+        stdout_text, stderr_text, exit_code, duration, timed_out = _run_bounded_command(
             argv,
-            cwd=str(resolved_workdir),
+            cwd=resolved_workdir,
+            timeout_seconds=eff_timeout,
+            max_output_bytes=max_output_bytes,
             env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            shell=False,
-            creationflags=creationflags,
         )
     except FileNotFoundError:
         duration = max(0.0, time.monotonic() - started)
@@ -2577,41 +2762,237 @@ def run_pytest_verification(
             summary="Failed to launch pytest.",
         )
 
-    stdout_chunks: list[bytes] = []
-    stderr_chunks: list[bytes] = []
-    stdout_truncated = [False]
-    stderr_truncated = [False]
-
-    t_out = threading.Thread(
-        target=_read_stream_bounded,
-        args=(proc.stdout, max_output_bytes, stdout_chunks, stdout_truncated),
-        daemon=True,
-    )
-    t_err = threading.Thread(
-        target=_read_stream_bounded,
-        args=(proc.stderr, max_output_bytes, stderr_chunks, stderr_truncated),
-        daemon=True,
-    )
-    t_out.start()
-    t_err.start()
-
-    timed_out = False
-    try:
-        exit_code: int | None = proc.wait(timeout=eff_timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        _terminate_process_tree(proc)
-        exit_code = proc.poll()
-
-    t_out.join(timeout=2)
-    t_err.join(timeout=2)
-    duration = max(0.0, time.monotonic() - started)
-
-    stdout_text = _decode_bounded_process_stream(stdout_chunks, stdout_truncated[0], max_output_bytes)
-    stderr_text = _decode_bounded_process_stream(stderr_chunks, stderr_truncated[0], max_output_bytes)
-
     return diagnose_verification_output(
         "pytest",
+        stdout=stdout_text,
+        stderr=stderr_text,
+        exit_code=exit_code,
+        duration_seconds=duration,
+        command_label=label,
+        workdir=resolved_workdir,
+        redact_fn=redact_fn,
+        timed_out=timed_out,
+    )
+
+
+def run_pyright_verification(
+    workdir: Path,
+    *,
+    paths: list[str] | None = None,
+    timeout_seconds: int | None = None,
+    default_timeout: int = DEFAULT_TIMEOUT_SECONDS,
+    max_timeout: int = DEFAULT_MAX_TIMEOUT_SECONDS,
+    max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
+    ignored_dirs: frozenset[str] = DEFAULT_IGNORED_DIRS,
+    redact_fn: Callable[[str], str] | None = None,
+    python_executable: str | Path | None = None,
+    executable_override: str | Path | None = None,
+) -> VerificationCheckResult:
+    """Execute Pyright (--outputjson) inside workdir using structured args."""
+    resolved_workdir = workdir.resolve()
+    targets = _validate_analyzer_paths(resolved_workdir, paths, ignored_dirs)
+    eff_timeout = _validate_timeout_seconds(
+        timeout_seconds,
+        default_timeout=default_timeout,
+        max_timeout=max_timeout,
+    )
+    label = f"pyright ({len(targets)} target(s))" if targets else "pyright --outputjson"
+    base_cmd = _resolve_analyzer_command(
+        "pyright",
+        python_executable=python_executable,
+        executable_override=executable_override,
+    )
+    if base_cmd is None:
+        diag = _make_diagnostic(
+            "dependency_error",
+            "Pyright is not available as an active Python module or trusted .exe binary.",
+            workdir=resolved_workdir,
+            redact_fn=redact_fn,
+        )
+        return VerificationCheckResult(
+            kind="pyright",
+            outcome="tool_unavailable",
+            command_label=label,
+            exit_code=None,
+            duration_seconds=0.0,
+            diagnostics=(diag,),
+            total_diagnostics=1,
+            summary="Pyright executable/module not found.",
+        )
+
+    py_exe = str(python_executable) if python_executable is not None else sys.executable
+    argv = [
+        *base_cmd,
+        "--outputjson",
+        "--pythonpath",
+        py_exe,
+        *(targets if targets else ["."]),
+    ]
+    started = time.monotonic()
+    try:
+        stdout_text, stderr_text, exit_code, duration, timed_out = _run_bounded_command(
+            argv,
+            cwd=resolved_workdir,
+            timeout_seconds=eff_timeout,
+            max_output_bytes=max_output_bytes,
+            env=_build_pytest_env(),
+        )
+    except FileNotFoundError:
+        duration = max(0.0, time.monotonic() - started)
+        diag = _make_diagnostic(
+            "dependency_error",
+            "Pyright binary could not be executed.",
+            workdir=resolved_workdir,
+            redact_fn=redact_fn,
+        )
+        return VerificationCheckResult(
+            kind="pyright",
+            outcome="tool_unavailable",
+            command_label=label,
+            exit_code=None,
+            duration_seconds=duration,
+            diagnostics=(diag,),
+            total_diagnostics=1,
+            summary="Pyright binary unavailable.",
+        )
+    except OSError as exc:
+        duration = max(0.0, time.monotonic() - started)
+        diag = _make_diagnostic(
+            "infrastructure_failure",
+            f"Failed to launch Pyright process ({type(exc).__name__}).",
+            workdir=resolved_workdir,
+            redact_fn=redact_fn,
+        )
+        return VerificationCheckResult(
+            kind="pyright",
+            outcome="infrastructure_error",
+            command_label=label,
+            exit_code=None,
+            duration_seconds=duration,
+            diagnostics=(diag,),
+            total_diagnostics=1,
+            summary="Failed to launch Pyright.",
+        )
+
+    return diagnose_verification_output(
+        "pyright",
+        stdout=stdout_text,
+        stderr=stderr_text,
+        exit_code=exit_code,
+        duration_seconds=duration,
+        command_label=label,
+        workdir=resolved_workdir,
+        redact_fn=redact_fn,
+        timed_out=timed_out,
+    )
+
+
+def run_ruff_verification(
+    workdir: Path,
+    *,
+    paths: list[str] | None = None,
+    select: list[str] | None = None,
+    timeout_seconds: int | None = None,
+    default_timeout: int = DEFAULT_TIMEOUT_SECONDS,
+    max_timeout: int = DEFAULT_MAX_TIMEOUT_SECONDS,
+    max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
+    ignored_dirs: frozenset[str] = DEFAULT_IGNORED_DIRS,
+    redact_fn: Callable[[str], str] | None = None,
+    python_executable: str | Path | None = None,
+    executable_override: str | Path | None = None,
+) -> VerificationCheckResult:
+    """Execute Ruff in check-only mode (--no-fix --output-format json) inside workdir."""
+    resolved_workdir = workdir.resolve()
+    targets = _validate_analyzer_paths(resolved_workdir, paths, ignored_dirs)
+    clean_select = _validate_ruff_select(select)
+    eff_timeout = _validate_timeout_seconds(
+        timeout_seconds,
+        default_timeout=default_timeout,
+        max_timeout=max_timeout,
+    )
+    label = f"ruff check ({len(targets)} target(s))" if targets else "ruff check --no-fix"
+    base_cmd = _resolve_analyzer_command(
+        "ruff",
+        python_executable=python_executable,
+        executable_override=executable_override,
+    )
+    if base_cmd is None:
+        diag = _make_diagnostic(
+            "dependency_error",
+            "Ruff is not available as an active Python module or trusted .exe binary.",
+            workdir=resolved_workdir,
+            redact_fn=redact_fn,
+        )
+        return VerificationCheckResult(
+            kind="ruff",
+            outcome="tool_unavailable",
+            command_label=label,
+            exit_code=None,
+            duration_seconds=0.0,
+            diagnostics=(diag,),
+            total_diagnostics=1,
+            summary="Ruff executable/module not found.",
+        )
+
+    argv: list[str] = [
+        *base_cmd,
+        "check",
+        "--no-fix",
+        "--output-format",
+        "json",
+    ]
+    if clean_select:
+        argv.extend(["--select", ",".join(clean_select)])
+    argv.extend(targets if targets else ["."])
+
+    started = time.monotonic()
+    try:
+        stdout_text, stderr_text, exit_code, duration, timed_out = _run_bounded_command(
+            argv,
+            cwd=resolved_workdir,
+            timeout_seconds=eff_timeout,
+            max_output_bytes=max_output_bytes,
+            env=_build_pytest_env(),
+        )
+    except FileNotFoundError:
+        duration = max(0.0, time.monotonic() - started)
+        diag = _make_diagnostic(
+            "dependency_error",
+            "Ruff binary could not be executed.",
+            workdir=resolved_workdir,
+            redact_fn=redact_fn,
+        )
+        return VerificationCheckResult(
+            kind="ruff",
+            outcome="tool_unavailable",
+            command_label=label,
+            exit_code=None,
+            duration_seconds=duration,
+            diagnostics=(diag,),
+            total_diagnostics=1,
+            summary="Ruff binary unavailable.",
+        )
+    except OSError as exc:
+        duration = max(0.0, time.monotonic() - started)
+        diag = _make_diagnostic(
+            "infrastructure_failure",
+            f"Failed to launch Ruff process ({type(exc).__name__}).",
+            workdir=resolved_workdir,
+            redact_fn=redact_fn,
+        )
+        return VerificationCheckResult(
+            kind="ruff",
+            outcome="infrastructure_error",
+            command_label=label,
+            exit_code=None,
+            duration_seconds=duration,
+            diagnostics=(diag,),
+            total_diagnostics=1,
+            summary="Failed to launch Ruff.",
+        )
+
+    return diagnose_verification_output(
+        "ruff",
         stdout=stdout_text,
         stderr=stderr_text,
         exit_code=exit_code,
@@ -2695,6 +3076,20 @@ def create_verification_tools(
         except Exception as exc:  # pragma: no cover - defensive boundary
             return _safe_tool_error(exc, "internal_error")
 
+    def _format_subprocess_result(result: VerificationCheckResult) -> str:
+        formatted = format_verification_check(
+            result,
+            max_chars=eff_output_chars,
+            redact_fn=redact_fn,
+        )
+        if result.outcome == "timed_out":
+            return _bound_output(f"Error [timeout]:\n{formatted}", eff_output_chars)
+        if result.outcome == "tool_unavailable":
+            return _bound_output(f"Error [not_found]:\n{formatted}", eff_output_chars)
+        if result.outcome in {"invalid_configuration", "infrastructure_error"}:
+            return _bound_output(f"Error [command_failed]:\n{formatted}", eff_output_chars)
+        return formatted
+
     @tool("run_pytest")
     def run_pytest(
         paths: list[StrictStr] | None = None,
@@ -2726,18 +3121,7 @@ def create_verification_tools(
                 ignored_dirs=ignored_dirs,
                 redact_fn=redact_fn,
             )
-            formatted = format_verification_check(
-                result,
-                max_chars=eff_output_chars,
-                redact_fn=redact_fn,
-            )
-            if result.outcome == "timed_out":
-                return _bound_output(f"Error [timeout]:\n{formatted}", eff_output_chars)
-            if result.outcome == "tool_unavailable":
-                return _bound_output(f"Error [not_found]:\n{formatted}", eff_output_chars)
-            if result.outcome in {"invalid_configuration", "infrastructure_error"}:
-                return _bound_output(f"Error [command_failed]:\n{formatted}", eff_output_chars)
-            return formatted
+            return _format_subprocess_result(result)
         except PathSecurityError as exc:
             return _safe_tool_error(exc, "path_security")
         except FileNotFoundError as exc:
@@ -2750,7 +3134,80 @@ def create_verification_tools(
         except Exception as exc:  # pragma: no cover - defensive boundary
             return _safe_tool_error(exc, "internal_error")
 
-    return [verify_syntax, run_pytest]
+    @tool("run_pyright")
+    def run_pyright(
+        paths: list[StrictStr] | None = None,
+        timeout_seconds: StrictInt | None = None,
+    ) -> str:
+        """Run Pyright static type checking (--outputjson) inside the workspace.
+
+        Args:
+            paths: Optional list of workspace-relative Python (.py/.pyi) files or directories.
+            timeout_seconds: Optional timeout in seconds (1 to configured max).
+        """
+        try:
+            result = run_pyright_verification(
+                resolved_workdir,
+                paths=paths,
+                timeout_seconds=timeout_seconds,
+                default_timeout=default_timeout,
+                max_timeout=max_timeout,
+                max_output_bytes=max_process_output_bytes,
+                ignored_dirs=ignored_dirs,
+                redact_fn=redact_fn,
+            )
+            return _format_subprocess_result(result)
+        except PathSecurityError as exc:
+            return _safe_tool_error(exc, "path_security")
+        except FileNotFoundError as exc:
+            return _safe_tool_error(exc, "not_found")
+        except ValueError as exc:
+            msg = str(exc)
+            if "Error [" in msg:
+                return _sanitize_text(msg, workdir=resolved_workdir, redact_fn=redact_fn, max_chars=eff_output_chars)
+            return _safe_tool_error(exc, "invalid_arguments")
+        except Exception as exc:  # pragma: no cover - defensive boundary
+            return _safe_tool_error(exc, "internal_error")
+
+    @tool("run_ruff")
+    def run_ruff(
+        paths: list[StrictStr] | None = None,
+        select: list[StrictStr] | None = None,
+        timeout_seconds: StrictInt | None = None,
+    ) -> str:
+        """Run Ruff static linter in check-only mode (--no-fix) inside the workspace.
+
+        Args:
+            paths: Optional list of workspace-relative Python (.py/.pyi) files or directories.
+            select: Optional list of up to 20 Ruff rule codes (uppercase prefix/code like 'E', 'F401', 'UP035').
+            timeout_seconds: Optional timeout in seconds (1 to configured max).
+        """
+        try:
+            result = run_ruff_verification(
+                resolved_workdir,
+                paths=paths,
+                select=select,
+                timeout_seconds=timeout_seconds,
+                default_timeout=default_timeout,
+                max_timeout=max_timeout,
+                max_output_bytes=max_process_output_bytes,
+                ignored_dirs=ignored_dirs,
+                redact_fn=redact_fn,
+            )
+            return _format_subprocess_result(result)
+        except PathSecurityError as exc:
+            return _safe_tool_error(exc, "path_security")
+        except FileNotFoundError as exc:
+            return _safe_tool_error(exc, "not_found")
+        except ValueError as exc:
+            msg = str(exc)
+            if "Error [" in msg:
+                return _sanitize_text(msg, workdir=resolved_workdir, redact_fn=redact_fn, max_chars=eff_output_chars)
+            return _safe_tool_error(exc, "invalid_arguments")
+        except Exception as exc:  # pragma: no cover - defensive boundary
+            return _safe_tool_error(exc, "internal_error")
+
+    return [verify_syntax, run_pytest, run_pyright, run_ruff]
 
 
 __all__ = [
@@ -2768,6 +3225,7 @@ __all__ = [
     "MAX_EXPLICIT_SYNTAX_PATHS",
     "MAX_PYTEST_KEYWORD_CHARS",
     "MAX_PYTEST_MAXFAIL",
+    "MAX_RUFF_SELECT_CODES",
     "MAX_SYNTAX_SCAN_DEADLINE_SECONDS",
     "MAX_SYNTAX_SCAN_FILES",
     "MAX_SYNTAX_SCAN_FILES_LIMIT",
@@ -2790,6 +3248,8 @@ __all__ = [
     "parse_pyright_json",
     "parse_pytest_output",
     "parse_ruff_json",
+    "run_pyright_verification",
     "run_pytest_verification",
+    "run_ruff_verification",
     "run_verify_syntax",
 ]
