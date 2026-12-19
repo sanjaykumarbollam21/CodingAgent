@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import IO, Any, Union
 
@@ -98,6 +99,14 @@ def build_restricted_env(source_env: dict[str, str] | None = None) -> dict[str, 
     restricted["PYTHONUTF8"] = "1"
     restricted["PYTHONIOENCODING"] = "utf-8"
     return restricted
+
+
+def _apply_redaction(
+    text: str,
+    redact_fn: Callable[[str], str] | None = None,
+) -> str:
+    """Apply optional secret redaction before returning terminal output."""
+    return redact_fn(text) if redact_fn is not None else text
 
 
 def _normalize_commands(commands: Union[str, list[str]]) -> tuple[str, bool]:
@@ -248,18 +257,19 @@ def run_terminal_command(
     default_timeout: int = DEFAULT_TIMEOUT_SECONDS,
     max_timeout: int = DEFAULT_MAX_TIMEOUT_SECONDS,
     max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
+    redact_fn: Callable[[str], str] | None = None,
 ) -> str:
     """Execute a command inside workdir with timeout, env filtering, and output limits."""
     resolved_workdir = workdir.resolve()
     command_str, multi_command = _normalize_commands(commands)
     if not command_str:
-        return "Status: error\nExit code: N/A\nError: commands must not be empty."
+        return _apply_redaction("Status: error\nExit code: N/A\nError: commands must not be empty.", redact_fn)
     if "\x00" in command_str:
-        return "Status: error\nExit code: N/A\nError: commands contain invalid NUL byte."
+        return _apply_redaction("Status: error\nExit code: N/A\nError: commands contain invalid NUL byte.", redact_fn)
 
     effective_timeout = default_timeout if timeout_seconds is None else timeout_seconds
     if effective_timeout <= 0:
-        return "Status: error\nExit code: N/A\nError: timeout_seconds must be positive."
+        return _apply_redaction("Status: error\nExit code: N/A\nError: timeout_seconds must be positive.", redact_fn)
     effective_timeout = min(effective_timeout, max_timeout)
 
     target_cwd = resolved_workdir
@@ -267,11 +277,17 @@ def run_terminal_command(
         try:
             target_cwd = resolve_workspace_path(resolved_workdir, working_dir, allow_root=True)
         except PathSecurityError as exc:
-            return f"Status: error\nExit code: N/A\n{exc}"
+            return _apply_redaction(f"Status: error\nExit code: N/A\n{exc}", redact_fn)
         if not target_cwd.exists():
-            return f"Status: error\nExit code: N/A\nError: working directory {working_dir} does not exist."
+            return _apply_redaction(
+                f"Status: error\nExit code: N/A\nError: working directory {working_dir} does not exist.",
+                redact_fn,
+            )
         if not target_cwd.is_dir():
-            return f"Status: error\nExit code: N/A\nError: working directory {working_dir} is not a directory."
+            return _apply_redaction(
+                f"Status: error\nExit code: N/A\nError: working directory {working_dir} is not a directory.",
+                redact_fn,
+            )
 
     popen_args, exe_name = _build_popen_args(command_str, force_shell=multi_command)
     env = build_restricted_env()
@@ -291,18 +307,20 @@ def run_terminal_command(
             creationflags=creationflags,
         )
     except FileNotFoundError:
-        return (
+        return _apply_redaction(
             f"Status: launch_error\n"
             f"Exit code: N/A\n"
             f"Working directory: {rel_cwd}\n"
-            f"Error: executable not found: {exe_name}"
+            f"Error: executable not found: {exe_name}",
+            redact_fn,
         )
     except OSError as exc:
-        return (
+        return _apply_redaction(
             f"Status: launch_error\n"
             f"Exit code: N/A\n"
             f"Working directory: {rel_cwd}\n"
-            f"Error: failed to start process: {exc}"
+            f"Error: failed to start process: {exc}",
+            redact_fn,
         )
 
     stdout_chunks: list[bytes] = []
@@ -340,22 +358,24 @@ def run_terminal_command(
     if timed_out:
         status = "timeout"
         exit_str = str(exit_code) if exit_code is not None else "N/A"
-        return (
+        return _apply_redaction(
             f"Status: {status}\n"
             f"Exit code: {exit_str}\n"
             f"Working directory: {rel_cwd}\n"
             f"Error: command timed out after {effective_timeout}s and was terminated.\n"
             f"Stdout:\n{stdout_text}\n"
-            f"Stderr:\n{stderr_text}"
+            f"Stderr:\n{stderr_text}",
+            redact_fn,
         )
 
     status = "success" if exit_code == 0 else "failed"
-    return (
+    return _apply_redaction(
         f"Status: {status}\n"
         f"Exit code: {exit_code}\n"
         f"Working directory: {rel_cwd}\n"
         f"Stdout:\n{stdout_text}\n"
-        f"Stderr:\n{stderr_text}"
+        f"Stderr:\n{stderr_text}",
+        redact_fn,
     )
 
 
@@ -365,6 +385,7 @@ def create_terminal_tool(
     default_timeout: int = DEFAULT_TIMEOUT_SECONDS,
     max_timeout: int = DEFAULT_MAX_TIMEOUT_SECONDS,
     max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
+    redact_fn: Callable[[str], str] | None = None,
 ):
     """Create a workspace-rooted terminal execution tool preserving the 'terminal' name."""
     resolved_workdir = workdir.resolve()
@@ -388,6 +409,7 @@ def create_terminal_tool(
             default_timeout=default_timeout,
             max_timeout=max_timeout,
             max_output_bytes=max_output_bytes,
+            redact_fn=redact_fn,
         )
 
     return terminal

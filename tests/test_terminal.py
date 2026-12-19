@@ -270,3 +270,35 @@ def test_approval_integration_and_denied_command_not_executed(
         )
     finally:
         os.chdir(orig_cwd)
+
+
+def test_terminal_secret_redaction_and_default_no_redactor(tmp_path: Path) -> None:
+    from agent.approval_preview import default_redact_text
+
+    ws = tmp_path / "term_redact_ws"
+    ws.mkdir()
+
+    # 1. Default redact_fn=None preserves backward-compatible raw output
+    raw_tool = create_terminal_tool(ws)
+    raw_out = raw_tool.invoke(
+        {"commands": f'"{sys.executable}" -c "print(\'api_key=RAW_SECRET_123456\'); print(\'hello_world\')"'}
+    )
+    assert "RAW_SECRET_123456" in raw_out
+    assert "hello_world" in raw_out
+
+    # 2. With redact_fn provided, secrets in stdout/stderr are redacted while normal output stays intact
+    redacted_tool = create_terminal_tool(ws, redact_fn=default_redact_text)
+    safe_out = redacted_tool.invoke(
+        {"commands": f'"{sys.executable}" -c "import sys; print(\'api_key=RAW_SECRET_123456\'); print(\'hello_world\'); print(\'token=ghp_1234567890abcdefghijklmnop\', file=sys.stderr)"'}
+    )
+    assert "RAW_SECRET_123456" not in safe_out
+    assert "ghp_1234567890abcdefghijklmnop" not in safe_out
+    assert "[REDACTED]" in safe_out
+    assert "hello_world" in safe_out
+
+    # 3. Error text is also redacted when redact_fn is provided
+    err_out = redacted_tool.invoke(
+        {"commands": "echo ok", "working_dir": "missing_api_key=TOPSECRET999"}
+    )
+    assert "TOPSECRET999" not in err_out
+    assert "[REDACTED]" in err_out

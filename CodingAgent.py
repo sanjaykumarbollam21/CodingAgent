@@ -1686,7 +1686,7 @@ def configure_runtime(
         redact_fn=_redact_secret_text,
     )
     create_plan, update_plan_step, get_plan, clear_plan = create_planning_tools()
-    shell = create_terminal_tool(WORKDIR)
+    shell = create_terminal_tool(WORKDIR, redact_fn=_redact_secret_text)
 
     tavily_api_key = CONFIG.tavily_api_key
     web_search = (

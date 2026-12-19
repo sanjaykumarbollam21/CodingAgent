@@ -23,21 +23,22 @@ START ─▶ llm ─▶ route ─┬─ (no tool calls) ────────
 
 1. **Part 1 — LLM & Workspace Tools (`WORKDIR = my_project` by default)**:
    - **Filesystem tools:** `read_file`, `write_file`, `edit_file`, `glob_search`, `grep_search` (workspace-scoped, blocks `.env`/`.env.*` and external symlinks/junctions)
-   - **Repository intelligence tools:** `project_overview`, `python_outline`, `repo_map`, `import_graph`, `symbol_search`, `symbol_references` (AST-based, non-executing)
-   - **Read-only Git tools:** `git_status`, `git_diff`, `git_log` (confined to `WORKDIR`)
-   - **Planning tools:** `create_plan`, `update_plan_step`, `get_plan`, `clear_plan` (in-thread planning state; does not modify workspace files)
-   - **Verification tools:** `verify_syntax` (static AST syntax check) and `run_pytest` (approval-gated structured pytest runner)
-   - **Terminal and web search tools:** `terminal` (executed inside `WORKDIR`; runs with current Windows user permissions, not an OS security sandbox) and `tavily_search` (optional `TavilySearch`, enabled when `TAVILY_API_KEY` or `tavilyAPI` is set)
+   - **Repository intelligence tools:** `project_overview`, `python_outline`, `repo_map`, `import_graph`, `symbol_search`, `symbol_references`, `impact_analysis` (AST-based, non-executing; `repo_map` prioritizes structurally important modules when truncated, `project_overview` and `python_outline` enforce bounded output and top-level definition priority, and `impact_analysis` reports affected modules and advisory test targets from explicit paths or deduplicated Git working-tree changes)
+   - **Read-only Git tools:** `git_status`, `git_diff`, `git_log` (confined to `WORKDIR`, neutralizing repo hooks/includes)
+   - **Planning tools:** `create_plan`, `update_plan_step`, `get_plan`, `clear_plan` (in-thread dependency-aware planning state; `create_plan` accepts string titles or structured steps with `id`, `depends_on`, advisory `target_files`, and suggested `verification`; `update_plan_step` enforces prerequisite completion; does not modify workspace files)
+   - **Verification tools:** `verify_syntax` (static AST syntax check), `run_pyright` and `run_ruff` (read-only static type and `--no-fix` lint checks via isolated `-I -m` or trusted `.exe` binaries with restricted environments), and `run_pytest` (approval-gated structured pytest runner)
+   - **Terminal and web search tools:** `terminal` (executed inside `WORKDIR` with restricted environment and secret redaction; runs with current Windows user permissions, not an OS security sandbox) and `tavily_search` (optional `TavilySearch`, enabled when `TAVILY_API_KEY` or `tavilyAPI` is set)
    - **Memory:** `save_memory` (appends user preferences and corrections to `MEMORY.md` in the active `WORKDIR` without an approval prompt)
 2. **Part 2 — Human-in-the-Loop, Persistence & Memory**:
    - **Permission gating**: Risky tools (`write_file`, `edit_file`, `run_pytest`, `terminal`, `tavily_search`) pause at `human_review` using `langgraph.types.interrupt(...)` and resume via `Command(resume=answer)`:
      1. **Yes (once)** — approve this call once
      2. **Always (allow ...)** — applies to the exact normalized tool name and arguments, is scoped to the current thread, and exists only within the current process (`PERMISSION_STORE` does not survive application restarts)
      3. **No (deny this action)** — reject the tool call and return a denial `ToolMessage` to the LLM
-   - **SQLite Checkpoints, Isolation & Restart Recovery**: `WorkspaceScopedSqliteSaver` persists conversation history, `task_plan`, `change_state`, `failure_state`, and `trace_state` across restarts in `CONFIG.base_dir/.codingagent/checkpoints.db`, isolated by workspace and `--thread` ID. When resuming after a restart:
+   - **SQLite Checkpoints, Context Compaction & Restart Recovery**: `WorkspaceScopedSqliteSaver` persists conversation history, `task_plan`, `change_state`, `failure_state`, and `trace_state` across restarts in `CONFIG.base_dir/.codingagent/checkpoints.db`, isolated by workspace and `--thread` ID. `build_model_messages()` projects bounded conversation context while preserving verification/error/partial-scan notices and compacting superseded duplicate read-only tool outputs without mutating checkpoints. `system_prompt()` surfaces recalculated `Execution Strategy Guidance` (ready, in-progress, waiting, and blocked steps) and turn failure/denial context while treating `task_plan` strictly as untrusted tracking data. When resuming after a restart:
      - Restored pending approvals require explicit confirmation again (with pre-approval `FileSnapshot` checks).
      - Interrupted `tools` execution (such as `terminal` or `run_pytest`, which may have already had side effects) requires explicit user confirmation before resuming.
      - Process-scoped `"Always"` approvals (`PERMISSION_STORE`) and uncaught runtime error traces (`RUNTIME_TRACE_STORE`) do not persist across restarts.
+     - Restored `task_plan` readiness is recalculated from persisted step statuses without auto-completing steps or replaying interrupted mutations.
    - **Checkpoints vs. `CLAUDE.md` / `MEMORY.md`**: SQLite checkpoints (`CONFIG.base_dir/.codingagent/checkpoints.db`) store per-workspace, per-thread conversation and task-resumption state across restarts, whereas `CLAUDE.md` (project rules) and `MEMORY.md` (agent notes) are Markdown files inside the active workspace re-read before every LLM call as context data only.
 3. **Part 3 — Rich Terminal UI**:
    - `show_messages()` streams AI text (`⚪`), tool invocations (`🟢`), and the first line of each tool output.
