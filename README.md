@@ -1,5 +1,7 @@
 # CodingAgent
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 An interactive AI coding agent built with **LangGraph**, **LangChain**, and **Google Gemini** (`google_genai:gemini-3.5-flash-lite`). It combines workspace-scoped file tools, shell execution, optional Tavily web search, human-in-the-loop (HITL) approval, persistent rules/memory, multi-language support (**English**, **Telugu**, **Hindi**), local microphone voice dictation (`/voice`), and text-to-speech (`/tts`).
 
 ## Repository Structure
@@ -118,3 +120,7 @@ Available commands at `>`:
 - `/voice` — record from microphone (press `Enter` to stop) and transcribe via AssemblyAI
 - `/tts` — toggle spoken responses on/off (starts muted by default)
 - `/exit` — quit the agent
+
+## License
+
+CodingAgent is licensed under the MIT License. See [LICENSE](LICENSE) for details.
