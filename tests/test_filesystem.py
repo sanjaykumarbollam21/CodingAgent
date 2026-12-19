@@ -282,9 +282,11 @@ def test_internal_symlink_allowed(tmp_path: Path, monkeypatch) -> None:
     real_file.write_text('print("internal")\n', encoding="utf-8")
     alias = workdir / "alias.py"
 
+    used_mock_fallback = False
     try:
         os.symlink(real_file, alias)
     except OSError:
+        used_mock_fallback = True
         alias.write_text('print("internal")\n', encoding="utf-8")
         orig_is_symlink = Path.is_symlink
         orig_resolve = Path.resolve
@@ -305,6 +307,30 @@ def test_internal_symlink_allowed(tmp_path: Path, monkeypatch) -> None:
             "readlink",
             lambda p, *a, **kw: str(real_file) if Path(p).name == "alias.py" else orig_readlink(p, *a, **kw),
         )
+
+    resolved_workdir = workdir.resolve(strict=False)
+    link_path = alias
+    first_target = link_path.resolve(strict=False)
+    first_is_relative = first_target.is_relative_to(resolved_workdir)
+    raw_readlink = os.readlink(link_path)
+    raw_target = Path(raw_readlink)
+    joined = raw_target if raw_target.is_absolute() else (link_path.parent / raw_target)
+    joined_resolved = joined.resolve(strict=False)
+    is_relative = joined_resolved.is_relative_to(resolved_workdir)
+    print(
+        "\n[diag test_internal_symlink_allowed]",
+        f"resolved_workdir={resolved_workdir!r}",
+        f"link_path={link_path!r}",
+        f"first_target={first_target!r}",
+        f"first_is_relative_to={first_is_relative}",
+        f"symlink_mode={'mocked_fallback' if used_mock_fallback else 'real_symlink'}",
+        f"readlink={raw_readlink!r}",
+        f"raw_target={raw_target!r}",
+        f"joined={joined!r}",
+        f"joined_resolved={joined_resolved!r}",
+        f"is_relative_to={is_relative}",
+        sep="\n  ",
+    )
 
     resolved = resolve_workspace_path(workdir, "alias.py")
     assert resolved == real_file
