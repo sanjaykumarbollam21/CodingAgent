@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import Annotated, Any, Literal
 
 from langchain.tools import tool
@@ -30,6 +31,10 @@ MAX_PLAN_STEPS = 20
 MAX_GOAL_CHARS = 300
 MAX_STEP_TITLE_CHARS = 200
 MAX_STEP_NOTE_CHARS = 300
+MAX_STEP_DEPENDS_ON = 20
+MAX_STEP_TARGET_FILES = 20
+MAX_TARGET_FILE_CHARS = 260
+MAX_VERIFICATION_CHARS = 200
 
 _STATUS_MARKERS: dict[PlanStatus, str] = {
     "pending": "[ ] PENDING",
@@ -78,6 +83,97 @@ def _validate_status(raw: Any) -> PlanStatus:
     return normalized  # type: ignore[return-value]
 
 
+def _validate_target_file(raw: Any) -> str:
+    """Validate an advisory workspace-relative target_files path (rejects absolute/traversal)."""
+    if not isinstance(raw, str):
+        raise PlanValidationError("Error: target_files entries must be strings.")
+    if "\x00" in raw or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise PlanValidationError("Error: target_files entry contains invalid control characters.")
+    cleaned = raw.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    if cleaned.endswith("/"):
+        raise PlanValidationError(
+            f"Error: target_files entry '{raw}' must be a file path, not a directory."
+        )
+    if not cleaned or cleaned == ".":
+        raise PlanValidationError("Error: target_files entry must be a non-empty relative file path.")
+    if len(cleaned) > MAX_TARGET_FILE_CHARS:
+        raise PlanValidationError(
+            f"Error: target_files entry exceeds maximum allowed length ({MAX_TARGET_FILE_CHARS} chars)."
+        )
+    if cleaned.startswith("/") or PureWindowsPath(raw.strip()).is_absolute() or ":" in cleaned.split("/")[0]:
+        raise PlanValidationError(
+            f"Error: target_files entry '{raw}' must be a workspace-relative path, not absolute."
+        )
+    parts = PurePosixPath(cleaned).parts
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise PlanValidationError(
+            f"Error: target_files entry '{raw}' contains invalid traversal or path segments."
+        )
+    return "/".join(parts)
+
+
+def _parse_str_tuple(
+    raw: Any,
+    field_name: str,
+    max_items: int,
+    item_validator: Any,
+) -> tuple[str, ...]:
+    """Validate and deduplicate a bounded sequence of strings."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        raise PlanValidationError(f"Error: {field_name} must be a list of strings.")
+    if len(raw) > max_items:
+        raise PlanValidationError(
+            f"Error: {field_name} cannot exceed {max_items} entries."
+        )
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        val = item_validator(item)
+        if val not in seen:
+            seen.add(val)
+            out.append(val)
+    return tuple(out)
+
+
+def _validate_plan_dependencies(steps: Sequence[PlanStep]) -> None:
+    """Validate step dependency references and reject self-links and cycles."""
+    step_ids = {s.id for s in steps}
+    deps_map = {s.id: s.depends_on for s in steps}
+
+    for step in steps:
+        for dep_id in step.depends_on:
+            if dep_id == step.id:
+                raise PlanValidationError(
+                    f"Error: step '{step.id}' cannot depend on itself."
+                )
+            if dep_id not in step_ids:
+                raise PlanValidationError(
+                    f"Error: step '{step.id}' references unknown prerequisite step '{dep_id}'."
+                )
+
+    state_map: dict[str, int] = {}  # 0/absent=unvisited, 1=visiting, 2=visited
+
+    def _dfs(sid: str) -> None:
+        state_map[sid] = 1
+        for dep_id in deps_map.get(sid, ()):
+            st = state_map.get(dep_id, 0)
+            if st == 1:
+                raise PlanValidationError(
+                    f"Error: circular dependency detected involving step '{dep_id}'."
+                )
+            if st == 0:
+                _dfs(dep_id)
+        state_map[sid] = 2
+
+    for step in steps:
+        if state_map.get(step.id, 0) == 0:
+            _dfs(step.id)
+
+
 @dataclass(frozen=True)
 class PlanStep:
     """Immutable single step inside a TaskPlan."""
@@ -86,14 +182,24 @@ class PlanStep:
     title: str
     status: PlanStatus = "pending"
     note: str = ""
+    depends_on: tuple[str, ...] = ()
+    target_files: tuple[str, ...] = ()
+    verification: str = ""
 
-    def to_dict(self) -> dict[str, str]:
-        return {
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
             "id": self.id,
             "title": self.title,
             "status": self.status,
             "note": self.note,
         }
+        if self.depends_on:
+            out["depends_on"] = list(self.depends_on)
+        if self.target_files:
+            out["target_files"] = list(self.target_files)
+        if self.verification:
+            out["verification"] = self.verification
+        return out
 
     @classmethod
     def from_dict(cls, data: Any) -> PlanStep:
@@ -106,7 +212,31 @@ class PlanStep:
         note = "" if raw_note is None else _sanitize_text(
             raw_note, "step note", MAX_STEP_NOTE_CHARS, allow_empty=True
         )
-        return cls(id=step_id, title=title, status=status, note=note)
+        depends_on = _parse_str_tuple(
+            data.get("depends_on"),
+            "depends_on",
+            MAX_STEP_DEPENDS_ON,
+            lambda x: _sanitize_text(x, "depends_on step id", 32),
+        )
+        target_files = _parse_str_tuple(
+            data.get("target_files"),
+            "target_files",
+            MAX_STEP_TARGET_FILES,
+            _validate_target_file,
+        )
+        raw_ver = data.get("verification", "")
+        verification = "" if raw_ver is None else _sanitize_text(
+            raw_ver, "verification", MAX_VERIFICATION_CHARS, allow_empty=True
+        )
+        return cls(
+            id=step_id,
+            title=title,
+            status=status,
+            note=note,
+            depends_on=depends_on,
+            target_files=target_files,
+            verification=verification,
+        )
 
 
 @dataclass(frozen=True)
@@ -144,14 +274,15 @@ class TaskPlan:
                 raise PlanValidationError(f"Error: duplicate step id '{step.id}'.")
             seen_ids.add(step.id)
             parsed_steps.append(step)
+        _validate_plan_dependencies(parsed_steps)
         return cls(goal=goal, steps=tuple(parsed_steps))
 
 
-def create_task_plan(goal: str, steps: Sequence[str]) -> TaskPlan:
+def create_task_plan(goal: str, steps: Sequence[str | Mapping[str, Any]]) -> TaskPlan:
     """Create a validated TaskPlan with all steps initialized as pending."""
     clean_goal = _sanitize_text(goal, "goal", MAX_GOAL_CHARS)
     if not isinstance(steps, Sequence) or isinstance(steps, (str, bytes)):
-        raise PlanValidationError("Error: steps must be a non-empty list of step titles.")
+        raise PlanValidationError("Error: steps must be a non-empty list of step titles or objects.")
     if not steps:
         raise PlanValidationError("Error: plan must include at least one step.")
     if len(steps) > MAX_PLAN_STEPS:
@@ -160,10 +291,59 @@ def create_task_plan(goal: str, steps: Sequence[str]) -> TaskPlan:
         )
 
     plan_steps: list[PlanStep] = []
-    for idx, raw_title in enumerate(steps, start=1):
-        title = _sanitize_text(raw_title, f"step {idx} title", MAX_STEP_TITLE_CHARS)
-        plan_steps.append(PlanStep(id=f"step-{idx}", title=title, status="pending", note=""))
+    seen_ids: set[str] = set()
+    for idx, raw_item in enumerate(steps, start=1):
+        if isinstance(raw_item, str):
+            step = PlanStep(
+                id=f"step-{idx}",
+                title=_sanitize_text(raw_item, f"step {idx} title", MAX_STEP_TITLE_CHARS),
+                status="pending",
+                note="",
+            )
+        elif isinstance(raw_item, Mapping):
+            raw_id = raw_item.get("id")
+            step_id = (
+                f"step-{idx}"
+                if raw_id is None
+                else _sanitize_text(raw_id, f"step {idx} id", 32)
+            )
+            title = _sanitize_text(raw_item.get("title"), f"step {idx} title", MAX_STEP_TITLE_CHARS)
+            depends_on = _parse_str_tuple(
+                raw_item.get("depends_on"),
+                f"step {idx} depends_on",
+                MAX_STEP_DEPENDS_ON,
+                lambda x: _sanitize_text(x, "depends_on step id", 32),
+            )
+            target_files = _parse_str_tuple(
+                raw_item.get("target_files"),
+                f"step {idx} target_files",
+                MAX_STEP_TARGET_FILES,
+                _validate_target_file,
+            )
+            raw_ver = raw_item.get("verification", "")
+            verification = "" if raw_ver is None else _sanitize_text(
+                raw_ver, f"step {idx} verification", MAX_VERIFICATION_CHARS, allow_empty=True
+            )
+            step = PlanStep(
+                id=step_id,
+                title=title,
+                status="pending",
+                note="",
+                depends_on=depends_on,
+                target_files=target_files,
+                verification=verification,
+            )
+        else:
+            raise PlanValidationError(
+                f"Error: step {idx} must be a string title or step object."
+            )
 
+        if step.id in seen_ids:
+            raise PlanValidationError(f"Error: duplicate step id '{step.id}'.")
+        seen_ids.add(step.id)
+        plan_steps.append(step)
+
+    _validate_plan_dependencies(plan_steps)
     return TaskPlan(goal=clean_goal, steps=tuple(plan_steps))
 
 
@@ -180,6 +360,7 @@ def update_task_plan_step(
     if note is not None:
         clean_note = _sanitize_text(note, "note", MAX_STEP_NOTE_CHARS, allow_empty=True)
 
+    status_by_id = {s.id: s.status for s in plan.steps}
     found = False
     updated_steps: list[PlanStep] = []
     for step in plan.steps:
@@ -194,6 +375,16 @@ def update_task_plan_step(
                 f"'{next_status}'. Set to 'in_progress' to reopen or create a new plan."
             )
 
+        if next_status in {"in_progress", "completed"} and step.depends_on:
+            incomplete = [
+                dep for dep in step.depends_on if status_by_id.get(dep) != "completed"
+            ]
+            if incomplete:
+                raise PlanValidationError(
+                    f"Error: cannot mark step '{clean_id}' as '{next_status}' while "
+                    f"prerequisite step(s) remain incomplete: {', '.join(incomplete)}."
+                )
+
         if clean_note is not None:
             final_note = clean_note
         elif step.status == "blocked" and next_status != "blocked":
@@ -202,13 +393,155 @@ def update_task_plan_step(
             final_note = step.note
 
         updated_steps.append(
-            PlanStep(id=step.id, title=step.title, status=next_status, note=final_note)
+            PlanStep(
+                id=step.id,
+                title=step.title,
+                status=next_status,
+                note=final_note,
+                depends_on=step.depends_on,
+                target_files=step.target_files,
+                verification=step.verification,
+            )
         )
 
     if not found:
         raise PlanValidationError(f"Error: unknown step_id '{clean_id}'.")
 
     return TaskPlan(goal=plan.goal, steps=tuple(updated_steps))
+
+
+@dataclass(frozen=True)
+class ExecutionStrategyProjection:
+    """Deterministic, read-only execution readiness projection derived from a TaskPlan."""
+
+    has_plan: bool
+    total_steps: int
+    completed_ids: tuple[str, ...]
+    in_progress_ids: tuple[str, ...]
+    ready_ids: tuple[str, ...]
+    blocked_ids: tuple[str, ...]
+    waiting_pending_ids: tuple[str, ...]
+    next_action_summary: str
+
+
+def project_execution_strategy(
+    raw_plan: Mapping[str, Any] | TaskPlan | None,
+) -> ExecutionStrategyProjection:
+    """Compute a non-mutating readiness and next-action projection for a TaskPlan."""
+    plan = raw_plan if isinstance(raw_plan, TaskPlan) else parse_task_plan(raw_plan)
+    if plan is None or not plan.steps:
+        return ExecutionStrategyProjection(
+            has_plan=False,
+            total_steps=0,
+            completed_ids=(),
+            in_progress_ids=(),
+            ready_ids=(),
+            blocked_ids=(),
+            waiting_pending_ids=(),
+            next_action_summary="No active task plan.",
+        )
+
+    completed_set = {s.id for s in plan.steps if s.status == "completed"}
+    completed_ids: list[str] = []
+    in_progress_ids: list[str] = []
+    ready_ids: list[str] = []
+    blocked_ids: list[str] = []
+    waiting_pending_ids: list[str] = []
+    step_by_id = {s.id: s for s in plan.steps}
+
+    for step in plan.steps:
+        if step.status == "completed":
+            completed_ids.append(step.id)
+        elif step.status == "in_progress":
+            in_progress_ids.append(step.id)
+        elif step.status == "blocked":
+            blocked_ids.append(step.id)
+        else:
+            # pending step: ready only when every prerequisite is completed
+            if all(dep in completed_set for dep in step.depends_on):
+                ready_ids.append(step.id)
+            else:
+                waiting_pending_ids.append(step.id)
+
+    def _step_hint(sid: str) -> str:
+        st = step_by_id[sid]
+        hints: list[str] = []
+        if st.target_files:
+            hints.append(f"advisory files: {', '.join(st.target_files[:3])}")
+        if st.verification:
+            hints.append(f"suggested verification: {st.verification}")
+        return f" ({'; '.join(hints)})" if hints else ""
+
+    if in_progress_ids:
+        summary = f"Continue in-progress step {', '.join(in_progress_ids)}{_step_hint(in_progress_ids[0])}."
+        if ready_ids:
+            summary += f" Ready next: {', '.join(ready_ids)}."
+    elif ready_ids:
+        summary = f"Start ready step {', '.join(ready_ids)}{_step_hint(ready_ids[0])}."
+    elif len(completed_ids) == len(plan.steps):
+        summary = "All plan steps are completed; verify final changes and report observed results."
+    elif blocked_ids and waiting_pending_ids:
+        summary = (
+            f"Blocked step(s): {', '.join(blocked_ids)}; "
+            f"waiting on prerequisites: {', '.join(waiting_pending_ids)}. "
+            "Resolve blockers or update plan status."
+        )
+    elif blocked_ids:
+        summary = f"Blocked step(s): {', '.join(blocked_ids)}; resolve blockers or update plan status."
+    else:
+        summary = (
+            f"Pending step(s) {', '.join(waiting_pending_ids)} are waiting on incomplete prerequisites; "
+            "complete or unblock prerequisites first."
+        )
+
+    return ExecutionStrategyProjection(
+        has_plan=True,
+        total_steps=len(plan.steps),
+        completed_ids=tuple(completed_ids),
+        in_progress_ids=tuple(in_progress_ids),
+        ready_ids=tuple(ready_ids),
+        blocked_ids=tuple(blocked_ids),
+        waiting_pending_ids=tuple(waiting_pending_ids),
+        next_action_summary=summary,
+    )
+
+
+def format_execution_guidance(
+    raw_plan: Mapping[str, Any] | TaskPlan | None,
+    *,
+    turn_failures: int = 0,
+    turn_denials: int = 0,
+    recovery_exhausted: bool = False,
+) -> str:
+    """Format concise step-aware execution guidance when an active TaskPlan exists."""
+    proj = project_execution_strategy(raw_plan)
+    if not proj.has_plan:
+        return ""
+
+    status_parts = [
+        f"Ready: {', '.join(proj.ready_ids) if proj.ready_ids else 'none'}",
+        f"In-progress: {', '.join(proj.in_progress_ids) if proj.in_progress_ids else 'none'}",
+        f"Waiting: {', '.join(proj.waiting_pending_ids) if proj.waiting_pending_ids else 'none'}",
+        f"Blocked: {', '.join(proj.blocked_ids) if proj.blocked_ids else 'none'}",
+        f"Completed: {', '.join(proj.completed_ids) if proj.completed_ids else 'none'}",
+    ]
+    lines = [
+        "Execution Strategy Guidance:",
+        f"  - {' | '.join(status_parts)}",
+        f"  - Next Action: {proj.next_action_summary}",
+        "  - Prefer ready or in-progress steps; do not start waiting or explicitly blocked steps until their prerequisites or blockers are resolved.",
+        "  - Treat target_files as advisory context (not authorization) and verification as a suggested check (not proof of passing).",
+        "  - Use relevant tools (read_file, grep_search, repo_map, impact_analysis, edit_file, write_file, verify_syntax, run_pyright, run_ruff, run_pytest), update status via update_plan_step, and reassess readiness after completing prerequisites.",
+    ]
+    if turn_failures > 0 or turn_denials > 0 or recovery_exhausted:
+        exhausted_note = " (recovery exhausted)" if recovery_exhausted else ""
+        lines.append(
+            f"  - Turn Failure/Denial Context: {turn_failures} tool failure(s), "
+            f"{turn_denials} approval denial(s){exhausted_note}. "
+            "Do not mark failed or denied steps completed and do not retry denied operations; "
+            "reassess the plan or mark affected step 'blocked' via update_plan_step."
+        )
+    return "\n".join(lines)
 
 
 def parse_task_plan(raw_plan: Mapping[str, Any] | TaskPlan | None) -> TaskPlan | None:
@@ -245,6 +578,15 @@ def format_task_plan(raw_plan: Mapping[str, Any] | TaskPlan | None) -> str:
     for step in plan.steps:
         marker = _STATUS_MARKERS[step.status]
         line = f"  - {step.id} {marker}: {step.title}"
+        meta_parts: list[str] = []
+        if step.depends_on:
+            meta_parts.append(f"depends_on: {', '.join(step.depends_on)}")
+        if step.target_files:
+            meta_parts.append(f"files: {', '.join(step.target_files)}")
+        if step.verification:
+            meta_parts.append(f"verify: {step.verification}")
+        if meta_parts:
+            line += f" [{' | '.join(meta_parts)}]"
         if step.note:
             line += f" (note: {step.note})"
         lines.append(line)
@@ -257,14 +599,16 @@ def create_planning_tools() -> list:
     @tool
     def create_plan(
         goal: str,
-        steps: list[str],
+        steps: list[str | dict[str, Any]],
         tool_call_id: Annotated[str, InjectedToolCallId],
         config: RunnableConfig,
         task_plan: Annotated[dict[str, Any] | None, InjectedState("task_plan")] = None,
     ) -> Command | ToolMessage:
         """Create or replace the active task plan for this conversation thread.
 
-        All steps start as 'pending'. Use step IDs ('step-1', 'step-2', ...) with update_plan_step.
+        All steps start as 'pending'. Legacy string steps receive generated IDs
+        ('step-1', 'step-2', ...); structured step objects may provide custom IDs,
+        'depends_on', 'target_files', and 'verification'. Use step IDs with update_plan_step.
         """
         _ = task_plan
         if get_thread_id(config) is None:

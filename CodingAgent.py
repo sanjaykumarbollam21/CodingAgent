@@ -84,6 +84,7 @@ from agent.planning import (
     create_planning_tools,
     format_task_plan,
     parse_task_plan,
+    project_execution_strategy,
 )
 from agent.prompts import build_system_prompt
 from agent.reports import build_execution_report, format_execution_report
@@ -243,6 +244,9 @@ def system_prompt(
     task_plan: Mapping[str, Any] | None = None,
     *,
     repair_feedback: str | None = None,
+    turn_failures: int = 0,
+    turn_denials: int = 0,
+    recovery_exhausted: bool = False,
 ) -> SystemMessage:
     """Our rules, plus CLAUDE.md, MEMORY.md, and the active thread's task plan.
     Read again before every LLM call."""
@@ -252,6 +256,9 @@ def system_prompt(
         supported_languages=SUPPORTED_LANGUAGES,
         task_plan=task_plan,
         repair_feedback=repair_feedback,
+        turn_failures=turn_failures,
+        turn_denials=turn_denials,
+        recovery_exhausted=recovery_exhausted,
     )
 
 class AgentState(MessagesState):
@@ -274,6 +281,9 @@ def llm(state: AgentState, config: RunnableConfig | None = None):
     sys_msg = system_prompt(
         task_plan=state.get("task_plan"),
         repair_feedback=fs.pending_repair_feedback,
+        turn_failures=fs.total_turn_failures,
+        turn_denials=len(fs.denied_signatures),
+        recovery_exhausted=fs.recovery_exhausted,
     )
     projected_messages = build_model_messages(
         sys_msg,
@@ -2577,8 +2587,17 @@ def _inspect_and_recover_session(config: RunnableConfig, thread_id: str) -> int:
     plan = parse_task_plan(values.get("task_plan"))
     plan_note = ""
     if plan is not None and plan.steps:
-        done_cnt = sum(1 for s in plan.steps if s.status == "completed")
-        plan_note = f" | Plan: {done_cnt}/{len(plan.steps)} step(s) completed"
+        proj = project_execution_strategy(plan)
+        detail_parts: list[str] = [f"{len(proj.completed_ids)}/{proj.total_steps} step(s) completed"]
+        if proj.in_progress_ids:
+            detail_parts.append(f"{len(proj.in_progress_ids)} in_progress ({', '.join(proj.in_progress_ids)})")
+        if proj.ready_ids:
+            detail_parts.append(f"{len(proj.ready_ids)} ready ({', '.join(proj.ready_ids)})")
+        if proj.waiting_pending_ids:
+            detail_parts.append(f"{len(proj.waiting_pending_ids)} waiting ({', '.join(proj.waiting_pending_ids)})")
+        if proj.blocked_ids:
+            detail_parts.append(f"{len(proj.blocked_ids)} blocked ({', '.join(proj.blocked_ids)})")
+        plan_note = " | Plan: " + ", ".join(detail_parts)
     console.print(
         f"[cyan]Resumed saved thread '{escape(thread_id)}' ({shown} message(s){plan_note}).[/]"
     )
