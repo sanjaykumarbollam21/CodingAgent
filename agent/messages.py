@@ -25,6 +25,7 @@ _MIN_COMPACT_BODY_CHARS = 80
 
 _IMPORTANT_LINE_MARKERS: tuple[str, ...] = (
     "error:",
+    "error [",
     "exception",
     "traceback",
     "failed",
@@ -33,6 +34,37 @@ _IMPORTANT_LINE_MARKERS: tuple[str, ...] = (
     "exit code",
     "timed out",
     "denied",
+    "warning:",
+    "partial (",
+    "partial scan",
+    "truncated",
+    "result budget notice",
+    "confirmed_import",
+    "ambiguous_import",
+    "diagnostics",
+    "violations",
+    "passed",
+    "modified",
+    "created",
+    "rolled back",
+)
+
+_DEDUP_READONLY_TOOLS: frozenset[str] = frozenset(
+    {
+        "read_file",
+        "glob_search",
+        "grep_search",
+        "project_overview",
+        "python_outline",
+        "repo_map",
+        "import_graph",
+        "symbol_search",
+        "symbol_references",
+        "impact_analysis",
+        "git_status",
+        "git_diff",
+        "git_log",
+    }
 )
 
 
@@ -247,7 +279,7 @@ def compact_tool_message(
         if stripped and any(tok in lowered for tok in _IMPORTANT_LINE_MARKERS):
             if stripped not in important_lines:
                 important_lines.append(stripped[:160])
-        if len(important_lines) >= 3:
+        if len(important_lines) >= 5:
             break
 
     status_block = ""
@@ -453,21 +485,87 @@ def build_model_messages(
         compact_tool_chars,
         redact_fn=redact_fn,
     )
+
+    # Identify latest occurrences of identical large read-only tool outputs
+    # across the conversation so superseded older ToolMessages can be compacted to pointers.
+    def _call_dedup_key(tmsg: ToolMessage) -> tuple[str, str] | None:
+        tname = str(getattr(tmsg, "name", "") or "").strip()
+        if tname not in _DEDUP_READONLY_TOOLS:
+            return None
+        body = _extract_content_text(tmsg.content)
+        if redact_fn is not None:
+            body = redact_fn(body)
+        if len(body) > 250:
+            return ("body", f"{tname}:{body}")
+        return None
+
+    seen_latest_keys: set[tuple[str, str]] = set()
+    for group in current_turn.groups:
+        if group.messages and isinstance(group.messages[0], AIMessage):
+            for msg in group.messages[1:]:
+                if isinstance(msg, ToolMessage):
+                    dkey = _call_dedup_key(msg)
+                    if dkey is not None:
+                        seen_latest_keys.add(dkey)
+
     current_msgs = current_turn.all_messages()
     used_chars = sum(estimate_message_chars(m) for m in current_msgs)
 
+    def _dedup_and_compact_prior_turn(
+        turn: ConversationTurn,
+        tool_cap: int,
+    ) -> tuple[ConversationTurn, list[tuple[str, str]]]:
+        new_groups: list[MessageGroup] = []
+        added_keys: list[tuple[str, str]] = []
+        for group in turn.groups:
+            if group.messages and isinstance(group.messages[0], AIMessage):
+                ai_msg = group.messages[0]
+                new_msgs: list[BaseMessage] = [ai_msg]
+                for msg in group.messages[1:]:
+                    if isinstance(msg, ToolMessage):
+                        dkey = _call_dedup_key(msg)
+                        if dkey is not None and dkey in seen_latest_keys:
+                            raw_len = len(_extract_content_text(msg.content))
+                            tname = str(getattr(msg, "name", "") or "tool")
+                            pointer = (
+                                f"[Compacted duplicate {tname} output ({raw_len} chars); "
+                                "superseded by newer result later in conversation]"
+                            )
+                            if len(pointer) > tool_cap:
+                                pointer = pointer[:tool_cap]
+                            new_msgs.append(msg.model_copy(update={"content": pointer}))
+                        else:
+                            if dkey is not None:
+                                added_keys.append(dkey)
+                            text = _extract_content_text(msg.content)
+                            if len(text) > tool_cap or redact_fn is not None:
+                                new_msgs.append(
+                                    compact_tool_message(msg, tool_cap, redact_fn=redact_fn)
+                                )
+                            else:
+                                new_msgs.append(msg)
+                    else:
+                        new_msgs.append(msg)
+                new_groups.append(MessageGroup(messages=tuple(new_msgs), is_human=group.is_human))
+            else:
+                new_groups.append(group)
+        return ConversationTurn(groups=tuple(new_groups)), added_keys
+
     max_prior_count = max(0, max_retained_turns - 1)
     retained_prior: list[ConversationTurn] = []
+    tight_tool_cap = min(compact_tool_chars, 1200)
     for turn in reversed(prior_turns):
         if len(retained_prior) >= max_prior_count:
             break
-        compacted_prior = _compact_turn_tool_messages(
-            turn, compact_tool_chars, redact_fn=redact_fn
-        )
+        compacted_prior, added_keys = _dedup_and_compact_prior_turn(turn, compact_tool_chars)
         turn_chars = sum(estimate_message_chars(m) for m in compacted_prior.all_messages())
+        if used_chars + turn_chars > history_budget and tight_tool_cap < compact_tool_chars:
+            compacted_prior, added_keys = _dedup_and_compact_prior_turn(turn, tight_tool_cap)
+            turn_chars = sum(estimate_message_chars(m) for m in compacted_prior.all_messages())
         if used_chars + turn_chars > history_budget:
             break
         retained_prior.append(compacted_prior)
+        seen_latest_keys.update(added_keys)
         used_chars += turn_chars
 
     retained_prior.reverse()

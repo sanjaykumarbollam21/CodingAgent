@@ -23,6 +23,7 @@ from tools.filesystem import (
 DEFAULT_OVERVIEW_MAX_DEPTH = 3
 DEFAULT_OVERVIEW_MAX_ENTRIES = 80
 MAX_OVERVIEW_ENTRIES = 5000
+MAX_OVERVIEW_CHARS = 16000
 DEFAULT_OUTLINE_MAX_ITEMS = 200
 MAX_OUTLINE_CHARS = 30000
 _MAX_OUTLINE_SIG_CHARS = 160
@@ -188,6 +189,20 @@ def _truncate_text(text: str, max_len: int) -> str:
     return text[: max_len - 3].rstrip() + "..."
 
 
+def _bound_analysis_output(text: str, max_chars: int, notice: str) -> str:
+    """Bound text to max_chars on a clean line boundary when possible."""
+    if len(text) <= max_chars:
+        return text
+    budget = max_chars - len(notice)
+    if budget <= 0:
+        return text[:max_chars]
+    head = text[:budget]
+    nl = head.rfind("\n")
+    if nl > budget // 2:
+        head = head[:nl]
+    return head.rstrip() + notice
+
+
 def _format_arg_list(args: ast.arguments) -> str:
     """Format an AST function parameter list concisely without executing code."""
     parts: list[str] = []
@@ -210,65 +225,119 @@ def _format_arg_list(args: ast.arguments) -> str:
     return ", ".join(parts)
 
 
+def _format_ast_stmt_line(stmt: ast.stmt, indent: int) -> str | None:
+    """Format a single AST import, class, or function header line."""
+    pad = "  " * indent
+    end_line = getattr(stmt, "end_lineno", stmt.lineno) or stmt.lineno
+    if isinstance(stmt, ast.Import):
+        names = _truncate_text(
+            ", ".join(
+                f"{alias.name} as {alias.asname}" if alias.asname else alias.name
+                for alias in stmt.names
+            ),
+            _MAX_OUTLINE_SIG_CHARS,
+        )
+        return f"{pad}import {names} (L{stmt.lineno})"
+    if isinstance(stmt, ast.ImportFrom):
+        mod = "." * stmt.level + (stmt.module or "")
+        names = _truncate_text(
+            ", ".join(
+                f"{alias.name} as {alias.asname}" if alias.asname else alias.name
+                for alias in stmt.names
+            ),
+            _MAX_OUTLINE_SIG_CHARS,
+        )
+        return f"{pad}from {mod} import {names} (L{stmt.lineno})"
+    if isinstance(stmt, ast.ClassDef):
+        bases = _truncate_text(
+            ", ".join(ast.unparse(b) for b in stmt.bases),
+            _MAX_OUTLINE_META_CHARS,
+        )
+        base_str = f"({bases})" if bases else ""
+        return f"{pad}class {stmt.name}{base_str} (L{stmt.lineno}-L{end_line})"
+    if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        prefix = "async def" if isinstance(stmt, ast.AsyncFunctionDef) else "def"
+        sig = _truncate_text(_format_arg_list(stmt.args), _MAX_OUTLINE_SIG_CHARS)
+        ret = (
+            f" -> {_truncate_text(ast.unparse(stmt.returns), _MAX_OUTLINE_META_CHARS)}"
+            if stmt.returns is not None
+            else ""
+        )
+        decs = (
+            " @" + _truncate_text(", @".join(ast.unparse(d) for d in stmt.decorator_list), _MAX_OUTLINE_META_CHARS)
+            if stmt.decorator_list
+            else ""
+        )
+        return f"{pad}{prefix} {stmt.name}({sig}){ret}{decs} (L{stmt.lineno}-L{end_line})"
+    return None
+
+
 def _collect_ast_outline(
     body: list[ast.stmt],
     indent: int,
     out: list[str],
     max_items: int,
 ) -> bool:
-    """Walk top-level and nested AST statements, returning True if truncated."""
-    pad = "  " * indent
-    for stmt in body:
-        if len(out) >= max_items:
-            return True
-
-        end_line = getattr(stmt, "end_lineno", stmt.lineno) or stmt.lineno
-        if isinstance(stmt, ast.Import):
-            names = _truncate_text(
-                ", ".join(
-                    f"{alias.name} as {alias.asname}" if alias.asname else alias.name
-                    for alias in stmt.names
-                ),
-                _MAX_OUTLINE_SIG_CHARS,
-            )
-            out.append(f"{pad}import {names} (L{stmt.lineno})")
-        elif isinstance(stmt, ast.ImportFrom):
-            mod = "." * stmt.level + (stmt.module or "")
-            names = _truncate_text(
-                ", ".join(
-                    f"{alias.name} as {alias.asname}" if alias.asname else alias.name
-                    for alias in stmt.names
-                ),
-                _MAX_OUTLINE_SIG_CHARS,
-            )
-            out.append(f"{pad}from {mod} import {names} (L{stmt.lineno})")
-        elif isinstance(stmt, ast.ClassDef):
-            bases = _truncate_text(
-                ", ".join(ast.unparse(b) for b in stmt.bases),
-                _MAX_OUTLINE_META_CHARS,
-            )
-            base_str = f"({bases})" if bases else ""
-            out.append(f"{pad}class {stmt.name}{base_str} (L{stmt.lineno}-L{end_line})")
-            if _collect_ast_outline(stmt.body, indent + 1, out, max_items):
+    """Walk top-level and nested AST statements, prioritizing top-level definitions."""
+    if indent > 0:
+        for stmt in body:
+            line = _format_ast_stmt_line(stmt, indent)
+            if line is None:
+                continue
+            if len(out) >= max_items:
                 return True
-        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            prefix = "async def" if isinstance(stmt, ast.AsyncFunctionDef) else "def"
-            sig = _truncate_text(_format_arg_list(stmt.args), _MAX_OUTLINE_SIG_CHARS)
-            ret = (
-                f" -> {_truncate_text(ast.unparse(stmt.returns), _MAX_OUTLINE_META_CHARS)}"
-                if stmt.returns is not None
-                else ""
-            )
-            decs = (
-                " @" + _truncate_text(", @".join(ast.unparse(d) for d in stmt.decorator_list), _MAX_OUTLINE_META_CHARS)
-                if stmt.decorator_list
-                else ""
-            )
-            out.append(f"{pad}{prefix} {stmt.name}({sig}){ret}{decs} (L{stmt.lineno}-L{end_line})")
-            if _collect_ast_outline(stmt.body, indent + 1, out, max_items):
-                return True
+            out.append(line)
+            if isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                if _collect_ast_outline(stmt.body, indent + 1, out, max_items):
+                    return True
+        return False
 
-    return False
+    # Top-level pass: prioritize ClassDef/FunctionDef/AsyncFunctionDef over imports,
+    # then use remaining capacity for imports and nested definitions while preserving source order.
+    top_defs: list[tuple[int, ast.stmt, str]] = []
+    top_imports: list[tuple[int, ast.stmt, str]] = []
+    for pos, stmt in enumerate(body):
+        line = _format_ast_stmt_line(stmt, 0)
+        if line is None:
+            continue
+        if isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            top_defs.append((pos, stmt, line))
+        else:
+            top_imports.append((pos, stmt, line))
+
+    truncated = False
+    kept_defs = top_defs[:max_items]
+    if len(top_defs) > max_items:
+        truncated = True
+
+    import_budget = max(0, max_items - len(kept_defs))
+    kept_imports = top_imports[:import_budget]
+    if len(top_imports) > import_budget:
+        truncated = True
+
+    kept_top = sorted(kept_defs + kept_imports, key=lambda item: item[0])
+    nested_budget = max(0, max_items - len(kept_top))
+    nested_by_idx: list[list[str]] = [[] for _ in kept_top]
+    for idx, (_, stmt, _) in enumerate(kept_top):
+        if not isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if nested_budget <= 0:
+            probe: list[str] = []
+            if _collect_ast_outline(stmt.body, 1, probe, 1) or probe:
+                truncated = True
+            continue
+        child_lines: list[str] = []
+        child_trunc = _collect_ast_outline(stmt.body, 1, child_lines, nested_budget)
+        nested_by_idx[idx] = child_lines
+        nested_budget -= len(child_lines)
+        if child_trunc:
+            truncated = True
+
+    for (_, _, top_line), children in zip(kept_top, nested_by_idx):
+        out.append(top_line)
+        out.extend(children)
+
+    return truncated
 
 
 def create_analysis_tools(
@@ -276,11 +345,13 @@ def create_analysis_tools(
     *,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     max_overview_entries: int = MAX_OVERVIEW_ENTRIES,
+    max_overview_chars: int = MAX_OVERVIEW_CHARS,
     max_outline_chars: int = MAX_OUTLINE_CHARS,
     ignored_dirs: frozenset[str] = DEFAULT_IGNORED_DIRS,
 ) -> list:
     """Create read-only project discovery and Python AST outline tools rooted at workdir."""
     resolved_workdir = workdir.resolve()
+    eff_overview_chars = max(200, int(max_overview_chars))
 
     @tool
     def project_overview(
@@ -441,7 +512,12 @@ def create_analysis_tools(
                 )
             sections.append(f"Directory Structure (max_depth={eff_depth}):\n{tree_block}")
 
-            return "\n\n".join(sections)
+            raw_overview = "\n\n".join(sections)
+            return _bound_analysis_output(
+                raw_overview,
+                eff_overview_chars,
+                f"\n... (overview truncated at {eff_overview_chars} chars)",
+            )
         except (PathSecurityError, OSError) as exc:
             msg = str(exc)
             return msg if msg.startswith("Error:") else f"Error: {msg}"

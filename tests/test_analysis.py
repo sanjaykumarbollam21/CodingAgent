@@ -314,3 +314,96 @@ def test_project_overview_enforces_visit_budget_and_reports_partial_counts(tmp_p
     assert f"Scanned Counts (partial; stopped at visit limit of {MAX_OVERVIEW_ENTRIES} entries" in overview
     assert f"partial scan: stopped after visiting {MAX_OVERVIEW_ENTRIES} entries" in overview
     assert ".venv" not in overview
+
+
+def test_project_overview_enforces_character_budget_cleanly(tmp_path: Path) -> None:
+    from tools.analysis import create_analysis_tools
+
+    ws = tmp_path / "overview_char_ws"
+    ws.mkdir()
+    for i in range(60):
+        (ws / f"very_long_module_filename_for_overview_budget_test_{i:02d}.py").write_text(
+            "x = 1\n", encoding="utf-8"
+        )
+
+    tools = {t.name: t for t in create_analysis_tools(ws, max_overview_chars=500)}
+    out = tools["project_overview"].invoke({"max_depth": 2, "max_entries": 100})
+
+    assert len(out) <= 500
+    assert "... (overview truncated at 500 chars)" in out
+
+
+def test_python_outline_prioritizes_top_level_definitions_over_large_early_class(tmp_path: Path) -> None:
+    ws = tmp_path / "outline_prio_ws"
+    ws.mkdir()
+    methods = "\n".join(f"    def method_{i}(self) -> int:\n        return {i}" for i in range(40))
+    (ws / "big.py").write_text(
+        f"class HugeEarlyClass:\n{methods}\n\nclass LaterImportantClass:\n    def run(self) -> None:\n        pass\n\ndef later_top_level_fn() -> int:\n    return 1\n",
+        encoding="utf-8",
+    )
+
+    tools = _analysis_map(ws)
+    out = tools["python_outline"].invoke({"file_path": "big.py", "max_items": 10})
+
+    assert "class HugeEarlyClass" in out
+    assert "class LaterImportantClass" in out
+    assert "def later_top_level_fn()" in out
+    assert "def method_0(self)" in out
+    assert "... (outline truncated at 10 items)" in out
+
+
+def test_python_outline_prioritizes_top_level_defs_over_many_imports(tmp_path: Path) -> None:
+    ws = tmp_path / "outline_imports_ws"
+    ws.mkdir()
+    imports_block = "\n".join(f"import mod_{i}" for i in range(210))
+    (ws / "heavy_imports.py").write_text(
+        f"{imports_block}\n\nclass CoreService:\n    def handle(self) -> None:\n        pass\n\ndef run_app() -> int:\n    return 0\n\nasync def fetch_data() -> int:\n    return 1\n",
+        encoding="utf-8",
+    )
+
+    tools = _analysis_map(ws)
+    out = tools["python_outline"].invoke({"file_path": "heavy_imports.py"})
+
+    assert "class CoreService" in out
+    assert "def run_app()" in out
+    assert "async def fetch_data()" in out
+    assert "import mod_0" in out
+    assert "import mod_209" not in out
+    assert out.index("import mod_0") < out.index("class CoreService") < out.index("def run_app()") < out.index("async def fetch_data()")
+    assert "... (outline truncated at 200 items)" in out
+
+
+def test_python_outline_nested_non_outlineable_statements_do_not_trigger_false_truncation(tmp_path: Path) -> None:
+    ws = tmp_path / "outline_nested_exact_ws"
+    ws.mkdir()
+    (ws / "exact.py").write_text(
+        "class Box:\n"
+        "    def m1(self) -> int:\n"
+        "        return 1\n"
+        "    x = 10\n"
+        "    y = 20\n",
+        encoding="utf-8",
+    )
+    (ws / "over.py").write_text(
+        "class Box:\n"
+        "    def m1(self) -> int:\n"
+        "        return 1\n"
+        "    x = 10\n"
+        "    def m2(self) -> int:\n"
+        "        return 2\n",
+        encoding="utf-8",
+    )
+
+    tools = _analysis_map(ws)
+    # max_items=2 fits `class Box` + `def m1`; trailing `x = 10`, `y = 20` are non-outlineable
+    exact_out = tools["python_outline"].invoke({"file_path": "exact.py", "max_items": 2})
+    assert "class Box" in exact_out
+    assert "def m1(self)" in exact_out
+    assert "truncated" not in exact_out
+
+    # max_items=2 with a second outlineable `def m2` after `x = 10` MUST report truncation
+    over_out = tools["python_outline"].invoke({"file_path": "over.py", "max_items": 2})
+    assert "class Box" in over_out
+    assert "def m1(self)" in over_out
+    assert "def m2(self)" not in over_out
+    assert "... (outline truncated at 2 items)" in over_out

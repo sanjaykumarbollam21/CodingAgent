@@ -1976,6 +1976,29 @@ def _discover_test_targets(
     return changed_tests, confirmed_test_importers, heuristic_test_matches, supporting_conftest
 
 
+_ENTRY_MODULE_STEMS: frozenset[str] = frozenset({"__main__", "main", "app", "cli", "server"})
+
+
+def _repo_map_relevance_key(
+    mod: ModuleRecord,
+    snap: RepoIndexSnapshot,
+) -> tuple[int, int, int, int, str]:
+    """Deterministic structural relevance key for truncated repo_map output."""
+    confirmed_in = sum(
+        1 for e in snap.reverse_adj.get(mod.rel_path, ()) if e.classification == "local"
+    )
+    confirmed_out = sum(
+        1 for e in snap.forward_adj.get(mod.rel_path, ()) if e.classification == "local"
+    )
+    is_entry = (
+        1
+        if (mod.is_package or Path(mod.rel_path).stem.casefold() in _ENTRY_MODULE_STEMS)
+        else 0
+    )
+    score = (confirmed_in * 4) + (is_entry * 3) + min(confirmed_out, 5)
+    return (-score, -confirmed_in, -is_entry, -confirmed_out, mod.rel_path)
+
+
 def create_repo_intelligence_tools(
     workdir: Path,
     *,
@@ -4014,8 +4037,16 @@ def create_repo_intelligence_tools(
         if not mod_list:
             lines.append("Modules: (no Python modules found)")
         else:
-            shown = mod_list[:eff_max]
-            lines.append(f"Modules ({len(shown)} of {total_mods}):")
+            is_mod_truncated = total_mods > eff_max
+            if is_mod_truncated:
+                ranked = sorted(mod_list, key=lambda m: _repo_map_relevance_key(m, snap))
+                shown = ranked[:eff_max]
+                lines.append(
+                    f"Modules ({len(shown)} of {total_mods}, ordered by structural relevance):"
+                )
+            else:
+                shown = mod_list
+                lines.append(f"Modules ({len(shown)} of {total_mods}):")
             for mod in shown:
                 fwd_cnt = len(snap.forward_adj.get(mod.rel_path, ()))
                 rev_cnt = len(snap.reverse_adj.get(mod.rel_path, ()))
@@ -4048,7 +4079,9 @@ def create_repo_intelligence_tools(
                     elif mod.symbols_truncated:
                         lines.append("    ... (symbols omitted; truncated)")
             if total_mods > eff_max:
-                lines.append(f"  ... ({total_mods - eff_max} additional module(s) omitted; max_modules={eff_max})")
+                lines.append(
+                    f"  ... ({total_mods - eff_max} additional module(s) omitted; max_modules={eff_max}, prioritized by relevance)"
+                )
 
         if snap.skipped_unreadable:
             lines.append("Skipped/Unreadable Files:")

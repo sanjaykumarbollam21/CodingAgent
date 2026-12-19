@@ -382,3 +382,152 @@ def test_coding_agent_checkpoint_immutability_planning_hitl_and_clear(
         assert len(agent.claude_code.get_state(other_cfg).values["messages"]) == 2
     finally:
         os.chdir(orig_cwd)
+
+
+def test_compact_tool_message_preserves_verification_and_partial_scan_markers() -> None:
+    middle_noise = "\n".join(f"  pkg/leaf_{i:03d}.py -> pkg.leaf_{i:03d}" for i in range(120))
+    content = (
+        "Change Impact Analysis (Source: explicit paths)\n"
+        f"{middle_noise}\n"
+        "Partial Scan Warning: results may be incomplete (file limit reached).\n"
+        "Result Budget Notice: total results truncated (15 item(s) omitted).\n"
+        "Verification pytest failed: 2 failed, 10 passed\n"
+        "Tail summary line.\n"
+    )
+    msg = ToolMessage(content=content, tool_call_id="t_ver", name="impact_analysis")
+    compacted = compact_tool_message(msg, max_chars=700)
+
+    c_text = str(compacted.content)
+    assert len(c_text) <= 700
+    assert "Partial Scan Warning:" in c_text
+    assert "Result Budget Notice:" in c_text
+    assert "Verification pytest failed" in c_text
+    assert msg.content == content  # original untouched
+
+
+def test_build_model_messages_deduplicates_superseded_outputs_and_tightens_prior_turns() -> None:
+    repeated_body = "Repository Python Map\n" + ("  mod_x.py -> mod_x\n" * 80)
+    msgs = [
+        HumanMessage(content="Turn 1 inspect"),
+        AIMessage(
+            content="",
+            tool_calls=[{"name": "repo_map", "args": {"path": "/"}, "id": "rm_1"}],
+        ),
+        ToolMessage(content=repeated_body, tool_call_id="rm_1", name="repo_map"),
+        AIMessage(content="Inspected repo map."),
+        HumanMessage(content="Turn 2 noisy"),
+        AIMessage(
+            content="",
+            tool_calls=[{"name": "read_file", "args": {"file_path": "big.txt"}, "id": "rf_1"}],
+        ),
+        ToolMessage(content=("NOISE_LINE\n" * 400), tool_call_id="rf_1", name="read_file"),
+        AIMessage(content="Read big.txt."),
+        HumanMessage(content="Turn 3 current"),
+        AIMessage(
+            content="",
+            tool_calls=[{"name": "repo_map", "args": {"path": "/"}, "id": "rm_2"}],
+        ),
+        ToolMessage(content=repeated_body, tool_call_id="rm_2", name="repo_map"),
+    ]
+    sys_msg = SystemMessage(content="System prompt")
+
+    proj1 = build_model_messages(
+        sys_msg,
+        msgs,
+        max_prompt_chars=5200,
+        safety_margin_chars=400,
+        compact_tool_chars=2500,
+        max_current_tool_chars=2500,
+    )
+    proj2 = build_model_messages(
+        sys_msg,
+        msgs,
+        max_prompt_chars=5200,
+        safety_margin_chars=400,
+        compact_tool_chars=2500,
+        max_current_tool_chars=2500,
+    )
+
+    # Deterministic across repeated runs and strictly within budget
+    assert [m.content for m in proj1] == [m.content for m in proj2]
+    assert sum(estimate_message_chars(m) for m in proj1) + 400 <= 5200
+
+    # Current turn keeps its ToolMessage intact (bounded by max_current_tool_chars)
+    t_map = {m.tool_call_id: m for m in proj1 if isinstance(m, ToolMessage)}
+    assert "rm_2" in t_map
+    assert "Repository Python Map" in str(t_map["rm_2"].content)
+    assert str(t_map["rm_2"].content) == repeated_body
+
+    # Superseded Turn 1 repo_map is compacted to a pointer while keeping valid pairing
+    assert "rm_1" in t_map
+    assert "superseded by newer result" in str(t_map["rm_1"].content).lower()
+
+    # Turn 2 noisy ToolMessage was tightened to fit within history_budget
+    assert "rf_1" in t_map
+    assert "compacted" in str(t_map["rf_1"].content).lower()
+
+
+def test_build_model_messages_oversized_current_human_raises_prompt_budget_error() -> None:
+    import pytest
+
+    with pytest.raises(PromptBudgetError):
+        build_model_messages(
+            SystemMessage(content="Sys"),
+            [HumanMessage(content="X" * 2000)],
+            max_prompt_chars=1000,
+            safety_margin_chars=100,
+        )
+
+
+def test_build_model_messages_dedup_requires_readonly_and_exact_matching_body() -> None:
+    body_v1 = "FILE_CONTENT_V1\n" + ("alpha = 1\n" * 40)
+    body_v2 = "FILE_CONTENT_V2\n" + ("beta = 2\n" * 40)
+    non_ro_body = "PYTEST_RUN_OUTPUT\n" + ("passed test_x\n" * 40)
+    msgs = [
+        # 1. Identical read_file args, DIFFERENT outputs -> MUST NOT deduplicate
+        HumanMessage(content="Turn 1"),
+        AIMessage(
+            content="",
+            tool_calls=[
+                {"name": "read_file", "args": {"file_path": "app.py"}, "id": "rf_v1"},
+                {"name": "run_pytest", "args": {"paths": ["tests"]}, "id": "pt_1"},
+            ],
+        ),
+        ToolMessage(content=body_v1, tool_call_id="rf_v1", name="read_file"),
+        ToolMessage(content=non_ro_body, tool_call_id="pt_1", name="run_pytest"),
+        AIMessage(content="Saw v1 and pytest."),
+        # 2. Current turn has different read_file output + identical non-read-only run_pytest output
+        HumanMessage(content="Turn 2"),
+        AIMessage(
+            content="",
+            tool_calls=[
+                {"name": "read_file", "args": {"file_path": "app.py"}, "id": "rf_v2"},
+                {"name": "run_pytest", "args": {"paths": ["tests"]}, "id": "pt_2"},
+            ],
+        ),
+        ToolMessage(content=body_v2, tool_call_id="rf_v2", name="read_file"),
+        ToolMessage(content=non_ro_body, tool_call_id="pt_2", name="run_pytest"),
+    ]
+
+    proj = build_model_messages(
+        SystemMessage(content="Sys"),
+        msgs,
+        max_prompt_chars=20000,
+        safety_margin_chars=1000,
+        compact_tool_chars=6000,
+    )
+    t_map = {m.tool_call_id: m for m in proj if isinstance(m, ToolMessage)}
+
+    # Identical args with different outputs: both retained verbatim
+    assert str(t_map["rf_v1"].content) == body_v1
+    assert str(t_map["rf_v2"].content) == body_v2
+    # Identical outputs from non-read-only tool: neither replaced with duplicate pointer
+    assert str(t_map["pt_1"].content) == non_ro_body
+    assert str(t_map["pt_2"].content) == non_ro_body
+    # Valid AI <-> ToolMessage pairing preserved
+    assert [m.tool_call_id for m in proj if isinstance(m, ToolMessage)] == [
+        "rf_v1",
+        "pt_1",
+        "rf_v2",
+        "pt_2",
+    ]

@@ -2878,3 +2878,50 @@ def test_impact_analysis_input_cap_honesty_exact_vs_exceeded(tmp_path: Path, mon
     over_git_out = tools["impact_analysis"].invoke({})
     assert f"Input paths capped at {DEFAULT_MAX_RESULTS}" in over_git_out
     assert "Scan: partial (" in over_git_out
+
+
+def test_repo_map_relevance_prioritization_and_deterministic_ties(tmp_path: Path) -> None:
+    ws = tmp_path / "repo_map_prio_ws"
+    (ws / "aaa_leaves").mkdir(parents=True)
+    (ws / "zzz_core").mkdir(parents=True)
+
+    # 130 alphabetical leaf modules (> DEFAULT_MAX_MODULES_OUTPUT = 120)
+    for i in range(130):
+        (ws / "aaa_leaves" / f"leaf_{i:03d}.py").write_text(f"VAL_{i} = {i}\n", encoding="utf-8")
+
+    # Structurally important late-alphabet package + entry point + high-in-degree core
+    (ws / "zzz_core" / "__init__.py").write_text(
+        "from .hub import run_hub\n", encoding="utf-8"
+    )
+    (ws / "zzz_core" / "hub.py").write_text(
+        "def run_hub() -> int:\n    return 1\n", encoding="utf-8"
+    )
+    for j in range(5):
+        (ws / "zzz_core" / f"caller_{j}.py").write_text(
+            "from zzz_core.hub import run_hub\n", encoding="utf-8"
+        )
+    (ws / "zzz_core" / "main.py").write_text(
+        "from zzz_core.hub import run_hub\n", encoding="utf-8"
+    )
+
+    tools = _index_map(ws)
+    out = tools["repo_map"].invoke({"max_modules": 15})
+
+    assert "ordered by structural relevance" in out
+    assert "prioritized by relevance" in out
+    assert "zzz_core/hub.py" in out
+    assert "zzz_core/__init__.py" in out
+    assert "zzz_core/main.py" in out
+    # Equal-score alphabetical leaf tie-breaking: leaf_000 appears before leaf_129
+    assert "aaa_leaves/leaf_000.py" in out
+    assert "aaa_leaves/leaf_129.py" not in out
+
+    # Non-truncated repo_map preserves exact alphabetical listing without relevance note
+    small_ws = tmp_path / "repo_map_small_ws"
+    small_ws.mkdir()
+    (small_ws / "b.py").write_text("x = 1\n", encoding="utf-8")
+    (small_ws / "a.py").write_text("import b\n", encoding="utf-8")
+    small_tools = _index_map(small_ws)
+    small_out = small_tools["repo_map"].invoke({"max_modules": 10})
+    assert "ordered by structural relevance" not in small_out
+    assert small_out.index("a.py") < small_out.index("b.py")
