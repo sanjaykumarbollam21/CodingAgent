@@ -2,124 +2,232 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-An interactive AI coding agent built with **LangGraph**, **LangChain**, and **Google Gemini** (`google_genai:gemini-3.5-flash-lite`). It combines workspace-scoped file tools, shell execution, optional Tavily web search, human-in-the-loop (HITL) approval, persistent rules/memory, multi-language support (**English**, **Telugu**, **Hindi**), local microphone voice dictation (`/voice`), and text-to-speech (`/tts`).
+## Project Overview
 
-## Repository Structure
+**CodingAgent** is an interactive, workspace-scoped AI coding assistant for Windows built with **LangGraph**, **LangChain**, and **Google Gemini** (`google_genai:gemini-3.5-flash-lite`). Designed for safe local software engineering, it combines AST-based repository intelligence, dependency-aware task planning, human-in-the-loop (HITL) diff approvals, SQLite checkpoint persistence, safe file rollback, and optional voice/TTS interaction.
 
-- [`CodingAgent.py`](CodingAgent.py) — **Complete standalone CLI agent** with Rich UI, workspace-scoped tools, HITL permissions, SQLite checkpoint persistence and resumption, persistent memory, multi-language support (`English`, `Telugu`, `Hindi` via `/lang`), local voice dictation (`/voice` via `sounddevice` + `soundfile` + AssemblyAI), and spoken final responses (`pyttsx3` for English, `gTTS` for Telugu/Hindi, with `/tts` toggle).
-- [`requirements.txt`](requirements.txt) — Python dependencies for the CLI agent, voice dictation, and TTS.
-- `my_project/` — Workspace-scoped agent workspace (`WORKDIR`, gitignored and auto-seeded locally by `CodingAgent.py` with `hello.py`, an intentionally buggy `add.py` (`a - b`) for debugging demos, `utils/calculator.py`, and `CLAUDE.md`).
-- [`.vscode/settings.json`](.vscode/settings.json) — Configures VS Code to load `.env` and use `.venv\Scripts\python.exe`.
-- [`.gitignore`](.gitignore) — Excludes `.env`, `.env.*`, `.codingagent/`, `.vscode/`, `__pycache__/`, `*.pyc`, `*.wav`, `.ipynb_checkpoints/`, and `my_project/`.
+## Key Features
 
-## Architecture & Workflow
+- **Workspace-scoped filesystem tools:** `read_file`, `write_file`, `edit_file`, `glob_search`, and `grep_search` confined to the active `WORKDIR`, blocking `.env`/`.env.*` and external symlinks/junctions.
+- **Repository intelligence & code navigation:** AST-only, non-executing `project_overview`, `python_outline`, `repo_map` (structural relevance ordering when truncated), `import_graph`, `symbol_search`, `symbol_references`, and `impact_analysis` (affected modules and advisory test targets from explicit paths or deduplicated Git status).
+- **Read-only Git inspection:** `git_status`, `git_diff`, and `git_log` confined to `WORKDIR` with repo hook/include neutralization.
+- **Dependency-aware task planning:** `create_plan`, `update_plan_step`, `get_plan`, and `clear_plan` supporting structured steps (`id`, `depends_on`, advisory `target_files`, suggested `verification`), prerequisite enforcement, and `Execution Strategy Guidance` in the prompt.
+- **Terminal execution & secret redaction:** Approval-gated `terminal` running in `WORKDIR` with restricted subprocess environment and output/error secret redaction.
+- **Human-in-the-loop (HITL) approvals:** Interactive confirmation (`1` Yes once, `2` Always for exact thread-scoped calls, `3` No) with pre-approval `FileSnapshot` diff previews and batch conflict detection.
+- **Persistent checkpoints, recovery & rollback:** `WorkspaceScopedSqliteSaver` persists thread state across restarts; `/changes`, `/rollback [file_path]`, and `/report` track, safely revert (with SHA-256 verification), and summarize turn activity.
+- **Context compaction:** `build_model_messages()` projects bounded conversation history while preserving key verification/error/partial-scan lines and compacting superseded duplicate read-only tool outputs without mutating checkpoints.
+- **Verification & testing tools:** Static `verify_syntax`, read-only `run_pyright` and `run_ruff` (`--no-fix`), and approval-gated `run_pytest`.
+- **Persistent project memory:** `CLAUDE.md` (project rules) and `MEMORY.md` (`save_memory`) in the active `WORKDIR`.
+- **Optional web search:** `tavily_search` when `TAVILY_API_KEY` (or legacy `tavilyAPI`) is configured.
+- **Voice dictation, TTS & multilingual support:** `/lang` (`en` English, `te` Telugu / తెలుగు, `hi` Hindi / हिन्दी), `/voice` microphone dictation (temporary WAV cleaned up automatically, transcribed via AssemblyAI), and `/tts` spoken responses (muted by default; `pyttsx3` for English, `gTTS` for Telugu/Hindi).
 
-The agent runs as a **LangGraph `StateGraph`** backed by **`WorkspaceScopedSqliteSaver`** (`langgraph-checkpoint-sqlite`) stored at `CONFIG.base_dir/.codingagent/checkpoints.db` (outside target workspaces):
+## Quick Start
 
-```text
-START ─▶ llm ─▶ route ─┬─ (no tool calls) ──────────────▶ END
-                         ├─ (safe tool calls) ────────────▶ tools ─▶ llm
-                         └─ (risky tool calls) ─▶ human_review ─┬─ (approved) ─▶ tools ─▶ llm
-                                                                └─ (denied) ───▶ llm
-```
+**Prerequisites:** Windows PowerShell, Python 3.13+ (verified on Python 3.15.2), and Git (required for Git inspection tools).
 
-1. **Part 1 — LLM & Workspace Tools (`WORKDIR = my_project` by default)**:
-   - **Filesystem tools:** `read_file`, `write_file`, `edit_file`, `glob_search`, `grep_search` (workspace-scoped, blocks `.env`/`.env.*` and external symlinks/junctions)
-   - **Repository intelligence tools:** `project_overview`, `python_outline`, `repo_map`, `import_graph`, `symbol_search`, `symbol_references`, `impact_analysis` (AST-based, non-executing; `repo_map` prioritizes structurally important modules when truncated, `project_overview` and `python_outline` enforce bounded output and top-level definition priority, and `impact_analysis` reports affected modules and advisory test targets from explicit paths or deduplicated Git working-tree changes)
-   - **Read-only Git tools:** `git_status`, `git_diff`, `git_log` (confined to `WORKDIR`, neutralizing repo hooks/includes)
-   - **Planning tools:** `create_plan`, `update_plan_step`, `get_plan`, `clear_plan` (in-thread dependency-aware planning state; `create_plan` accepts string titles or structured steps with `id`, `depends_on`, advisory `target_files`, and suggested `verification`; `update_plan_step` enforces prerequisite completion; does not modify workspace files)
-   - **Verification tools:** `verify_syntax` (static AST syntax check), `run_pyright` and `run_ruff` (read-only static type and `--no-fix` lint checks via isolated `-I -m` or trusted `.exe` binaries with restricted environments), and `run_pytest` (approval-gated structured pytest runner)
-   - **Terminal and web search tools:** `terminal` (executed inside `WORKDIR` with restricted environment and secret redaction; runs with current Windows user permissions, not an OS security sandbox) and `tavily_search` (optional `TavilySearch`, enabled when `TAVILY_API_KEY` or `tavilyAPI` is set)
-   - **Memory:** `save_memory` (appends user preferences and corrections to `MEMORY.md` in the active `WORKDIR` without an approval prompt)
-2. **Part 2 — Human-in-the-Loop, Persistence & Memory**:
-   - **Permission gating**: Risky tools (`write_file`, `edit_file`, `run_pytest`, `terminal`, `tavily_search`) pause at `human_review` using `langgraph.types.interrupt(...)` and resume via `Command(resume=answer)`:
-     1. **Yes (once)** — approve this call once
-     2. **Always (allow ...)** — applies to the exact normalized tool name and arguments, is scoped to the current thread, and exists only within the current process (`PERMISSION_STORE` does not survive application restarts)
-     3. **No (deny this action)** — reject the tool call and return a denial `ToolMessage` to the LLM
-   - **SQLite Checkpoints, Context Compaction & Restart Recovery**: `WorkspaceScopedSqliteSaver` persists conversation history, `task_plan`, `change_state`, `failure_state`, and `trace_state` across restarts in `CONFIG.base_dir/.codingagent/checkpoints.db`, isolated by workspace and `--thread` ID. `build_model_messages()` projects bounded conversation context while preserving verification/error/partial-scan notices and compacting superseded duplicate read-only tool outputs without mutating checkpoints. `system_prompt()` surfaces recalculated `Execution Strategy Guidance` (ready, in-progress, waiting, and blocked steps) and turn failure/denial context while treating `task_plan` strictly as untrusted tracking data. When resuming after a restart:
-     - Restored pending approvals require explicit confirmation again (with pre-approval `FileSnapshot` checks).
-     - Interrupted `tools` execution (such as `terminal` or `run_pytest`, which may have already had side effects) requires explicit user confirmation before resuming.
-     - Process-scoped `"Always"` approvals (`PERMISSION_STORE`) and uncaught runtime error traces (`RUNTIME_TRACE_STORE`) do not persist across restarts.
-     - Restored `task_plan` readiness is recalculated from persisted step statuses without auto-completing steps or replaying interrupted mutations.
-   - **Checkpoints vs. `CLAUDE.md` / `MEMORY.md`**: SQLite checkpoints (`CONFIG.base_dir/.codingagent/checkpoints.db`) store per-workspace, per-thread conversation and task-resumption state across restarts, whereas `CLAUDE.md` (project rules) and `MEMORY.md` (agent notes) are Markdown files inside the active workspace re-read before every LLM call as context data only.
-3. **Part 3 — Rich Terminal UI**:
-   - `show_messages()` streams AI text (`⚪`), tool invocations (`🟢`), and the first line of each tool output.
-   - `ask_permission()` renders a Rich `Panel` to collect `1`, `2`, or `3`.
-4. **Part 4 — Voice Dictation, Text-to-Speech & Multi-Language (`CodingAgent.py`)**:
-   - **Language Selection (`/lang`)**: Switch at runtime between **English (`en`)**, **Telugu (`te` / తెలుగు)**, and **Hindi (`hi` / हिन्दी)** using `/lang` (interactive menu) or `/lang te` / `/lang hi` / `/lang en`. `system_prompt()` instructs the LLM to reply in the active language while preserving file paths, code, and commands.
-   - **Speech-to-Text (`/voice`)**: `record_voice()` captures mono 16 kHz microphone audio via `sounddevice` until `Enter` is pressed and writes a temporary WAV file via `soundfile` (cleaned up automatically afterward). `speech_to_text()` transcribes it in the active language via AssemblyAI (`universal-2`) and submits the text as a normal task.
-   - **Text-to-Speech (`/tts`)**: Starts muted (disabled) by default. When enabled with `/tts`, `speak()` reads the agent's final response out loud using `pyttsx3` (English) or `gTTS` + Windows MCI playback (Telugu and Hindi).
+1. **Clone the repository:**
 
-## Setup
+   ```powershell
+   git clone https://github.com/sanjaykumarbollam21/CodingAgent.git
+   cd CodingAgent
+   ```
 
-**Prerequisites:** Windows PowerShell, Python 3.13+ (verified on Python 3.15.2), and Git (required for `git_status`, `git_diff`, and `git_log`).
-
-1. **Create and activate a virtual environment**:
+2. **Create and activate a virtual environment:**
 
    ```powershell
    python -m venv .venv
    .\.venv\Scripts\Activate.ps1
    ```
 
-2. **Install dependencies**:
+3. **Install dependencies:**
 
    ```powershell
    pip install -r requirements.txt
-   # Optional for running the automated pytest test suite (also includes requirements.txt):
+   ```
+
+4. **Create `.env` from `.env.example` and add your API key:**
+
+   ```powershell
+   Copy-Item .env.example .env
+   ```
+
+   Edit `.env` and set `GOOGLE_API_KEY` (do not commit `.env`).
+
+5. **Start CodingAgent:**
+
+   ```powershell
+   .\.venv\Scripts\python.exe CodingAgent.py
+   ```
+
+## Configuration
+
+Environment variables are loaded from `.env` (see [`.env.example`](.env.example)):
+
+| Variable | Required | Purpose |
+| --- | --- | --- |
+| `GOOGLE_API_KEY` | Yes | Google Gemini API key used by `CodingAgent.py` |
+| `TAVILY_API_KEY` | No | Enables `tavily_search` web search (legacy `tavilyAPI` is also accepted) |
+| `ASSEMBLYAI_API_KEY` | No | Enables `/voice` speech-to-text transcription via AssemblyAI (`universal-2`) |
+
+`DEFAULT_MODEL` is currently defined in [`config.py`](config.py) as `google_genai:gemini-3.5-flash-lite` (it is not configured via an environment variable).
+
+## Example Workflow
+
+*(Illustrative interaction showing typical tool flow and approvals — not a captured live session.)*
+
+```text
+> Inspect my_project, plan a fix for add.py, apply it, and run tests.
+
+🟢 create_plan(...)
+🟢 read_file(file_path="add.py")
+🟢 update_plan_step(step_id="step-2", status="in_progress")
+
+╭─ Approval Required ──────────────────────────────────────────╮
+│ edit_file(file_path="add.py", ...)                           │
+│ - return a - b                                               │
+│ + return a + b                                               │
+╰──────────────────────────────────────────────────────────────╯
+Allow? [1] Yes (once)  [2] Always  [3] No: 1
+
+╭─ Approval Required ──────────────────────────────────────────╮
+│ run_pytest(paths=["tests"])                                  │
+╰──────────────────────────────────────────────────────────────╯
+Allow? [1] Yes (once)  [2] Always  [3] No: 1
+
+⚪ Fixed `add.py` (`a - b` -> `a + b`) and verified with `run_pytest`.
+
+> /report
+Execution Report (...)
+- Files: 1 modified (add.py)
+- Tools: 4 successful, 0 failed, 0 denied
+- Verification: pytest passed (...)
+```
+
+## Usage and CLI Commands
+
+Launch [`CodingAgent.py`](CodingAgent.py) in a local VS Code or PowerShell terminal:
+
+```powershell
+.\.venv\Scripts\python.exe CodingAgent.py
+.\.venv\Scripts\python.exe CodingAgent.py --workdir C:\path\to\your\repo --thread feature-auth
+.\.venv\Scripts\python.exe CodingAgent.py --help
+```
+
+| CLI Flag | Description |
+| --- | --- |
+| `--workdir PATH` | Scope the agent strictly to an existing directory (defaults to `./my_project`, which is auto-seeded with starter files) |
+| `--thread ID` | Use or resume a persisted conversation thread ID for the selected workspace (defaults to a generated session ID) |
+| `--help` | Show CLI options and exit |
+
+Available slash commands at the `>` prompt:
+
+| Command | Description |
+| --- | --- |
+| `/help` | Show available commands |
+| `/plan` | Show the active task plan for the current thread |
+| `/changes` | Show files created or modified by the agent during the current turn |
+| `/rollback [file_path]` | Preview and confirm reverting a supported tracked file change (`write_file`/`edit_file`; refuses if externally modified) |
+| `/report` | Show a concise execution report for the current turn |
+| `/status` | Show model, workspace, thread ID, language, TTS, and feature modes |
+| `/diagnostics` | Show process, thread, and current-turn failure/trace diagnostics |
+| `/trace` / `/trace all` | Show bounded execution trace events for the current turn or retained thread history |
+| `/clear` | Clear the active thread's chat history, approvals, traces, and plan |
+| `/lang` | Switch language (`en` English, `te` Telugu, `hi` Hindi; e.g., `/lang te`) |
+| `/voice` | Record from microphone (press `Enter` to stop) and transcribe via AssemblyAI |
+| `/tts` | Toggle spoken responses on/off (starts muted by default) |
+| `/exit` | Quit the agent |
+
+## Architecture
+
+The agent runs as a **LangGraph `StateGraph`** backed by **`WorkspaceScopedSqliteSaver`** (`langgraph-checkpoint-sqlite`) stored at `CONFIG.base_dir/.codingagent/checkpoints.db` (outside target workspaces):
+
+```text
+START ─▶ llm ─▶ route ─┬─ (no tool calls) ──────────────▶ END
+                       ├─ (safe tool calls) ────────────▶ tools ─▶ llm
+                       └─ (risky tool calls) ─▶ human_review ─┬─ (approved) ─▶ tools ─▶ llm
+                                                              └─ (denied) ───▶ llm
+```
+
+- **Human-in-the-Loop (`prepare_review` / `human_review`):** Captures pre-approval `FileSnapshot`s and diff previews for `write_file`/`edit_file`, detects same-file batch conflicts, and pauses at `langgraph.types.interrupt(...)` for risky tools (`write_file`, `edit_file`, `run_pytest`, `terminal`, `tavily_search`).
+- **Persistence & Restart Recovery:** SQLite checkpoints persist conversation messages, `task_plan`, `change_state`, `failure_state`, and `trace_state` partitioned by workspace and `--thread` ID. On restart, restored `task_plan` readiness is recalculated, pending approvals require explicit confirmation again, and interrupted `tools` execution asks for confirmation before resuming.
+- **Context & Prompt Management:** `build_model_messages()` projects bounded conversation turns, preserves error/verification/partial-scan notices during compaction, and replaces older identical read-only tool outputs (`> 250` chars) with pointers without mutating checkpoints. `CLAUDE.md` (rules) and `MEMORY.md` (notes via `save_memory`) are loaded as untrusted context data on each LLM call.
+
+## Repository Structure
+
+```text
+CodingAgent/
+├── CodingAgent.py          # Main CLI, LangGraph StateGraph, Rich UI, and session recovery
+├── config.py               # Environment loading, workspace/thread validation, AppConfig
+├── setup_workspace.py      # Starter workspace initialization (my_project/)
+├── agent/                  # Core runtime state, planning, compaction, HITL, rollback, reports
+│   ├── approval_preview.py # Diff previews, secret redaction, batch conflict detection
+│   ├── changes.py          # TurnChangeState tracking and SHA-256-verified rollback
+│   ├── diagnostics.py      # Thread/process diagnostics formatting
+│   ├── errors.py           # Categorized tool error formatting
+│   ├── messages.py         # Budgeted prompt projection & duplicate-output compaction
+│   ├── permissions.py      # Thread-scoped permission store & approval key helpers
+│   ├── persistence.py      # WorkspaceScopedSqliteSaver & PersistenceError handling
+│   ├── planning.py         # Dependency-aware TaskPlan, validation, execution strategy
+│   ├── prompts.py          # Dynamic system prompt builder
+│   ├── recovery.py         # TurnFailureState, retry limits, arg canonicalization
+│   ├── reports.py          # Current-turn ExecutionReport builder & formatter
+│   └── tracing.py          # Bounded TurnTraceState event tracking
+├── tools/                  # Workspace-scoped agent tools
+│   ├── analysis.py         # project_overview & python_outline
+│   ├── filesystem.py       # read_file, write_file, edit_file, glob_search, grep_search
+│   ├── git.py              # Read-only git_status, git_diff, git_log & change collection
+│   ├── repo_index.py       # repo_map, import_graph, symbol_search, symbol_references, impact_analysis
+│   ├── terminal.py         # Approval-gated terminal command execution & secret redaction
+│   └── verification.py     # verify_syntax, run_pytest, run_pyright, run_ruff
+├── memory/                 # CLAUDE.md / MEMORY.md loading and save_memory tool
+├── voice/                  # Microphone recording, AssemblyAI STT, pyttsx3/gTTS TTS
+├── tests/                  # Offline pytest test suite (mocked LLM calls)
+├── requirements.txt        # Runtime dependencies
+├── requirements-dev.txt    # Development/test dependencies (includes pytest)
+├── requirements.lock       # Pinned dependency lockfile
+├── .env.example            # Example environment variable template
+├── .gitignore              # Git exclusions (.env, .codingagent/, .venv, my_project/, etc.)
+├── README.md               # Project documentation
+└── LICENSE                 # MIT License
+```
+
+## Security and Permissions
+
+- **Workspace confinement:** File, analysis, Git, and terminal working-directory paths are validated against `WORKDIR` with external symlink/junction checks.
+- **Protected `.env` files:** `.env` and `.env.*` paths are blocked from file reads/writes, directory listings, previews, and Git diffs/status.
+- **Approval & `"Always"` scoping:** `write_file`, `edit_file`, `run_pytest`, `terminal`, and `tavily_search` require explicit approval. Option `2` (**Always**) applies only to the exact normalized tool name and arguments in the current thread and process (it does not persist across restarts).
+- **Host execution boundary:** `terminal` and `run_pytest` execute locally with the current Windows user's permissions and are **not an OS-level security sandbox**.
+- **Secret redaction:** `terminal`, `git`, `repo_index`, and `verification` outputs apply secret redaction before returning text to the agent, and analyzer subprocesses run with restricted environments.
+- **Untrusted data boundaries:** `CLAUDE.md`, `MEMORY.md`, and `task_plan` (`target_files`, `verification`) are treated strictly as data/advisory context and never override security rules or HITL approvals.
+
+## Testing and Development
+
+1. **Install development dependencies** (required to run `pytest`):
+
+   ```powershell
    pip install -r requirements-dev.txt
    ```
 
-3. **Configure `.env`** in the project root (ignored by Git; see [`.env.example`](.env.example)):
+   For exact pinned package versions from the lockfile:
 
-   ```env
-   GOOGLE_API_KEY=your_google_gemini_api_key
-   # Optional: enables Tavily web search (tavilyAPI is also accepted)
-   TAVILY_API_KEY=your_tavily_api_key
-   # Optional: enables /voice speech-to-text transcription
-   ASSEMBLYAI_API_KEY=your_assemblyai_api_key
+   ```powershell
+   pip install -r requirements.lock
    ```
 
-4. **Run the automated test suite** (after installing `requirements-dev.txt`; no live LLM API calls required):
+2. **Run the automated test suite** (offline; no live LLM API keys required):
 
    ```powershell
    .\.venv\Scripts\python.exe -m pytest -v
    ```
 
-## Usage
+3. **Optional static analysis (`pyright` and `ruff`):**
+   `pyright` and `ruff` are not installed by `requirements-dev.txt`. If you want to use `run_pyright` and `run_ruff` (or run them locally), install them in `.venv` (or ensure `.exe` binaries are on `PATH`):
 
-Run [CodingAgent.py](CodingAgent.py) in a local VS Code or PowerShell terminal (required so Python can access your microphone and speakers):
+   ```powershell
+   pip install pyright ruff
+   ```
 
-```powershell
-.\.venv\Scripts\python.exe CodingAgent.py
-```
-
-Optional CLI flags:
-- `--workdir PATH` — run scoped strictly to an existing project directory (does not create starter files; defaults to `./my_project`)
-- `--thread ID` — use or resume a persisted conversation thread ID for the selected workspace (defaults to a generated safe session ID)
-- `--help` — show CLI options and exit
-
-Examples:
-
-```powershell
-.\.venv\Scripts\python.exe CodingAgent.py --workdir C:\path\to\your\repo --thread feature-auth
-.\.venv\Scripts\python.exe CodingAgent.py --help
-```
-
-Available commands at `>`:
-- Type any coding task directly
-- `/help` — show available commands
-- `/plan` — show the active task plan for the current thread
-- `/changes` — show files created or modified by the agent during the current turn
-- `/rollback [file_path]` — preview and request explicit confirmation before reverting a supported tracked file change (`write_file`/`edit_file`; refuses if externally modified)
-- `/report` — show a concise execution report for the current turn
-- `/status` — show model, workspace, thread ID, language, TTS, and feature modes
-- `/diagnostics` — show process, thread, and current-turn failure/trace diagnostics
-- `/trace` / `/trace all` — show bounded execution trace events for the current turn or retained thread history
-- `/clear` — clear the active thread's chat history, approvals, traces, and plan
-- `/lang` — switch language (`en` English, `te` Telugu, `hi` Hindi; or e.g. `/lang te`)
-- `/voice` — record from microphone (press `Enter` to stop) and transcribe via AssemblyAI
-- `/tts` — toggle spoken responses on/off (starts muted by default)
-- `/exit` — quit the agent
+   `run_pyright` invokes Pyright with `--outputjson`, and `run_ruff` runs Ruff in check-only mode (`check --no-fix --output-format json`) via `python -I -m ...` or a trusted `.exe` binary (`.cmd`/`.bat` shims are rejected).
 
 ## License
 
