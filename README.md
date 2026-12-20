@@ -1,7 +1,7 @@
 # Skyre
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Skyre CI](https://github.com/sanjaykumarbollam21/CodingAgent/actions/workflows/ci.yml/badge.svg)](https://github.com/sanjaykumarbollam21/CodingAgent/actions/workflows/ci.yml)
+[![Skyre CI](https://github.com/sanjaykumarbollam21/skyre/actions/workflows/ci.yml/badge.svg)](https://github.com/sanjaykumarbollam21/skyre/actions/workflows/ci.yml)
 
 ## Project Overview
 
@@ -29,8 +29,8 @@
 1. **Clone the repository:**
 
    ```powershell
-   git clone https://github.com/sanjaykumarbollam21/CodingAgent.git
-   cd CodingAgent
+   git clone https://github.com/sanjaykumarbollam21/skyre.git
+   cd skyre
    ```
 
 2. **Create and activate a virtual environment:**
@@ -152,19 +152,20 @@ The agent runs as a **LangGraph `StateGraph`** backed by **`WorkspaceScopedSqlit
 ```text
 START ─▶ llm ─▶ route ─┬─ (no tool calls) ──────────────▶ END
                        ├─ (safe tool calls) ────────────▶ tools ─▶ llm
-                       └─ (risky tool calls) ─▶ human_review ─┬─ (approved) ─▶ tools ─▶ llm
-                                                              └─ (denied) ───▶ llm
+                       └─ (risky tool calls) ─▶ prepare_review ─▶ human_review ─┬─ (approved) ─▶ tools ─▶ llm
+                                                                                └─ (denied) ───▶ approval_denied ─▶ END
 ```
 
-- **Human-in-the-Loop (`prepare_review` / `human_review`):** Captures pre-approval `FileSnapshot`s and diff previews for `write_file`/`edit_file`, detects same-file batch conflicts, and pauses at `langgraph.types.interrupt(...)` for risky tools (`write_file`, `edit_file`, `run_pytest`, `terminal`, `tavily_search`).
+- **Runtime Context & Workspace Isolation (`RuntimeContext` / `WorkspaceBoundGraph`):** `RuntimeContext` groups the active runtime components (`config`, `workdir`, `workspace_id`, `model`, `tools`, `tool_node`, stores, `checkpointer`, and `graph`) into a validated runtime snapshot. `WorkspaceBoundGraph` enforces active-workspace checks and rejects stale or cross-workspace runtime access; this provides fail-closed isolation for the active workspace rather than concurrent multi-workspace execution.
+- **Human-in-the-Loop (`prepare_review` / `human_review`):** Captures pre-approval `FileSnapshot`s and diff previews for `write_file`/`edit_file`, detects same-file batch conflicts, and pauses at `langgraph.types.interrupt(...)` for risky tools (`write_file`, `edit_file`, `run_pytest`, `terminal`, `tavily_search`). Denied batches route through `approval_denied` to `END` rather than re-invoking the LLM.
 - **Persistence & Restart Recovery:** SQLite checkpoints persist conversation messages, `task_plan`, `change_state`, `failure_state`, and `trace_state` partitioned by workspace and `--thread` ID. On restart, restored `task_plan` readiness is recalculated, pending approvals require explicit confirmation again, and interrupted `tools` execution asks for confirmation before resuming.
 - **Context & Prompt Management:** `build_model_messages()` projects bounded conversation turns, preserves error/verification/partial-scan notices during compaction, and replaces older identical read-only tool outputs (`> 250` chars) with pointers without mutating checkpoints. `CLAUDE.md` (rules) and `MEMORY.md` (notes via `save_memory`) are loaded as untrusted context data on each LLM call.
 
 ## Repository Structure
 
 ```text
-CodingAgent/
-├── skyre.py          # Main CLI, LangGraph StateGraph, Rich UI, and session recovery
+skyre/
+├── skyre.py                # Main CLI, LangGraph StateGraph, Rich UI, and session recovery
 ├── config.py               # Environment loading, workspace/thread validation, AppConfig
 ├── setup_workspace.py      # Starter workspace initialization (my_project/)
 ├── agent/                  # Core runtime state, planning, compaction, HITL, rollback, reports
@@ -210,7 +211,7 @@ CodingAgent/
 
 ## Testing and Development
 
-1. **Install development dependencies** (required to run `pytest`):
+1. **Install development dependencies** (includes `pytest`, `pyright`, and `ruff`):
 
    ```powershell
    pip install -r requirements-dev.txt
@@ -228,14 +229,8 @@ CodingAgent/
    .\.venv\Scripts\python.exe -m pytest -v
    ```
 
-3. **Optional static analysis (`pyright` and `ruff`):**
-   `pyright` and `ruff` are not installed by `requirements-dev.txt`. If you want to use `run_pyright` and `run_ruff` (or run them locally), install them in `.venv` (or ensure `.exe` binaries are on `PATH`):
-
-   ```powershell
-   pip install pyright ruff
-   ```
-
-   `run_pyright` invokes Pyright with `--outputjson`, and `run_ruff` runs Ruff in check-only mode (`check --no-fix --output-format json`) via `python -I -m ...` or a trusted `.exe` binary (`.cmd`/`.bat` shims are rejected).
+3. **Static analysis (`pyright` and `ruff`):**
+   Installing `requirements-dev.txt` installs `pyright` and `ruff` alongside `pytest`. Both `run_pyright` and `run_ruff` require them to be available in `.venv` or as `.exe` binaries on `PATH` (`.cmd`/`.bat` shims are rejected). `run_pyright` invokes Pyright with `--outputjson`, and `run_ruff` runs Ruff in check-only mode (`check --no-fix --output-format json`) via `python -I -m ...` or a trusted `.exe` binary.
 
 ## License
 
