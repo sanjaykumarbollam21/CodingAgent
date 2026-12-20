@@ -2724,7 +2724,7 @@ def _run_agent_turn(
 def build_cli_parser() -> argparse.ArgumentParser:
     """Create the command-line parser for workspace and thread selection."""
     parser = argparse.ArgumentParser(
-        prog="Skyre",
+        prog="skyre",
         description="Local AI coding agent scoped strictly to a target workspace directory.",
     )
     parser.add_argument(

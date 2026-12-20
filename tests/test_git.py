@@ -687,28 +687,28 @@ def test_coding_agent_registers_git_tools_readonly_and_isolates_workspace_switch
     fake_model.bind_tools.return_value = bound_model
     monkeypatch.setattr(lcm, "init_chat_model", lambda *_a, **_kw: fake_model)
 
-    import CodingAgent
+    import skyre
 
-    importlib.reload(CodingAgent)
+    importlib.reload(skyre)
 
     # Read-only Git tools registered and NOT in NEEDS_PERMISSION
     for tname in ("git_status", "git_diff", "git_log"):
-        assert tname in CodingAgent.KNOWN_TOOL_NAMES
-        assert tname not in CodingAgent.NEEDS_PERMISSION
+        assert tname in skyre.KNOWN_TOOL_NAMES
+        assert tname not in skyre.NEEDS_PERMISSION
 
-    CodingAgent.configure_workspace(repo_a)
-    graph_a = CodingAgent.claude_code
-    cfg_a = CodingAgent.build_run_config(thread_id="git-t1")
+    skyre.configure_workspace(repo_a)
+    graph_a = skyre.claude_code
+    cfg_a = skyre.build_run_config(thread_id="git-t1")
 
     # Graph executes git_status directly without HITL interrupt, and git_diff redacts secret
     res_a = graph_a.invoke({"messages": [HumanMessage(content="check git status")]}, cfg_a)
     assert "__interrupt__" not in res_a
     assert "a_file.py" in str(res_a["messages"][-2].content)
-    assert custom_g not in CodingAgent.git_diff.invoke({})
+    assert custom_g not in skyre.git_diff.invoke({})
 
     # Switch to repo_b: tools rebind to repo_b and stale graph_a fails closed
-    CodingAgent.configure_workspace(repo_b)
-    assert "Commit repo B" in CodingAgent.git_log.invoke({})
-    assert "Commit repo A" not in CodingAgent.git_log.invoke({})
-    with pytest.raises(CodingAgent.WorkspaceIsolationError):
+    skyre.configure_workspace(repo_b)
+    assert "Commit repo B" in skyre.git_log.invoke({})
+    assert "Commit repo A" not in skyre.git_log.invoke({})
+    with pytest.raises(skyre.WorkspaceIsolationError):
         graph_a.invoke({"messages": [HumanMessage(content="stale")]}, cfg_a)

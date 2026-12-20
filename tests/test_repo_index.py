@@ -1630,21 +1630,21 @@ def test_runtime_integration_registration_rebinding_workflow_recovery_and_hitl(
 
     orig_cwd = Path.cwd()
     try:
-        import CodingAgent
+        import skyre
 
-        importlib.reload(CodingAgent)
+        importlib.reload(skyre)
 
         # 1. Exact registration (once each, read-only, non-HITL) & schema checks
-        tool_names = [t.name for t in CodingAgent.TOOLS]
+        tool_names = [t.name for t in skyre.TOOLS]
         counts = Counter(tool_names)
         expected_repo_tools = ("repo_map", "import_graph", "symbol_search", "symbol_references")
         for tname in expected_repo_tools:
             assert counts[tname] == 1
-            assert tname in CodingAgent.KNOWN_TOOL_NAMES
-            assert tname not in CodingAgent.NEEDS_PERMISSION
-            assert tname not in CodingAgent.FILESYSTEM_MUTATION_TOOLS
+            assert tname in skyre.KNOWN_TOOL_NAMES
+            assert tname not in skyre.NEEDS_PERMISSION
+            assert tname not in skyre.FILESYSTEM_MUTATION_TOOLS
 
-        sr_tool = CodingAgent.symbol_references
+        sr_tool = skyre.symbol_references
         sr_schema = sr_tool.args_schema.model_json_schema()
         assert {"symbol", "path", "include_ambiguous", "max_results"}.issubset(
             set(sr_schema.get("properties", {}))
@@ -1659,11 +1659,11 @@ def test_runtime_integration_registration_rebinding_workflow_recovery_and_hitl(
         assert "never claim a symbol has no references when the scan is partial" in prompt_text.lower()
 
         # 2. Workspace binding & switching isolation
-        CodingAgent.configure_workspace(ws_a)
-        assert CodingAgent.WORKDIR == ws_a.resolve()
-        ws_a_symbol_refs = CodingAgent.symbol_references
-        ws_a_repo_map = CodingAgent.repo_map
-        graph_a = CodingAgent.claude_code
+        skyre.configure_workspace(ws_a)
+        assert skyre.WORKDIR == ws_a.resolve()
+        ws_a_symbol_refs = skyre.symbol_references
+        ws_a_repo_map = skyre.repo_map
+        graph_a = skyre.claude_code
 
         assert "alpha_fn" in ws_a_symbol_refs.invoke({"symbol": "alpha_fn"})
         assert "was not found" in ws_a_symbol_refs.invoke({"symbol": "beta_fn"})
@@ -1695,7 +1695,7 @@ def test_runtime_integration_registration_rebinding_workflow_recovery_and_hitl(
             ),
             AIMessage(content="Completed cross-file inspection and guarded write."),
         ]
-        cfg_a = CodingAgent.build_run_config(thread_id="repo-intel-a")
+        cfg_a = skyre.build_run_config(thread_id="repo-intel-a")
         first_pause = graph_a.invoke(
             {"messages": [HumanMessage(content="Inspect alpha_fn callers and write note.txt")]},
             cfg_a,
@@ -1736,7 +1736,7 @@ def test_runtime_integration_registration_rebinding_workflow_recovery_and_hitl(
             AIMessage(content="", tool_calls=[{"name": "symbol_references", "args": {"symbol": "alpha_fn", "path": f"../{secret}"}, "id": "sec_2"}]),
             AIMessage(content="Stopped cleanly after bounded errors."),
         ]
-        cfg_rec = CodingAgent.build_run_config(thread_id="repo-intel-recovery")
+        cfg_rec = skyre.build_run_config(thread_id="repo-intel-recovery")
         rec_res = graph_a.invoke(
             {"messages": [HumanMessage(content="Test bounded recovery")]},
             cfg_rec,
@@ -1762,7 +1762,7 @@ def test_runtime_integration_registration_rebinding_workflow_recovery_and_hitl(
         )
         bounded_tools = create_repo_intelligence_tools(
             ws_a,
-            redact_fn=CodingAgent._redact_secret_text,
+            redact_fn=skyre._redact_secret_text,
             max_refs_per_file=2,
         )
         bounded_sr = next(t for t in bounded_tools if t.name == "symbol_references")
@@ -1772,16 +1772,16 @@ def test_runtime_integration_registration_rebinding_workflow_recovery_and_hitl(
 
         tight_node = ToolNode(
             [bounded_sr],
-            handle_tool_errors=build_tool_error_handler(redact_fn=CodingAgent._redact_secret_text),
+            handle_tool_errors=build_tool_error_handler(redact_fn=skyre._redact_secret_text),
         )
-        orig_tool_node = CodingAgent.TOOL_NODE
+        orig_tool_node = skyre.TOOL_NODE
         try:
-            monkeypatch.setattr(CodingAgent, "TOOL_NODE", tight_node)
+            monkeypatch.setattr(skyre, "TOOL_NODE", tight_node)
             bound_model.invoke.side_effect = [
                 AIMessage(content="", tool_calls=[{"name": "symbol_references", "args": {"symbol": "svc.py::alpha_fn"}, "id": "part_1"}]),
                 AIMessage(content="Observed partial scan notice."),
             ]
-            cfg_part = CodingAgent.build_run_config(thread_id="repo-intel-partial")
+            cfg_part = skyre.build_run_config(thread_id="repo-intel-partial")
             part_res = graph_a.invoke(
                 {"messages": [HumanMessage(content="Check partial scan")]},
                 cfg_part,
@@ -1798,7 +1798,7 @@ def test_runtime_integration_registration_rebinding_workflow_recovery_and_hitl(
                 AIMessage(content="", tool_calls=[{"name": "symbol_references", "args": {"symbol": "alpha_fn"}, "id": "boom_1"}]),
                 AIMessage(content="Handled unexpected exception safely."),
             ]
-            cfg_boom = CodingAgent.build_run_config(thread_id="repo-intel-boom")
+            cfg_boom = skyre.build_run_config(thread_id="repo-intel-boom")
             boom_res = graph_a.invoke(
                 {"messages": [HumanMessage(content="Trigger unexpected error")]},
                 cfg_boom,
@@ -1808,18 +1808,18 @@ def test_runtime_integration_registration_rebinding_workflow_recovery_and_hitl(
             assert "Error [internal_error]:" in str(boom_msg.content)
             assert secret not in str(boom_msg.content)
         finally:
-            monkeypatch.setattr(CodingAgent, "TOOL_NODE", orig_tool_node)
+            monkeypatch.setattr(skyre, "TOOL_NODE", orig_tool_node)
 
         # 5. Switch to ws_b: tools rebind to ws_b, old graph fails closed, old ws_a tools cannot see ws_b
-        CodingAgent.configure_workspace(ws_b)
-        assert CodingAgent.WORKDIR == ws_b.resolve()
-        ws_b_refs = CodingAgent.symbol_references.invoke({"symbol": "beta_fn"})
+        skyre.configure_workspace(ws_b)
+        assert skyre.WORKDIR == ws_b.resolve()
+        ws_b_refs = skyre.symbol_references.invoke({"symbol": "beta_fn"})
         assert "caller_b.py:L2:" in ws_b_refs
         assert "caller_a.py" not in ws_b_refs
-        assert "was not found" in CodingAgent.symbol_references.invoke({"symbol": "alpha_fn"})
+        assert "was not found" in skyre.symbol_references.invoke({"symbol": "alpha_fn"})
         assert "was not found" in ws_a_symbol_refs.invoke({"symbol": "beta_fn"})
 
-        with pytest.raises(CodingAgent.WorkspaceIsolationError):
+        with pytest.raises(skyre.WorkspaceIsolationError):
             graph_a.invoke({"messages": [HumanMessage(content="stale")]}, cfg_a)
     finally:
         os.chdir(orig_cwd)
@@ -2697,7 +2697,7 @@ def test_impact_analysis_git_status_dedup_rename_and_edge_cases(tmp_path: Path) 
 
 
 def test_impact_analysis_security_bounds_partial_scan_and_runtime_integration(tmp_path: Path) -> None:
-    import CodingAgent
+    import skyre
     from agent.recovery import canonicalize_tool_args
     from tools.repo_index import create_repo_intelligence_tools
 
@@ -2734,8 +2734,8 @@ def test_impact_analysis_security_bounds_partial_scan_and_runtime_integration(tm
     assert "... [output truncated at " in capped_out
 
     # Runtime registration and canonicalization
-    assert "impact_analysis" in CodingAgent.KNOWN_TOOL_NAMES
-    assert "impact_analysis" not in CodingAgent.NEEDS_PERMISSION
+    assert "impact_analysis" in skyre.KNOWN_TOOL_NAMES
+    assert "impact_analysis" not in skyre.NEEDS_PERMISSION
     norm = canonicalize_tool_args("impact_analysis", {"paths": ["./pkg\\a.py", "pkg/b.py"]})
     assert norm["paths"] == ["pkg/a.py", "pkg/b.py"]
 

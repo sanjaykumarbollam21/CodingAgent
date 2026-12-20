@@ -44,12 +44,12 @@ def _setup_agent(tmp_path: Path, monkeypatch, side_effect):
     fake_model.bind_tools.return_value = bound_model
     monkeypatch.setattr(lcm, "init_chat_model", lambda *_a, **_kw: fake_model)
 
-    import CodingAgent
+    import skyre
 
-    importlib.reload(CodingAgent)
-    CodingAgent.CURRENT_LANGUAGE = "en"
-    CodingAgent.PERMISSION_STORE.clear()
-    return CodingAgent, workdir, bound_model
+    importlib.reload(skyre)
+    skyre.CURRENT_LANGUAGE = "en"
+    skyre.PERMISSION_STORE.clear()
+    return skyre, workdir, bound_model
 
 
 def test_create_task_plan_validation_and_limits() -> None:
@@ -657,8 +657,8 @@ def test_phase9d2_prompt_guidance_integration_and_no_plan_preservation(tmp_path:
 def test_phase9d3_checkpoint_restoration_preserves_plan_and_recalculates_readiness(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
-    import CodingAgent
     import config as cfg_mod
+    import skyre
     from agent.planning import project_execution_strategy
 
     orig_cwd = Path.cwd()
@@ -714,16 +714,16 @@ def test_phase9d3_checkpoint_restoration_preserves_plan_and_recalculates_readine
             tavily_api_key="",
             assemblyai_api_key="",
         )
-        CodingAgent.configure_runtime(restarted_cfg, initialize_default_workspace=False, reinit_model=False)
-        resumed_cfg = CodingAgent.build_run_config("plan-restore-thread")
-        shown = CodingAgent._inspect_and_recover_session(resumed_cfg, "plan-restore-thread")
+        skyre.configure_runtime(restarted_cfg, initialize_default_workspace=False, reinit_model=False)
+        resumed_cfg = skyre.build_run_config("plan-restore-thread")
+        shown = skyre._inspect_and_recover_session(resumed_cfg, "plan-restore-thread")
         assert shown > 0
         out = " ".join(capsys.readouterr().out.split())
         assert "1/3 step(s) completed" in out
         assert "1 in_progress (s2)" in out
         assert "1 waiting (s3)" in out
 
-        restored_plan = CodingAgent.get_thread_plan(resumed_cfg)
+        restored_plan = skyre.get_thread_plan(resumed_cfg)
         assert restored_plan is not None
         proj = project_execution_strategy(restored_plan)
         assert proj.completed_ids == ("s1",)
@@ -804,7 +804,7 @@ def test_phase9d3_failure_and_denial_preserve_plan_block_retry_and_enforce_hitl(
 def test_phase9d3_interrupted_tools_not_replayed_and_malformed_legacy_plan_safe(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
-    import CodingAgent
+    import skyre
 
     orig_cwd = Path.cwd()
     try:
@@ -831,8 +831,8 @@ def test_phase9d3_interrupted_tools_not_replayed_and_malformed_legacy_plan_safe(
             as_node="human_review",
         )
         # User declines resuming interrupted tool execution
-        monkeypatch.setattr(CodingAgent, "_confirm_yes_no", lambda *_a, **_kw: False)
-        shown = CodingAgent._inspect_and_recover_session(cfg, "interrupted-tools-thread")
+        monkeypatch.setattr(skyre, "_confirm_yes_no", lambda *_a, **_kw: False)
+        shown = skyre._inspect_and_recover_session(cfg, "interrupted-tools-thread")
         assert shown == 2
         assert not (workdir / "new.txt").exists()
         assert "Pending tool execution was NOT resumed." in capsys.readouterr().out
@@ -845,6 +845,6 @@ def test_phase9d3_interrupted_tools_not_replayed_and_malformed_legacy_plan_safe(
         )
         res = agent.claude_code.invoke({"messages": [HumanMessage(content="Hi")]}, malformed_cfg)
         assert res["messages"][-1].content == "Ok."
-        assert format_task_plan(CodingAgent.get_thread_plan(malformed_cfg)) == "No active task plan for this thread."
+        assert format_task_plan(skyre.get_thread_plan(malformed_cfg)) == "No active task plan for this thread."
     finally:
         os.chdir(orig_cwd)

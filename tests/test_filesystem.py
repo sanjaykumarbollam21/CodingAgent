@@ -395,21 +395,21 @@ def test_coding_agent_registers_and_invokes_new_filesystem_tools(
 
     orig_cwd = Path.cwd()
     try:
-        import CodingAgent
+        import skyre
 
-        importlib.reload(CodingAgent)
-        tool_names = [t.name for t in CodingAgent.TOOLS]
+        importlib.reload(skyre)
+        tool_names = [t.name for t in skyre.TOOLS]
         for expected in ("read_file", "write_file", "glob_search", "grep_search", "edit_file"):
             assert expected in tool_names
 
-        assert CodingAgent.glob_search.invoke({"pattern": "**/*.py"}).splitlines() == [
+        assert skyre.glob_search.invoke({"pattern": "**/*.py"}).splitlines() == [
             "add.py",
             "hello.py",
             "utils/calculator.py",
         ]
-        assert "a - b" in CodingAgent.read_file.invoke({"file_path": "add.py"})
-        assert "PathSecurityError" not in CodingAgent.read_file.invoke({"file_path": "../secret.txt"})
-        assert CodingAgent.read_file.invoke({"file_path": "../secret.txt"}).startswith("Error:")
+        assert "a - b" in skyre.read_file.invoke({"file_path": "add.py"})
+        assert "PathSecurityError" not in skyre.read_file.invoke({"file_path": "../secret.txt"})
+        assert skyre.read_file.invoke({"file_path": "../secret.txt"}).startswith("Error:")
     finally:
         os.chdir(orig_cwd)
 

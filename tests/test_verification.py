@@ -1146,28 +1146,28 @@ def test_runtime_verification_hitl_isolation_recovery_and_workspace_switch(
     fake_model.bind_tools.return_value = bound_model
     monkeypatch.setattr(lcm, "init_chat_model", lambda *_a, **_kw: fake_model)
 
-    import CodingAgent
+    import skyre
 
-    importlib.reload(CodingAgent)
-    CodingAgent.CURRENT_LANGUAGE = "en"
-    CodingAgent.PERMISSION_STORE.clear()
-    CodingAgent.RUNTIME_TRACE_STORE.clear()
+    importlib.reload(skyre)
+    skyre.CURRENT_LANGUAGE = "en"
+    skyre.PERMISSION_STORE.clear()
+    skyre.RUNTIME_TRACE_STORE.clear()
 
     # Registration & permission policy checks
-    assert "verify_syntax" in CodingAgent.KNOWN_TOOL_NAMES
-    assert "run_pytest" in CodingAgent.KNOWN_TOOL_NAMES
-    assert "verify_syntax" not in CodingAgent.NEEDS_PERMISSION
-    assert "run_pytest" in CodingAgent.NEEDS_PERMISSION
+    assert "verify_syntax" in skyre.KNOWN_TOOL_NAMES
+    assert "run_pytest" in skyre.KNOWN_TOOL_NAMES
+    assert "verify_syntax" not in skyre.NEEDS_PERMISSION
+    assert "run_pytest" in skyre.NEEDS_PERMISSION
 
     # ask_permission displays explicit warning for run_pytest
     printed_panels: list[str] = []
     monkeypatch.setattr(
-        CodingAgent.console,
+        skyre.console,
         "print",
         lambda obj, *a, **kw: printed_panels.append(str(getattr(obj, "renderable", obj))),
     )
-    monkeypatch.setattr(CodingAgent.console, "input", lambda *_a, **_kw: "3")
-    dec = CodingAgent.ask_permission([{"tool": "run_pytest", "args": {"paths": ["tests/test_app.py"]}}])
+    monkeypatch.setattr(skyre.console, "input", lambda *_a, **_kw: "3")
+    dec = skyre.ask_permission([{"tool": "run_pytest", "args": {"paths": ["tests/test_app.py"]}}])
     assert dec == ["no"]
     assert any("current Windows user" in p for p in printed_panels)
 
@@ -1177,11 +1177,11 @@ def test_runtime_verification_hitl_isolation_recovery_and_workspace_switch(
         AIMessage(content="", tool_calls=[{"id": "c_pt1", "name": "run_pytest", "args": {"paths": ["tests/test_app.py"]}}]),
         AIMessage(content="Denied as expected."),
     ]
-    cfg_t1 = CodingAgent.build_run_config("t1")
-    interrupted = CodingAgent.claude_code.invoke({"messages": [HumanMessage(content="check")]}, cfg_t1)
+    cfg_t1 = skyre.build_run_config("t1")
+    interrupted = skyre.claude_code.invoke({"messages": [HumanMessage(content="check")]}, cfg_t1)
     assert "__interrupt__" in interrupted
     assert interrupted["__interrupt__"][0].value[0]["tool"] == "run_pytest"
-    resumed_deny = CodingAgent.claude_code.invoke(Command(resume=["no"]), cfg_t1)
+    resumed_deny = skyre.claude_code.invoke(Command(resume=["no"]), cfg_t1)
     assert resumed_deny["messages"][-1].content == "Denied as expected."
     tool_msgs = [m for m in resumed_deny["messages"] if getattr(m, "tool_call_id", None) in {"c_syn", "c_pt1"}]
     assert "Outcome: passed" in tool_msgs[0].content
@@ -1198,10 +1198,10 @@ def test_runtime_verification_hitl_isolation_recovery_and_workspace_switch(
         ),
         AIMessage(content="Handled dependency skip."),
     ]
-    cfg_t2 = CodingAgent.build_run_config("t2")
-    dep_int = CodingAgent.claude_code.invoke({"messages": [HumanMessage(content="edit and test")]}, cfg_t2)
+    cfg_t2 = skyre.build_run_config("t2")
+    dep_int = skyre.claude_code.invoke({"messages": [HumanMessage(content="edit and test")]}, cfg_t2)
     assert "__interrupt__" in dep_int
-    dep_res = CodingAgent.claude_code.invoke(Command(resume=["yes", "yes"]), cfg_t2)
+    dep_res = skyre.claude_code.invoke(Command(resume=["yes", "yes"]), cfg_t2)
     dep_msg = next(m for m in dep_res["messages"] if getattr(m, "tool_call_id", None) == "c_dep_pt")
     assert dep_msg.content.startswith("Error [dependency_failed]:")
 
@@ -1213,14 +1213,14 @@ def test_runtime_verification_hitl_isolation_recovery_and_workspace_switch(
         AIMessage(content="", tool_calls=[{"id": "r3", "name": "run_pytest", "args": {"paths": ["tests/test_app.py"]}}]),
         AIMessage(content="Tests now pass!"),
     ]
-    cfg_t3 = CodingAgent.build_run_config("t3")
-    int3 = CodingAgent.claude_code.invoke({"messages": [HumanMessage(content="fix tests")]}, cfg_t3)
+    cfg_t3 = skyre.build_run_config("t3")
+    int3 = skyre.claude_code.invoke({"messages": [HumanMessage(content="fix tests")]}, cfg_t3)
     assert "__interrupt__" in int3
     # Approve run_pytest with "always"; r2 should NOT interrupt, only edit_file e1 interrupts, then r3 auto-runs!
-    int_edit = CodingAgent.claude_code.invoke(Command(resume=["always"]), cfg_t3)
+    int_edit = skyre.claude_code.invoke(Command(resume=["always"]), cfg_t3)
     assert "__interrupt__" in int_edit
     assert int_edit["__interrupt__"][0].value[0]["tool"] == "edit_file"
-    final3 = CodingAgent.claude_code.invoke(Command(resume=["yes"]), cfg_t3)
+    final3 = skyre.claude_code.invoke(Command(resume=["yes"]), cfg_t3)
     assert final3["messages"][-1].content == "Tests now pass!"
     r1_msg = next(m for m in final3["messages"] if getattr(m, "tool_call_id", None) == "r1")
     r2_msg = next(m for m in final3["messages"] if getattr(m, "tool_call_id", None) == "r2")
@@ -1234,22 +1234,22 @@ def test_runtime_verification_hitl_isolation_recovery_and_workspace_switch(
         AIMessage(content="", tool_calls=[{"id": "r_other", "name": "run_pytest", "args": {"paths": ["tests/test_app.py"]}}]),
         AIMessage(content="Stopped."),
     ]
-    cfg_t4 = CodingAgent.build_run_config("t4")
-    int4 = CodingAgent.claude_code.invoke({"messages": [HumanMessage(content="other thread")]}, cfg_t4)
+    cfg_t4 = skyre.build_run_config("t4")
+    int4 = skyre.claude_code.invoke({"messages": [HumanMessage(content="other thread")]}, cfg_t4)
     assert "__interrupt__" in int4
-    CodingAgent.claude_code.invoke(Command(resume=["no"]), cfg_t4)
+    skyre.claude_code.invoke(Command(resume=["no"]), cfg_t4)
 
     # 4. Workspace switch rebinds run_pytest to ws2 and isolates Always approvals across workspaces
-    CodingAgent.configure_workspace(ws2, load_env_file=False)
-    assert CodingAgent.WORKDIR == ws2.resolve()
+    skyre.configure_workspace(ws2, load_env_file=False)
+    assert skyre.WORKDIR == ws2.resolve()
     scripted_responses[:] = [
         AIMessage(content="", tool_calls=[{"id": "r_ws2", "name": "run_pytest", "args": {"paths": ["tests/test_ws2.py"]}}]),
         AIMessage(content="ws2 done."),
     ]
-    cfg_ws2 = CodingAgent.build_run_config("t3")
-    int_ws2 = CodingAgent.claude_code.invoke({"messages": [HumanMessage(content="run ws2")]}, cfg_ws2)
+    cfg_ws2 = skyre.build_run_config("t3")
+    int_ws2 = skyre.claude_code.invoke({"messages": [HumanMessage(content="run ws2")]}, cfg_ws2)
     assert "__interrupt__" in int_ws2
-    res_ws2 = CodingAgent.claude_code.invoke(Command(resume=["yes"]), cfg_ws2)
+    res_ws2 = skyre.claude_code.invoke(Command(resume=["yes"]), cfg_ws2)
     assert res_ws2["messages"][-1].content == "ws2 done."
     ws2_msg = next(m for m in res_ws2["messages"] if getattr(m, "tool_call_id", None) == "r_ws2")
     assert "Outcome: passed" in ws2_msg.content
@@ -1335,21 +1335,21 @@ def test_finding_8c23_strict_tool_types_and_timeout_bounds(tmp_path: Path, monke
         fake_model.bind_tools.return_value = bound_model
         monkeypatch.setattr(lcm, "init_chat_model", lambda *_a, **_kw: fake_model)
 
-        import CodingAgent
+        import skyre
 
-        importlib.reload(CodingAgent)
-        CodingAgent.PERMISSION_STORE.clear()
+        importlib.reload(skyre)
+        skyre.PERMISSION_STORE.clear()
         for idx, (cid, bad_args) in enumerate(bad_cases):
             scripted[:] = [
                 AIMessage(content="", tool_calls=[{"id": cid, "name": "run_pytest", "args": bad_args}]),
                 AIMessage(content="Handled invalid arguments."),
             ]
-            cfg = CodingAgent.build_run_config(f"t_strict_{idx}")
-            interrupted = CodingAgent.claude_code.invoke(
+            cfg = skyre.build_run_config(f"t_strict_{idx}")
+            interrupted = skyre.claude_code.invoke(
                 {"messages": [HumanMessage(content="run")]}, cfg
             )
             assert "__interrupt__" in interrupted
-            res = CodingAgent.claude_code.invoke(Command(resume=["yes"]), cfg)
+            res = skyre.claude_code.invoke(Command(resume=["yes"]), cfg)
             assert res["messages"][-1].content == "Handled invalid arguments."
             msg = next(m for m in res["messages"] if getattr(m, "tool_call_id", None) == cid)
             assert msg.content.startswith("Error [invalid_arguments]:")
@@ -1612,11 +1612,11 @@ def test_run_pyright_and_ruff_agent_non_hitl_recovery_and_execution_report(
     fake_model.bind_tools.return_value = bound_model
     monkeypatch.setattr(lcm, "init_chat_model", lambda *_a, **_kw: fake_model)
 
-    import CodingAgent
+    import skyre
 
-    importlib.reload(CodingAgent)
-    CodingAgent.PERMISSION_STORE.clear()
-    CodingAgent.RUNTIME_TRACE_STORE.clear()
+    importlib.reload(skyre)
+    skyre.PERMISSION_STORE.clear()
+    skyre.RUNTIME_TRACE_STORE.clear()
 
     pyright_json = json.dumps(
         {
@@ -1651,16 +1651,16 @@ def test_run_pyright_and_ruff_agent_non_hitl_recovery_and_execution_report(
         def poll(self):
             return self._rc
 
-    cfg = CodingAgent.build_run_config("t-9a-report")
+    cfg = skyre.build_run_config("t-9a-report")
     with patch.object(subprocess, "Popen", _FakeDualProc):
-        res, _ = CodingAgent._run_agent_turn("check app.py", cfg, 0)
+        res, _ = skyre._run_agent_turn("check app.py", cfg, 0)
 
     assert res is not None
     assert "__interrupt__" not in res
-    report_text = CodingAgent.get_thread_report(cfg)
+    report_text = skyre.get_thread_report(cfg)
     assert "pyright failed" in report_text
     assert "ruff passed" in report_text
-    CodingAgent._close_active_checkpointer()
+    skyre._close_active_checkpointer()
 
 
 def test_run_pyright_and_ruff_use_restricted_env_excluding_secrets(

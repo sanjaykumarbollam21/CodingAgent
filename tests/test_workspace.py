@@ -102,14 +102,14 @@ def test_coding_agent_startup_preserves_files_and_handles_missing_optional_keys(
 
     orig_cwd = Path.cwd()
     try:
-        import CodingAgent
+        import skyre
 
-        importlib.reload(CodingAgent)
+        importlib.reload(skyre)
         assert (workdir / "add.py").read_text(encoding="utf-8") == modified_add
         assert (workdir / "CLAUDE.md").read_text(encoding="utf-8") == modified_claude
-        assert CodingAgent.web_search is None
-        assert "tavily_search" not in [t.name for t in CodingAgent.TOOLS]
-        assert CodingAgent.aai.settings.api_key == ""
+        assert skyre.web_search is None
+        assert "tavily_search" not in [t.name for t in skyre.TOOLS]
+        assert skyre.aai.settings.api_key == ""
     finally:
         import os
 
@@ -146,13 +146,13 @@ def _setup_workspace_agent(
     fake_model.bind_tools.return_value = bound_model
     monkeypatch.setattr(lcm, "init_chat_model", lambda *_a, **_kw: fake_model)
 
-    import CodingAgent
+    import skyre
 
-    importlib.reload(CodingAgent)
-    CodingAgent.CURRENT_LANGUAGE = "en"
-    CodingAgent.PERMISSION_STORE.clear()
-    CodingAgent.RUNTIME_TRACE_STORE.clear()
-    return CodingAgent, bound_model
+    importlib.reload(skyre)
+    skyre.CURRENT_LANGUAGE = "en"
+    skyre.PERMISSION_STORE.clear()
+    skyre.RUNTIME_TRACE_STORE.clear()
+    return skyre, bound_model
 
 
 def test_import_does_not_change_cwd_and_explicit_empty_dir_stays_clean(
@@ -161,7 +161,7 @@ def test_import_does_not_change_cwd_and_explicit_empty_dir_stays_clean(
 ) -> None:
     orig_cwd = Path.cwd()
     agent, _ = _setup_workspace_agent(tmp_path, monkeypatch, [])
-    # Importing/reloading CodingAgent must not mutate the caller's process CWD.
+    # Importing/reloading skyre must not mutate the caller's process CWD.
     assert Path.cwd() == orig_cwd
 
     empty_repo = tmp_path / "empty_existing_repo"
@@ -396,7 +396,7 @@ def test_cli_arguments_parsing_and_subprocess_validation(
     assert [p.name for p in repo.iterdir()] == ["app.py"]
 
     # Subprocess --help works even without GOOGLE_API_KEY and invalid --workdir fails before agent startup.
-    coding_agent_py = Path(__file__).resolve().parent.parent / "CodingAgent.py"
+    coding_agent_py = Path(__file__).resolve().parent.parent / "skyre.py"
     clean_env = {"PATH": "", "SYSTEMROOT": r"C:\Windows", "COMSPEC": r"C:\Windows\System32\cmd.exe"}
     help_proc = subprocess.run(
         [sys.executable, str(coding_agent_py), "--help"],

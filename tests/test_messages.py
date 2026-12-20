@@ -43,12 +43,12 @@ def _setup_agent(tmp_path: Path, monkeypatch, side_effect):
     fake_model.bind_tools.return_value = bound_model
     monkeypatch.setattr(lcm, "init_chat_model", lambda *_a, **_kw: fake_model)
 
-    import CodingAgent
+    import skyre
 
-    importlib.reload(CodingAgent)
-    CodingAgent.CURRENT_LANGUAGE = "en"
-    CodingAgent.PERMISSION_STORE.clear()
-    return CodingAgent, workdir, bound_model
+    importlib.reload(skyre)
+    skyre.CURRENT_LANGUAGE = "en"
+    skyre.PERMISSION_STORE.clear()
+    return skyre, workdir, bound_model
 
 
 def test_estimate_message_chars_supports_all_content_and_tool_call_shapes() -> None:
@@ -333,7 +333,7 @@ def test_coding_agent_checkpoint_immutability_planning_hitl_and_clear(
         agent, workdir, _ = _setup_agent(tmp_path, monkeypatch, fake_invoke)
         (workdir / "big.py").write_text(big_file_text, encoding="utf-8")
 
-        # Lower max_prompt_chars + compact_tool_chars via CodingAgent.build_model_messages wrapper
+        # Lower max_prompt_chars + compact_tool_chars via skyre.build_model_messages wrapper
         # only for Turn 2+ inspection? Keep defaults on Turn 1 & verify compaction with tight bound via monkeypatch!
         orig_builder = agent.build_model_messages
 

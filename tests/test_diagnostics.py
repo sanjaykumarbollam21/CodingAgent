@@ -53,13 +53,13 @@ def _setup_agent(
     fake_model.bind_tools.return_value = bound_model
     monkeypatch.setattr(lcm, "init_chat_model", lambda *_a, **_kw: fake_model)
 
-    import CodingAgent
+    import skyre
 
-    importlib.reload(CodingAgent)
-    CodingAgent.CURRENT_LANGUAGE = "en"
-    CodingAgent.PERMISSION_STORE.clear()
-    CodingAgent.RUNTIME_TRACE_STORE.clear()
-    return CodingAgent, workdir, bound_model
+    importlib.reload(skyre)
+    skyre.CURRENT_LANGUAGE = "en"
+    skyre.PERMISSION_STORE.clear()
+    skyre.RUNTIME_TRACE_STORE.clear()
+    return skyre, workdir, bound_model
 
 
 def test_process_diagnostics_and_empty_or_missing_thread(tmp_path: Path, monkeypatch) -> None:

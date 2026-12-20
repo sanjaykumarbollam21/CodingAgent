@@ -57,12 +57,12 @@
 5. **Start Skyre:**
 
    ```powershell
-   .\.venv\Scripts\python.exe CodingAgent.py
+   .\.venv\Scripts\python.exe skyre.py
    ```
 
 ### Troubleshooting
 
-- **PowerShell blocks `Activate.ps1`:** Virtual environment activation is optional when running `.\.venv\Scripts\python.exe CodingAgent.py` directly, or you can allow it for the current session with `Set-ExecutionPolicy -Scope Process Bypass`.
+- **PowerShell blocks `Activate.ps1`:** Virtual environment activation is optional when running `.\.venv\Scripts\python.exe skyre.py` directly, or you can allow it for the current session with `Set-ExecutionPolicy -Scope Process Bypass`.
 - **Missing `GOOGLE_API_KEY` or stale key:** Startup fails if `GOOGLE_API_KEY` is unset. Existing shell environment variables take precedence over `.env` (`load_dotenv(..., override=False)`).
 - **`--workdir` directory does not exist:** Passing `--workdir PATH` requires an existing directory; omit `--workdir` to use and auto-seed `./my_project`.
 - **Optional `/voice` and `/tts`:** Neither is required for normal text-based coding workflows. `/voice` dictation requires a microphone, `ASSEMBLYAI_API_KEY`, and `sounddevice`/`soundfile`/`numpy`/`assemblyai`; English `/tts` uses local `pyttsx3`, whereas Telugu and Hindi `/tts` use `gTTS` and Windows MCI playback.
@@ -73,7 +73,7 @@ Environment variables are loaded from `.env` (see [`.env.example`](.env.example)
 
 | Variable | Required | Purpose |
 | --- | --- | --- |
-| `GOOGLE_API_KEY` | Yes | Google Gemini API key used by `CodingAgent.py` |
+| `GOOGLE_API_KEY` | Yes | Google Gemini API key used by `skyre.py` |
 | `TAVILY_API_KEY` | No | Enables `tavily_search` web search (legacy `tavilyAPI` is also accepted) |
 | `ASSEMBLYAI_API_KEY` | No | Enables `/voice` speech-to-text transcription via AssemblyAI (`universal-2`) |
 
@@ -113,12 +113,12 @@ Execution Report (...)
 
 ## Usage and CLI Commands
 
-Launch [`CodingAgent.py`](CodingAgent.py) in a local VS Code or PowerShell terminal:
+Launch [`skyre.py`](skyre.py) in a local VS Code or PowerShell terminal:
 
 ```powershell
-.\.venv\Scripts\python.exe CodingAgent.py
-.\.venv\Scripts\python.exe CodingAgent.py --workdir C:\path\to\your\repo --thread feature-auth
-.\.venv\Scripts\python.exe CodingAgent.py --help
+.\.venv\Scripts\python.exe skyre.py
+.\.venv\Scripts\python.exe skyre.py --workdir C:\path\to\your\repo --thread feature-auth
+.\.venv\Scripts\python.exe skyre.py --help
 ```
 
 | CLI Flag | Description |
@@ -164,7 +164,7 @@ START ─▶ llm ─▶ route ─┬─ (no tool calls) ────────
 
 ```text
 CodingAgent/
-├── CodingAgent.py          # Main CLI, LangGraph StateGraph, Rich UI, and session recovery
+├── skyre.py          # Main CLI, LangGraph StateGraph, Rich UI, and session recovery
 ├── config.py               # Environment loading, workspace/thread validation, AppConfig
 ├── setup_workspace.py      # Starter workspace initialization (my_project/)
 ├── agent/                  # Core runtime state, planning, compaction, HITL, rollback, reports

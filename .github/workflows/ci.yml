@@ -62,4 +62,4 @@ jobs:
         run: python -m pyright
 
       - name: Run Ruff
-        run: ruff check CodingAgent.py config.py setup_workspace.py agent tools memory voice tests
+        run: ruff check skyre.py config.py setup_workspace.py agent tools memory voice tests

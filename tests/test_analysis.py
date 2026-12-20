@@ -218,17 +218,17 @@ def test_prompt_builder_and_coding_agent_integration_preserve_hitl(
 
     orig_cwd = Path.cwd()
     try:
-        import CodingAgent
+        import skyre
 
-        importlib.reload(CodingAgent)
-        tool_names = [t.name for t in CodingAgent.TOOLS]
+        importlib.reload(skyre)
+        tool_names = [t.name for t in skyre.TOOLS]
         assert "project_overview" in tool_names
         assert "python_outline" in tool_names
-        assert "project_overview" not in CodingAgent.NEEDS_PERMISSION
-        assert "python_outline" not in CodingAgent.NEEDS_PERMISSION
+        assert "project_overview" not in skyre.NEEDS_PERMISSION
+        assert "python_outline" not in skyre.NEEDS_PERMISSION
 
         cfg: RunnableConfig = {"configurable": {"thread_id": "analysis-int"}}
-        res = CodingAgent.claude_code.invoke(
+        res = skyre.claude_code.invoke(
             {"messages": [HumanMessage(content="Analyze this workspace")]},
             cfg,
         )

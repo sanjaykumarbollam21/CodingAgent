@@ -281,13 +281,13 @@ def test_coding_agent_memory_tool_and_dynamic_prompt_injection(
 
     orig_cwd = Path.cwd()
     try:
-        import CodingAgent
+        import skyre
 
-        importlib.reload(CodingAgent)
-        assert "save_memory" in [t.name for t in CodingAgent.TOOLS]
+        importlib.reload(skyre)
+        assert "save_memory" in [t.name for t in skyre.TOOLS]
 
         cfg: RunnableConfig = {"configurable": {"thread_id": "mem-compat"}}
-        r1 = CodingAgent.claude_code.invoke(
+        r1 = skyre.claude_code.invoke(
             {"messages": [HumanMessage(content="Remember docstrings")]},
             cfg,
         )
@@ -296,14 +296,14 @@ def test_coding_agent_memory_tool_and_dynamic_prompt_injection(
         assert tool_msgs[0].content == "Saved 1 memory."
 
         # Next turn dynamically reads updated MEMORY.md in system_prompt()
-        CodingAgent.claude_code.invoke(
+        skyre.claude_code.invoke(
             {"messages": [HumanMessage(content="What do you remember?")]},
             cfg,
         )
         assert "Always add docstrings above functions." in seen_system_prompts[-1]
 
         # Configured secret cannot be saved via agent's save_memory tool
-        secret_res = CodingAgent.save_memory.invoke({"note": "key is TEST_FAKE_GOOGLE_KEY_999"})
+        secret_res = skyre.save_memory.invoke({"note": "key is TEST_FAKE_GOOGLE_KEY_999"})
         assert secret_res.startswith("Error:")
         assert "TEST_FAKE_GOOGLE_KEY_999" not in secret_res
 

@@ -59,13 +59,13 @@ def _setup_agent(
     fake_model.bind_tools.return_value = bound_model
     monkeypatch.setattr(lcm, "init_chat_model", lambda *_a, **_kw: fake_model)
 
-    import CodingAgent
+    import skyre
 
-    importlib.reload(CodingAgent)
-    CodingAgent.CURRENT_LANGUAGE = "en"
-    CodingAgent.PERMISSION_STORE.clear()
-    CodingAgent.RUNTIME_TRACE_STORE.clear()
-    return CodingAgent, workdir, bound_model
+    importlib.reload(skyre)
+    skyre.CURRENT_LANGUAGE = "en"
+    skyre.PERMISSION_STORE.clear()
+    skyre.RUNTIME_TRACE_STORE.clear()
+    return skyre, workdir, bound_model
 
 
 def test_trace_event_immutability_and_validation() -> None:
@@ -580,20 +580,20 @@ def test_configured_secret_embedded_in_invalid_tool_name_is_redacted(
         fake_model.bind_tools.return_value = bound_model
         monkeypatch.setattr(lcm, "init_chat_model", lambda *_a, **_kw: fake_model)
 
-        import CodingAgent
+        import skyre
 
-        importlib.reload(CodingAgent)
-        CodingAgent.CURRENT_LANGUAGE = "en"
-        CodingAgent.PERMISSION_STORE.clear()
-        CodingAgent.RUNTIME_TRACE_STORE.clear()
+        importlib.reload(skyre)
+        skyre.CURRENT_LANGUAGE = "en"
+        skyre.PERMISSION_STORE.clear()
+        skyre.RUNTIME_TRACE_STORE.clear()
 
         cfg: RunnableConfig = {"configurable": {"thread_id": "tool-name-redact"}}
-        res = CodingAgent.claude_code.invoke({"messages": [HumanMessage(content="test secret tool name")]}, cfg)
+        res = skyre.claude_code.invoke({"messages": [HumanMessage(content="test secret tool name")]}, cfg)
         serialized = json.dumps(res["trace_state"])
         assert custom_aai not in serialized
         assert ".env.local" not in serialized
 
-        trace = CodingAgent.get_thread_trace(cfg, current_turn_only=True)
+        trace = skyre.get_thread_trace(cfg, current_turn_only=True)
         by_cid = {e.get("tool_call_id"): e for e in trace if e.get("tool_call_id")}
         assert by_cid["legit_1"]["tool_name"] == "read_file"
         assert "[REDACTED]" in str(by_cid["evil_name_1"]["tool_name"])
@@ -699,17 +699,17 @@ def test_trace_checkpoint_revalidation_redacts_secrets_dotenv_and_dedups(
         fake_model.bind_tools.return_value = bound_model
         monkeypatch.setattr(lcm, "init_chat_model", lambda *_a, **_kw: fake_model)
 
-        import CodingAgent
+        import skyre
 
-        importlib.reload(CodingAgent)
-        CodingAgent.CURRENT_LANGUAGE = "en"
-        CodingAgent.PERMISSION_STORE.clear()
-        CodingAgent.RUNTIME_TRACE_STORE.clear()
+        importlib.reload(skyre)
+        skyre.CURRENT_LANGUAGE = "en"
+        skyre.PERMISSION_STORE.clear()
+        skyre.RUNTIME_TRACE_STORE.clear()
 
-        cfg = CodingAgent.build_run_config(thread_id="tamper-thread-42")
-        CodingAgent.claude_code.invoke({"messages": [HumanMessage(content="turn 1")]}, cfg)
+        cfg = skyre.build_run_config(thread_id="tamper-thread-42")
+        skyre.claude_code.invoke({"messages": [HumanMessage(content="turn 1")]}, cfg)
 
-        snapshot = CodingAgent.claude_code.get_state(cfg)
+        snapshot = skyre.claude_code.get_state(cfg)
         anchor = snapshot.values["trace_state"]["turn_anchor"]
         tampered_state = dict(snapshot.values["trace_state"])
         existing_events = list(tampered_state["events"])
@@ -731,11 +731,11 @@ def test_trace_checkpoint_revalidation_redacts_secrets_dotenv_and_dedups(
         ]
         tampered_state["events"] = tampered_events
         tampered_state["current_turn_events"] = tampered_events
-        CodingAgent.claude_code.update_state(cfg, {"trace_state": tampered_state})
+        skyre.claude_code.update_state(cfg, {"trace_state": tampered_state})
 
         # Add a duplicate runtime event with matching (turn_anchor, idempotency_key)
         # plus a distinct runtime event.
-        CodingAgent.RUNTIME_TRACE_STORE.record(
+        skyre.RUNTIME_TRACE_STORE.record(
             "tamper-thread-42",
             turn_anchor=anchor,
             event_type="llm_call",
@@ -743,7 +743,7 @@ def test_trace_checkpoint_revalidation_redacts_secrets_dotenv_and_dedups(
             idempotency_key=duplicate_key,
             summary="duplicate runtime entry should be deduped",
         )
-        CodingAgent.RUNTIME_TRACE_STORE.record(
+        skyre.RUNTIME_TRACE_STORE.record(
             "tamper-thread-42",
             turn_anchor=anchor,
             event_type="turn_runtime_error",
@@ -752,7 +752,7 @@ def test_trace_checkpoint_revalidation_redacts_secrets_dotenv_and_dedups(
             summary="runtime error unique marker",
         )
 
-        trace = CodingAgent.get_thread_trace(cfg, current_turn_only=True)
+        trace = skyre.get_thread_trace(cfg, current_turn_only=True)
         keys = [e["idempotency_key"] for e in trace]
         assert keys.count(duplicate_key) == 1
         assert "tamper-secret-1" in keys
@@ -764,8 +764,8 @@ def test_trace_checkpoint_revalidation_redacts_secrets_dotenv_and_dedups(
         assert "duplicate runtime entry should be deduped" not in joined
 
         # Verify show_trace preserves Rich-escaped bracket text without executing markup
-        with CodingAgent.console.capture() as capture:
-            CodingAgent.show_trace(cfg, current_turn_only=True)
+        with skyre.console.capture() as capture:
+            skyre.show_trace(cfg, current_turn_only=True)
         rendered = capture.get()
         assert "Execution Trace (Current Turn)" in rendered
         assert "[red]bad_" in rendered

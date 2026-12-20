@@ -246,13 +246,13 @@ def test_approval_integration_and_denied_command_not_executed(
 
     orig_cwd = Path.cwd()
     try:
-        import CodingAgent
+        import skyre
 
-        importlib.reload(CodingAgent)
-        CodingAgent.ALLOWED_THIS_SESSION.clear()
+        importlib.reload(skyre)
+        skyre.ALLOWED_THIS_SESSION.clear()
 
         cfg: RunnableConfig = {"configurable": {"thread_id": "test-term-approval"}}
-        paused = CodingAgent.claude_code.invoke(
+        paused = skyre.claude_code.invoke(
             {"messages": [HumanMessage(content="Run command")]},
             cfg,
         )
@@ -262,7 +262,7 @@ def test_approval_integration_and_denied_command_not_executed(
         ]
         assert not marker.exists()
 
-        resumed = CodingAgent.claude_code.invoke(Command(resume="no"), cfg)
+        resumed = skyre.claude_code.invoke(Command(resume="no"), cfg)
         assert "__interrupt__" not in resumed
         assert not marker.exists()
         assert any(

@@ -44,13 +44,13 @@ def _setup_persistent_agent(
     fake_model.bind_tools.return_value = bound_model
     monkeypatch.setattr(lcm, "init_chat_model", lambda *_a, **_kw: fake_model)
 
-    import CodingAgent
+    import skyre
 
-    importlib.reload(CodingAgent)
-    CodingAgent.CURRENT_LANGUAGE = "en"
-    CodingAgent.PERMISSION_STORE.clear()
-    CodingAgent.RUNTIME_TRACE_STORE.clear()
-    return CodingAgent, bound_model
+    importlib.reload(skyre)
+    skyre.CURRENT_LANGUAGE = "en"
+    skyre.PERMISSION_STORE.clear()
+    skyre.RUNTIME_TRACE_STORE.clear()
+    return skyre, bound_model
 
 
 def test_sqlite_persistence_across_restart_conversation_plan_and_no_always_carryover(
