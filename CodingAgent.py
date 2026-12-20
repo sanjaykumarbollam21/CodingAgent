@@ -2724,7 +2724,7 @@ def _run_agent_turn(
 def build_cli_parser() -> argparse.ArgumentParser:
     """Create the command-line parser for workspace and thread selection."""
     parser = argparse.ArgumentParser(
-        prog="CodingAgent",
+        prog="Skyre",
         description="Local AI coding agent scoped strictly to a target workspace directory.",
     )
     parser.add_argument(
@@ -2791,7 +2791,7 @@ def chat(
     )
 
     console.print(Panel.fit(
-        "Welcome to our Claude Code!\n"
+        "Welcome to Skyre!\n"
         f"Workspace: {escape(str(WORKDIR))} | Thread: {escape(active_thread_id)} | Model: {escape(CONFIG.model_name)}\n"
         "Languages: English (en), Telugu (te), Hindi (hi)\n"
         "Type /help for commands, /voice to speak, /exit to quit."))

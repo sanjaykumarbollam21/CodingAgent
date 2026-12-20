@@ -1,10 +1,11 @@
-# CodingAgent
+# Skyre
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Skyre CI](https://github.com/sanjaykumarbollam21/CodingAgent/actions/workflows/ci.yml/badge.svg)](https://github.com/sanjaykumarbollam21/CodingAgent/actions/workflows/ci.yml)
 
 ## Project Overview
 
-**CodingAgent** is an interactive, workspace-scoped AI coding assistant for Windows built with **LangGraph**, **LangChain**, and **Google Gemini** (`google_genai:gemini-3.5-flash-lite`). Designed for safe local software engineering, it combines AST-based repository intelligence, dependency-aware task planning, human-in-the-loop (HITL) diff approvals, SQLite checkpoint persistence, safe file rollback, and optional voice/TTS interaction.
+**Skyre** is an interactive, workspace-scoped AI coding assistant for Windows built with **LangGraph**, **LangChain**, and **Google Gemini** (`google_genai:gemini-3.5-flash-lite`). Designed for safe local software engineering, it combines AST-based repository intelligence, dependency-aware task planning, human-in-the-loop (HITL) diff approvals, SQLite checkpoint persistence, safe file rollback, and optional voice/TTS interaction.
 
 ## Key Features
 
@@ -53,11 +54,18 @@
 
    Edit `.env` and set `GOOGLE_API_KEY` (do not commit `.env`).
 
-5. **Start CodingAgent:**
+5. **Start Skyre:**
 
    ```powershell
    .\.venv\Scripts\python.exe CodingAgent.py
    ```
+
+### Troubleshooting
+
+- **PowerShell blocks `Activate.ps1`:** Virtual environment activation is optional when running `.\.venv\Scripts\python.exe CodingAgent.py` directly, or you can allow it for the current session with `Set-ExecutionPolicy -Scope Process Bypass`.
+- **Missing `GOOGLE_API_KEY` or stale key:** Startup fails if `GOOGLE_API_KEY` is unset. Existing shell environment variables take precedence over `.env` (`load_dotenv(..., override=False)`).
+- **`--workdir` directory does not exist:** Passing `--workdir PATH` requires an existing directory; omit `--workdir` to use and auto-seed `./my_project`.
+- **Optional `/voice` and `/tts`:** Neither is required for normal text-based coding workflows. `/voice` dictation requires a microphone, `ASSEMBLYAI_API_KEY`, and `sounddevice`/`soundfile`/`numpy`/`assemblyai`; English `/tts` uses local `pyttsx3`, whereas Telugu and Hindi `/tts` use `gTTS` and Windows MCI playback.
 
 ## Configuration
 
@@ -76,7 +84,7 @@ Environment variables are loaded from `.env` (see [`.env.example`](.env.example)
 *(Illustrative interaction showing typical tool flow and approvals — not a captured live session.)*
 
 ```text
-> Inspect my_project, plan a fix for add.py, apply it, and run tests.
+[English] > Inspect my_project, plan a fix for add.py, apply it, and run tests.
 
 🟢 create_plan(...)
 🟢 read_file(file_path="add.py")
@@ -96,7 +104,7 @@ Allow? [1] Yes (once)  [2] Always  [3] No: 1
 
 ⚪ Fixed `add.py` (`a - b` -> `a + b`) and verified with `run_pytest`.
 
-> /report
+[English] > /report
 Execution Report (...)
 - Files: 1 modified (add.py)
 - Tools: 4 successful, 0 failed, 0 denied
@@ -119,7 +127,7 @@ Launch [`CodingAgent.py`](CodingAgent.py) in a local VS Code or PowerShell termi
 | `--thread ID` | Use or resume a persisted conversation thread ID for the selected workspace (defaults to a generated session ID) |
 | `--help` | Show CLI options and exit |
 
-Available slash commands at the `>` prompt:
+Available slash commands at the `[English] >` prompt:
 
 | Command | Description |
 | --- | --- |
@@ -231,4 +239,4 @@ CodingAgent/
 
 ## License
 
-CodingAgent is licensed under the MIT License. See [LICENSE](LICENSE) for details.
+Skyre is licensed under the MIT License. See [LICENSE](LICENSE) for details.
