@@ -412,7 +412,7 @@ def test_secrets_and_dotenv_never_enter_stored_events_and_runtime_errors_safe(
             tmp_path,
             monkeypatch,
             [
-                # Attempt .env.local read + command with secret arg
+                # Attempt .env.local read + command with secret arg (denied -> stops at approval_denied)
                 AIMessage(
                     content="",
                     tool_calls=[
@@ -420,7 +420,6 @@ def test_secrets_and_dotenv_never_enter_stored_events_and_runtime_errors_safe(
                         {"name": "terminal", "args": {"commands": f"echo {t_secret}"}, "id": "sec_t"},
                     ],
                 ),
-                AIMessage(content="Handled."),
                 # Next turn raises runtime TimeoutError containing raw secret text
                 TimeoutError(f"API failed with key={g_secret} and Bearer {raw_env_secret}"),
             ],

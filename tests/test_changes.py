@@ -202,8 +202,7 @@ def test_graph_and_cli_changes_isolation_denial_always_and_git_separation(
         # Pre-existing user modification outside agent
         (workdir / "user_dirty.py").write_text("x = 999\n", encoding="utf-8")
 
-        # Turn 1: write new.txt (Always), edit app.py (Yes), failed edit on missing.py, denied write on blocked.txt,
-        # append new.txt (auto-allowed only if exact args, so edit new.txt with Yes), plus terminal command
+        # Turn 1: write notes.txt (Always), then batch with append, edit app.py, failed missing.py, denied denied.txt -> stops at approval_denied
         scripted[:] = [
             AIMessage(
                 content="",
@@ -220,24 +219,16 @@ def test_graph_and_cli_changes_isolation_denial_always_and_git_separation(
                     {"id": "c_deny", "name": "write_file", "args": {"file_path": "denied.txt", "text": "no"}},
                 ],
             ),
-            AIMessage(
-                content="",
-                tool_calls=[
-                    {"id": "c_term", "name": "terminal", "args": {"commands": "python -c \"print('ok')\""}},
-                ],
-            ),
-            AIMessage(content="Finished turn 1."),
         ]
 
-        # 1st interrupt: c_w1 -> Always; 2nd interrupt: c_w1_app, c_e1, c_fail, c_deny -> yes, yes, yes, no;
-        # 3rd interrupt: c_term -> yes
-        decisions_iter = iter([["always"], ["yes", "yes", "yes", "no"], ["yes"]])
+        # 1st interrupt: c_w1 -> Always; 2nd interrupt: c_w1_app, c_e1, c_fail, c_deny -> yes, yes, yes, no
+        decisions_iter = iter([["always"], ["yes", "yes", "yes", "no"]])
         monkeypatch.setattr(agent, "ask_permission", lambda _calls: next(decisions_iter))
 
         cfg = agent.build_run_config("t-changes")
         res, _ = agent._run_agent_turn("make edits", cfg, 0)
         assert res is not None
-        assert res["messages"][-1].content == "Finished turn 1."
+        assert res["messages"][-1].content == "I did not proceed with the action you declined. What would you like me to do next?"
 
         changes_text = agent.get_thread_changes(cfg)
         assert "[created] notes.txt" in changes_text
@@ -247,8 +238,23 @@ def test_graph_and_cli_changes_isolation_denial_always_and_git_separation(
         assert "user_dirty.py" not in changes_text
         assert "missing.py" not in changes_text
         assert "denied.txt" not in changes_text
-        # Successful terminal execution is noted honestly without claiming file edits
-        assert "terminal also ran in this turn" in changes_text
+
+        # Follow-up user turn on the same thread runs terminal command and notes side effect
+        scripted[:] = [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"id": "c_term", "name": "terminal", "args": {"commands": "python -c \"print('ok')\""}},
+                ],
+            ),
+            AIMessage(content="Finished terminal check."),
+        ]
+        decisions_term = iter([["yes"]])
+        monkeypatch.setattr(agent, "ask_permission", lambda _calls: next(decisions_term))
+        res_term, _ = agent._run_agent_turn("run terminal check", cfg, 0)
+        assert res_term is not None
+        assert res_term["messages"][-1].content == "Finished terminal check."
+        assert "terminal also ran in this turn" in agent.get_thread_changes(cfg)
 
         # Test Always-approved repeat on identical write_file in a new turn (Turn 2)
         scripted[:] = [

@@ -352,12 +352,7 @@ def test_denied_hitl_repeat_blocks_without_reprompt_while_different_args_prompt(
                     content="",
                     tool_calls=[{"name": "write_file", "args": {"file_path": "blocked.txt", "text": "v1"}, "id": "d1"}],
                 ),
-                # 2. Model repeats exact same denied write -> MUST NOT trigger HITL interrupt()!
-                AIMessage(
-                    content="",
-                    tool_calls=[{"name": "write_file", "args": {"file_path": "blocked.txt", "text": "v1"}, "id": "d2"}],
-                ),
-                # 3. Materially different args -> MUST trigger HITL interrupt() cleanly
+                # Next user turn with materially different args -> MUST trigger HITL interrupt() cleanly
                 AIMessage(
                     content="",
                     tool_calls=[{"name": "write_file", "args": {"file_path": "blocked.txt", "text": "v2"}, "id": "d3"}],
@@ -369,13 +364,28 @@ def test_denied_hitl_repeat_blocks_without_reprompt_while_different_args_prompt(
         p1 = agent.claude_code.invoke({"messages": [HumanMessage(content="write")]}, cfg)
         assert "__interrupt__" in p1
 
-        # Deny first write; model next emits identical write (no interrupt!) then different write (interrupt!)
+        # Deny first write -> Turn 1 ends cleanly at approval_denied with denied signature recorded
         p2 = agent.claude_code.invoke(Command(resume=["no"]), cfg)
-        assert "__interrupt__" in p2
-        assert p2["__interrupt__"][0].value[0]["id"] == "d3"
+        assert "__interrupt__" not in p2
+        assert p2.get("stop_after_denial") is False
+        assert "did not proceed with the action you declined" in str(p2["messages"][-1].content).lower()
 
-        tool_msgs = {m.tool_call_id: m for m in p2["messages"] if isinstance(m, ToolMessage)}
-        assert "permission_denied" in str(tool_msgs["d2"].content)
+        from agent.recovery import check_call_blocked, sync_turn_failure_state
+
+        fs_after_deny = sync_turn_failure_state(p2["failure_state"], p2["messages"])
+        blocked_same, cat_same, _, _ = check_call_blocked(
+            fs_after_deny, "write_file", {"file_path": "blocked.txt", "text": "v1"}
+        )
+        blocked_diff, _, _, _ = check_call_blocked(
+            fs_after_deny, "write_file", {"file_path": "blocked.txt", "text": "v2"}
+        )
+        assert blocked_same is True and cat_same == "permission_denied"
+        assert blocked_diff is False
+
+        # Subsequent user turn with different args prompts HITL and succeeds when approved
+        p3 = agent.claude_code.invoke({"messages": [HumanMessage(content="write v2")]}, cfg)
+        assert "__interrupt__" in p3
+        assert p3["__interrupt__"][0].value[0]["id"] == "d3"
 
         res = agent.claude_code.invoke(Command(resume=["yes"]), cfg)
         assert "__interrupt__" not in res
@@ -820,7 +830,7 @@ def test_mixed_hitl_denied_and_invalid_tool_calls_preserves_repair_feedback(
                     }
                 ],
             ),
-            AIMessage(content="Denied write and acknowledged malformed read repair notice."),
+            AIMessage(content="Acknowledged repair notice on follow-up turn."),
         ]
 
         def side_effect(msgs):
@@ -834,9 +844,15 @@ def test_mixed_hitl_denied_and_invalid_tool_calls_preserves_repair_feedback(
         res = agent.claude_code.invoke(Command(resume=["no"]), cfg)
 
         assert not (workdir / "nope.txt").exists()
-        assert "Denied write" in str(res["messages"][-1].content)
-        assert "TRANSIENT TOOL-CALL REPAIR NOTICE" in str(captured_prompts[1][0].content)
-        assert "Bad JSON format" in str(captured_prompts[1][0].content)
+        assert res["messages"][-1].content == "I did not proceed with the action you declined. What would you like me to do next?"
+        assert res.get("stop_after_denial") is False
+        repair_fb = res["failure_state"]["pending_repair_feedback"] or ""
+        assert "Malformed tool call(s) were ignored" in repair_fb
+        assert "Bad JSON format" in repair_fb
+
+        # Follow-up user turn on the same thread proceeds normally
+        res2 = agent.claude_code.invoke({"messages": [HumanMessage(content="continue")]}, cfg)
+        assert res2["messages"][-1].content == "Acknowledged repair notice on follow-up turn."
     finally:
         os.chdir(orig_cwd)
 

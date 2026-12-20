@@ -268,6 +268,7 @@ def system_prompt(
 
 class AgentState(MessagesState):
     denied_call_ids: NotRequired[list[str]]
+    stop_after_denial: NotRequired[bool]
     task_plan: NotRequired[dict[str, Any] | None]
     pending_approvals: NotRequired[dict[str, dict[str, Any]]]
     expected_file_states: NotRequired[dict[str, dict[str, Any]]]
@@ -1434,6 +1435,7 @@ def human_review(state: AgentState, config: RunnableConfig):
         return {
             "messages": denied_messages,
             "denied_call_ids": [],
+            "stop_after_denial": True,
             "pending_approvals": {},
             "expected_file_states": {},
             "failure_state": updated_fs.to_dict(),
@@ -1442,6 +1444,7 @@ def human_review(state: AgentState, config: RunnableConfig):
 
     return {
         "denied_call_ids": denied_ids,
+        "stop_after_denial": bool(denied_ids),
         "pending_approvals": {},
         "expected_file_states": expected_states,
         "failure_state": updated_fs.to_dict(),
@@ -1450,10 +1453,34 @@ def human_review(state: AgentState, config: RunnableConfig):
 
 
 def after_review(state: AgentState):
-    """If all calls were denied, return denials to the LLM; otherwise run approved/safe tools."""
+    """Stop the current turn after any explicit approval denial."""
     if state["messages"][-1].type == "tool":
+        if state.get("stop_after_denial"):
+            return "approval_denied"
         return "llm"
     return "tools"
+
+
+def after_tools(state: AgentState):
+    """Stop before another LLM call after an approval denial."""
+    if state.get("stop_after_denial"):
+        return "approval_denied"
+    return "llm"
+
+
+def approval_denied(state: AgentState):
+    """End the current autonomous sequence after an approval denial."""
+    return {
+        "messages": [
+            AIMessage(
+                content=(
+                    "I did not proceed with the action you declined. "
+                    "What would you like me to do next?"
+                )
+            )
+        ],
+        "stop_after_denial": False,
+    }
 
 
 checkpointer = InMemorySaver()
@@ -1465,15 +1492,24 @@ builder.add_node("tool_call_error", tool_call_error)
 builder.add_node("prepare_review", prepare_review)
 builder.add_node("human_review", human_review)
 builder.add_node("tools", tools)
+builder.add_node("approval_denied", approval_denied)
 builder.add_edge(START, "llm")
 builder.add_conditional_edges("llm", route,
     ["prepare_review", "tools", "repair_invalid_calls", "tool_call_error", END])
 builder.add_edge("repair_invalid_calls", "llm")
 builder.add_edge("tool_call_error", END)
 builder.add_edge("prepare_review", "human_review")
-builder.add_conditional_edges("human_review", after_review,
-    ["tools", "llm"])
-builder.add_edge("tools", "llm")
+builder.add_conditional_edges(
+    "human_review",
+    after_review,
+    ["tools", "llm", "approval_denied"],
+)
+builder.add_conditional_edges(
+    "tools",
+    after_tools,
+    ["llm", "approval_denied"],
+)
+builder.add_edge("approval_denied", END)
 claude_code: Any = None
 
 

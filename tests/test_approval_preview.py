@@ -536,7 +536,7 @@ def test_same_file_batch_conflicts_independent_writes_and_planning_integration(
                     ],
                 ),
                 AIMessage(content="Rejected two edits."),
-                # Batch 4: Approved + Denied on same file -> approved edit proceeds!
+                # Batch 4: Approved + Denied on same file -> approved edit proceeds, then stops at approval_denied!
                 AIMessage(
                     content="",
                     tool_calls=[
@@ -544,7 +544,6 @@ def test_same_file_batch_conflicts_independent_writes_and_planning_integration(
                         {"name": "write_file", "args": {"file_path": "hello.py", "text": "wiped"}, "id": "b4_2"},
                     ],
                 ),
-                AIMessage(content="Approved edit ran."),
                 # Batch 5: Multiple independent files + planning tool -> all succeed with preserved IDs & order!
                 AIMessage(
                     content="",
@@ -593,6 +592,8 @@ def test_same_file_batch_conflicts_independent_writes_and_planning_integration(
         assert [m.tool_call_id for m in t4] == ["b4_1", "b4_2"]
         assert "Updated hello.py" in str(t4[0].content)
         assert "said no" in str(t4[1].content).lower()
+        assert "did not proceed with the action you declined" in str(r4["messages"][-1].content).lower()
+        assert r4.get("stop_after_denial") is False
 
         # Batch 5: plan + f1.txt + f2.txt
         agent.claude_code.invoke({"messages": [HumanMessage(content="b5")]}, cfg)

@@ -1175,14 +1175,13 @@ def test_runtime_verification_hitl_isolation_recovery_and_workspace_switch(
     scripted_responses[:] = [
         AIMessage(content="", tool_calls=[{"id": "c_syn", "name": "verify_syntax", "args": {"path": "/"}}]),
         AIMessage(content="", tool_calls=[{"id": "c_pt1", "name": "run_pytest", "args": {"paths": ["tests/test_app.py"]}}]),
-        AIMessage(content="Denied as expected."),
     ]
     cfg_t1 = skyre.build_run_config("t1")
     interrupted = skyre.claude_code.invoke({"messages": [HumanMessage(content="check")]}, cfg_t1)
     assert "__interrupt__" in interrupted
     assert interrupted["__interrupt__"][0].value[0]["tool"] == "run_pytest"
     resumed_deny = skyre.claude_code.invoke(Command(resume=["no"]), cfg_t1)
-    assert resumed_deny["messages"][-1].content == "Denied as expected."
+    assert resumed_deny["messages"][-1].content == "I did not proceed with the action you declined. What would you like me to do next?"
     tool_msgs = [m for m in resumed_deny["messages"] if getattr(m, "tool_call_id", None) in {"c_syn", "c_pt1"}]
     assert "Outcome: passed" in tool_msgs[0].content
     assert "user said no" in tool_msgs[1].content.lower()

@@ -267,7 +267,7 @@ def test_mixed_batch_plan_and_denied_sensitive_tool_preserves_order(
 ) -> None:
     orig_cwd = Path.cwd()
     try:
-        agent, wd, _ = _setup_agent(
+        agent, wd, bound_model = _setup_agent(
             tmp_path,
             monkeypatch,
             [
@@ -279,7 +279,7 @@ def test_mixed_batch_plan_and_denied_sensitive_tool_preserves_order(
                         {"name": "read_file", "args": {"file_path": "hello.py"}, "id": "c_read"},
                     ],
                 ),
-                AIMessage(content="Handled."),
+                AIMessage(content="Should not be invoked after denial."),
             ],
         )
         cfg: RunnableConfig = {"configurable": {"thread_id": "mixed-deny"}}
@@ -293,6 +293,9 @@ def test_mixed_batch_plan_and_denied_sensitive_tool_preserves_order(
         assert [m.tool_call_id for m in tool_msgs] == ["c_plan", "c_write", "c_read"]
         assert "The user said no" in str(tool_msgs[1].content)
         assert "Hello, World!" in str(tool_msgs[2].content)
+        assert bound_model.invoke.call_count == 1
+        assert "did not proceed with the action you declined" in str(res2["messages"][-1].content).lower()
+        assert res2.get("stop_after_denial") is False
     finally:
         os.chdir(orig_cwd)
 
@@ -734,7 +737,7 @@ def test_phase9d3_checkpoint_restoration_preserves_plan_and_recalculates_readine
         os.chdir(orig_cwd)
 
 
-def test_phase9d3_failure_and_denial_preserve_plan_block_retry_and_enforce_hitl(
+def test_phase9d3_failure_and_denial_stop_autonomous_sequence(
     tmp_path: Path, monkeypatch
 ) -> None:
     orig_cwd = Path.cwd()
@@ -767,12 +770,23 @@ def test_phase9d3_failure_and_denial_preserve_plan_block_retry_and_enforce_hitl(
                         {"name": "write_file", "args": {"file_path": "hello.py", "text": "changed"}, "id": "w_hitl"},
                     ],
                 )
-            # After denial + failure, try to repeat identical denied write_file -> must be blocked without HITL prompt
-            if isinstance(last, ToolMessage) and "The user said no" in str(last.content) and len(seen_sys_prompts) == 2:
+            if isinstance(last, ToolMessage) and len(seen_sys_prompts) == 2:
                 return AIMessage(
                     content="",
                     tool_calls=[
-                        {"name": "write_file", "args": {"file_path": "hello.py", "text": "changed"}, "id": "w_retry"},
+                        {
+                            "name": "write_file",
+                            "args": {
+                                "file_path": "another_file.py",
+                                "text": "must not execute",
+                            },
+                            "id": "w_different",
+                        },
+                        {
+                            "name": "run_pytest",
+                            "args": {},
+                            "id": "pytest_after_denial",
+                        },
                     ],
                 )
             return AIMessage(content="Stopped cleanly after denial and failure.")
@@ -792,11 +806,59 @@ def test_phase9d3_failure_and_denial_preserve_plan_block_retry_and_enforce_hitl(
         assert (workdir / "hello.py").read_text(encoding="utf-8") == orig_content
         # Plan step s1 remains in_progress (NOT silently marked completed)
         assert res["task_plan"]["steps"][0]["status"] == "in_progress"
-        # System prompt on post-failure/denial LLM call includes failure/denial context
-        assert any("1 tool failure(s), 1 approval denial(s)" in sp for sp in seen_sys_prompts)
-        # Retried identical denied write_file was blocked rather than executed
-        retry_msgs = [m for m in res["messages"] if isinstance(m, ToolMessage) and m.tool_call_id == "w_retry"]
-        assert retry_msgs and "already denied" in str(retry_msgs[0].content).lower()
+        # Failed read is still represented in the result
+        tool_msgs = {m.tool_call_id: m for m in res["messages"] if isinstance(m, ToolMessage)}
+        assert "r_miss" in tool_msgs and tool_msgs["r_miss"].status == "error"
+        # Autonomous sequence stopped: model invoked only once, follow-up mutations never proposed/executed
+        assert len(seen_sys_prompts) == 1
+        assert not (workdir / "another_file.py").exists()
+        assert res["failure_state"]["denied_signatures"]
+        assert "did not proceed with the action you declined" in str(res["messages"][-1].content).lower()
+    finally:
+        os.chdir(orig_cwd)
+
+
+def test_new_user_instruction_in_same_thread_proceeds_after_denial(
+    tmp_path: Path, monkeypatch
+) -> None:
+    orig_cwd = Path.cwd()
+    try:
+        agent, workdir, bound_model = _setup_agent(
+            tmp_path,
+            monkeypatch,
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"name": "write_file", "args": {"file_path": "declined.txt", "text": "no"}, "id": "w_no"},
+                    ],
+                ),
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"name": "read_file", "args": {"file_path": "hello.py"}, "id": "r_next"},
+                    ],
+                ),
+                AIMessage(content="Read hello.py as requested."),
+            ],
+        )
+        cfg = agent.build_run_config("same-thread-after-denial")
+
+        paused = agent.claude_code.invoke({"messages": [HumanMessage(content="Write declined.txt")]}, cfg)
+        assert "__interrupt__" in paused
+
+        denied_res = agent.claude_code.invoke(Command(resume=["no"]), cfg)
+        assert not (workdir / "declined.txt").exists()
+        assert denied_res.get("stop_after_denial") is False
+        assert bound_model.invoke.call_count == 1
+        assert "did not proceed with the action you declined" in str(denied_res["messages"][-1].content).lower()
+
+        next_res = agent.claude_code.invoke({"messages": [HumanMessage(content="Read hello.py instead")]}, cfg)
+        assert "__interrupt__" not in next_res
+        assert bound_model.invoke.call_count == 3
+        assert next_res["messages"][-1].content == "Read hello.py as requested."
+        tool_msgs = [m for m in next_res["messages"] if isinstance(m, ToolMessage) and m.tool_call_id == "r_next"]
+        assert tool_msgs and "Hello, World!" in str(tool_msgs[0].content)
     finally:
         os.chdir(orig_cwd)
 

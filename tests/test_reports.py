@@ -205,25 +205,30 @@ def test_cli_report_with_pytest_pass_fail_denial_rollback_and_no_llm_call(
             encoding="utf-8",
         )
 
-        # Turn 1: run_pytest (fails assertion), edit app.py, denied write_file, run_pytest (passes)
+        # Turn 1: run_pytest (fails), edit app.py, run_pytest (passes), denied write_file -> stops at approval_denied
         scripted[:] = [
             AIMessage(content="", tool_calls=[{"id": "p1", "name": "run_pytest", "args": {"paths": ["tests/test_app.py"]}}]),
             AIMessage(
                 content="",
                 tool_calls=[
                     {"id": "e1", "name": "edit_file", "args": {"file_path": "app.py", "old_text": "return 1", "new_text": "return 2"}},
-                    {"id": "w_deny", "name": "write_file", "args": {"file_path": "skip.txt", "text": "no"}},
                 ],
             ),
             AIMessage(content="", tool_calls=[{"id": "p2", "name": "run_pytest", "args": {"paths": ["tests/test_app.py"]}}]),
-            AIMessage(content="Fixed and verified."),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"id": "w_deny", "name": "write_file", "args": {"file_path": "skip.txt", "text": "no"}},
+                ],
+            ),
         ]
-        decisions = iter([["yes"], ["yes", "no"], ["yes"]])
+        decisions = iter([["yes"], ["yes"], ["yes"], ["no"]])
         monkeypatch.setattr(agent, "ask_permission", lambda _calls: next(decisions))
 
         cfg = agent.build_run_config("t-rep")
         res, _ = agent._run_agent_turn("fix and test", cfg, 0)
         assert res is not None
+        assert res["messages"][-1].content == "I did not proceed with the action you declined. What would you like me to do next?"
 
         rep_before_rb = agent.get_thread_report(cfg)
         assert "1 modified (app.py)" in rep_before_rb
