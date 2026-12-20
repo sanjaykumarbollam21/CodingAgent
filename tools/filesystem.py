@@ -155,6 +155,19 @@ def _is_reparse_link(path: Path) -> bool:
     return bool(is_junction()) if callable(is_junction) else False
 
 
+def _normalize_windows_extended_path(raw: str) -> str:
+    """Normalize supported Windows extended-length filesystem paths for containment checks."""
+    if raw.startswith("\\\\?\\"):
+        if len(raw) >= 7 and raw[4].isalpha() and raw[5] == ":" and raw[6] in ("\\", "/"):
+            return raw[4:]
+        if raw[:8].casefold() == "\\\\?\\unc\\":
+            rest = raw[8:]
+            parts = rest.split("\\")
+            if len(parts) >= 2 and parts[0] and parts[1]:
+                return f"\\\\{rest}"
+    return raw
+
+
 def _ensure_link_stays_inside_workdir(link_path: Path, resolved_workdir: Path, raw_path: str) -> None:
     """Verify a symlink/junction target does not point outside resolved_workdir."""
     target = link_path.resolve(strict=False)
@@ -163,7 +176,10 @@ def _ensure_link_stays_inside_workdir(link_path: Path, resolved_workdir: Path, r
             f"Error: {raw_path} resolves through a symlink or junction outside the workspace."
         )
     if link_path.is_symlink():
-        raw_target = Path(os.readlink(link_path))
+        raw_link = os.readlink(link_path)
+        if os.name == "nt":
+            raw_link = _normalize_windows_extended_path(raw_link)
+        raw_target = Path(raw_link)
         joined = raw_target if raw_target.is_absolute() else (link_path.parent / raw_target)
         if not joined.resolve(strict=False).is_relative_to(resolved_workdir):
             raise PathSecurityError(

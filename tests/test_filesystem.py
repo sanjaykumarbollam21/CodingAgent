@@ -282,11 +282,9 @@ def test_internal_symlink_allowed(tmp_path: Path, monkeypatch) -> None:
     real_file.write_text('print("internal")\n', encoding="utf-8")
     alias = workdir / "alias.py"
 
-    used_mock_fallback = False
     try:
         os.symlink(real_file, alias)
     except OSError:
-        used_mock_fallback = True
         alias.write_text('print("internal")\n', encoding="utf-8")
         orig_is_symlink = Path.is_symlink
         orig_resolve = Path.resolve
@@ -307,30 +305,6 @@ def test_internal_symlink_allowed(tmp_path: Path, monkeypatch) -> None:
             "readlink",
             lambda p, *a, **kw: str(real_file) if Path(p).name == "alias.py" else orig_readlink(p, *a, **kw),
         )
-
-    resolved_workdir = workdir.resolve(strict=False)
-    link_path = alias
-    first_target = link_path.resolve(strict=False)
-    first_is_relative = first_target.is_relative_to(resolved_workdir)
-    raw_readlink = os.readlink(link_path)
-    raw_target = Path(raw_readlink)
-    joined = raw_target if raw_target.is_absolute() else (link_path.parent / raw_target)
-    joined_resolved = joined.resolve(strict=False)
-    is_relative = joined_resolved.is_relative_to(resolved_workdir)
-    print(
-        "\n[diag test_internal_symlink_allowed]",
-        f"resolved_workdir={resolved_workdir!r}",
-        f"link_path={link_path!r}",
-        f"first_target={first_target!r}",
-        f"first_is_relative_to={first_is_relative}",
-        f"symlink_mode={'mocked_fallback' if used_mock_fallback else 'real_symlink'}",
-        f"readlink={raw_readlink!r}",
-        f"raw_target={raw_target!r}",
-        f"joined={joined!r}",
-        f"joined_resolved={joined_resolved!r}",
-        f"is_relative_to={is_relative}",
-        sep="\n  ",
-    )
 
     resolved = resolve_workspace_path(workdir, "alias.py")
     assert resolved == real_file
@@ -694,3 +668,131 @@ def test_dotenv_files_blocked_across_read_grep_glob_and_symlinks(
         assert classified is not None
         assert classified.category == "path_security"
         assert classified.is_recoverable is False
+
+
+def test_normalize_windows_extended_path_helper() -> None:
+    from tools.filesystem import _normalize_windows_extended_path
+
+    # Drive-absolute extended-length paths
+    assert _normalize_windows_extended_path(r"\\?\C:\Users\runneradmin\ws\hello.py") == r"C:\Users\runneradmin\ws\hello.py"
+    assert _normalize_windows_extended_path(r"\\?\C:\\") == r"C:\\"
+
+    # Extended-length UNC paths
+    assert _normalize_windows_extended_path(r"\\?\UNC\server\share\ws\hello.py") == r"\\server\share\ws\hello.py"
+    assert _normalize_windows_extended_path(r"\\?\unc\server\share\file.txt") == r"\\server\share\file.txt"
+
+    # Ordinary paths unchanged
+    for ordinary in (
+        r"C:\ws\hello.py",
+        "/tmp/ws/hello.py",
+        "relative/path.py",
+        r"\\server\share\ws\hello.py",
+    ):
+        assert _normalize_windows_extended_path(ordinary) == ordinary
+
+    # Drive-relative and unsupported device namespace paths unchanged
+    for unsupported in (
+        r"\\?\D:",
+        r"\\?\D:relative.py",
+        r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\ws\hello.py",
+        r"\\?\GlobalRoot\Device\HarddiskVolume1\hello.py",
+        r"\\.\C:\ws\hello.py",
+        r"\\?\PIPE\my_pipe",
+        r"\\?\UNC\server_without_share",
+    ):
+        assert _normalize_windows_extended_path(unsupported) == unsupported
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows-specific extended-length Path containment")
+def test_extended_length_symlink_targets_containment(tmp_path: Path, monkeypatch) -> None:
+    from tools.filesystem import _ensure_link_stays_inside_workdir
+
+    workdir = (tmp_path / "ws").resolve()
+    workdir.mkdir()
+    internal_file = workdir / "hello.py"
+    internal_file.write_text('print("ok")\n', encoding="utf-8")
+    outside_file = (tmp_path / "outside.py").resolve()
+    outside_file.write_text('print("secret")\n', encoding="utf-8")
+
+    link_path = workdir / "link.py"
+    link_path.write_text("placeholder\n", encoding="utf-8")
+
+    orig_is_symlink = Path.is_symlink
+    orig_resolve = Path.resolve
+    orig_readlink = os.readlink
+
+    monkeypatch.setattr(
+        Path,
+        "is_symlink",
+        lambda self: True if self.name == "link.py" else orig_is_symlink(self),
+    )
+
+    # 1. Internal drive-absolute extended-length target (\\?\C:\...): accepted
+    ext_internal = f"\\\\?\\{internal_file}"
+    monkeypatch.setattr(
+        Path,
+        "resolve",
+        lambda self, strict=False: internal_file if self.name == "link.py" else orig_resolve(self, strict=strict),
+    )
+    monkeypatch.setattr(
+        os,
+        "readlink",
+        lambda p, *a, **kw: ext_internal if Path(p).name == "link.py" else orig_readlink(p, *a, **kw),
+    )
+    assert resolve_workspace_path(workdir, "link.py") == internal_file
+
+    # 2. External drive-absolute extended-length target: rejected
+    ext_outside = f"\\\\?\\{outside_file}"
+    monkeypatch.setattr(
+        os,
+        "readlink",
+        lambda p, *a, **kw: ext_outside if Path(p).name == "link.py" else orig_readlink(p, *a, **kw),
+    )
+    with pytest.raises(PathSecurityError):
+        resolve_workspace_path(workdir, "link.py")
+
+    # 3. Internal extended-length UNC target (\\?\UNC\server\share\workspace\file.py): accepted
+    unc_workdir = Path(r"\\server\share\workspace")
+    unc_link = unc_workdir / "link.py"
+    unc_target = unc_workdir / "file.py"
+    monkeypatch.setattr(
+        Path,
+        "resolve",
+        lambda self, strict=False: (
+            unc_target
+            if self == unc_link
+            else (self if str(self).startswith(r"\\server\share\workspace") else orig_resolve(self, strict=strict))
+        ),
+    )
+    monkeypatch.setattr(
+        os,
+        "readlink",
+        lambda p, *a, **kw: r"\\?\UNC\server\share\workspace\file.py"
+        if Path(p) == unc_link
+        else orig_readlink(p, *a, **kw),
+    )
+    _ensure_link_stays_inside_workdir(unc_link, unc_workdir, "link.py")
+
+    # 4. External extended-length UNC target: rejected
+    monkeypatch.setattr(
+        os,
+        "readlink",
+        lambda p, *a, **kw: r"\\?\UNC\evil-server\share\secret.txt"
+        if Path(p) == unc_link
+        else orig_readlink(p, *a, **kw),
+    )
+    with pytest.raises(PathSecurityError):
+        _ensure_link_stays_inside_workdir(unc_link, unc_workdir, "link.py")
+
+    # 5. Unsupported device namespace and drive-relative targets: rejected
+    for unsupported_target in (
+        r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\ws\hello.py",
+        r"\\?\D:",
+    ):
+        monkeypatch.setattr(
+            os,
+            "readlink",
+            lambda p, *a, _tgt=unsupported_target, **kw: _tgt if Path(p).name == "link.py" else orig_readlink(p, *a, **kw),
+        )
+        with pytest.raises(PathSecurityError):
+            resolve_workspace_path(workdir, "link.py")
