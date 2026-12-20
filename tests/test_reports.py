@@ -260,7 +260,11 @@ def test_get_thread_report_reraises_persistence_error(
     try:
         agent, _workdir, _ = _setup_agent(tmp_path, monkeypatch, lambda *_a, **_kw: AIMessage(content="ok"))
         cfg = agent.build_run_config("t-rep-err")
-        monkeypatch.setattr(agent, "_load_turn_change_state", lambda _c: agent.TurnChangeState())
+        monkeypatch.setattr(
+            agent,
+            "_load_turn_change_state",
+            lambda _c, *, runtime_context=None: agent.TurnChangeState(),
+        )
         monkeypatch.setattr(agent, "get_thread_trace", lambda _c, **_kw: [])
 
         def _fail_get_state(*_a, **_kw):

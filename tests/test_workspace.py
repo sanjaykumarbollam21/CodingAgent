@@ -592,3 +592,691 @@ def test_workspace_scoped_saver_permission_and_trace_stores_partition_same_threa
     assert len(rt.get_events("same-thread", workspace_id=ws_b_id)) == 0
     rt.clear_thread("same-thread", workspace_id=ws_b_id)
     assert len(rt.get_events("same-thread", workspace_id=ws_a_id)) == 1
+
+
+def test_runtime_context_tracks_active_objects_and_workspace_switches(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from langchain_core.messages import AIMessage
+
+    repo_a = tmp_path / "ctx_repo_a"
+    repo_b = tmp_path / "ctx_repo_b"
+    repo_a.mkdir()
+    repo_b.mkdir()
+
+    agent, _ = _setup_workspace_agent(
+        tmp_path,
+        monkeypatch,
+        [AIMessage(content="ok")],
+    )
+
+    ctx_default = agent.CURRENT_RUNTIME_CONTEXT
+    assert ctx_default is not None
+    assert ctx_default.config is agent.CONFIG
+    assert ctx_default.workdir == agent.WORKDIR
+    assert ctx_default.workspace_id == agent.WORKSPACE_ID
+    assert ctx_default.model is agent.model
+    assert isinstance(ctx_default.tools, tuple)
+    assert ctx_default.tools == tuple(agent.TOOLS)
+    assert ctx_default.known_tool_names == agent.KNOWN_TOOL_NAMES
+    assert ctx_default.tool_node is agent.TOOL_NODE
+    assert ctx_default.claude_md == agent.CLAUDE_MD
+    assert ctx_default.memory_md == agent.MEMORY_MD
+    assert ctx_default.permission_store is agent.PERMISSION_STORE
+    assert ctx_default.runtime_trace_store is agent.RUNTIME_TRACE_STORE
+    assert ctx_default.checkpointer is agent.checkpointer
+    assert ctx_default.graph is agent.claude_code
+
+    agent.configure_workspace(repo_a)
+    ctx_a = agent.CURRENT_RUNTIME_CONTEXT
+    assert ctx_a is not None
+    assert ctx_a is not ctx_default
+    assert ctx_a.workdir == repo_a.resolve()
+    assert ctx_a.workspace_id == agent.WORKSPACE_ID
+    assert ctx_a.graph is agent.claude_code
+    assert ctx_a.checkpointer is agent.checkpointer
+    assert ctx_a.claude_md == repo_a.resolve() / "CLAUDE.md"
+    assert ctx_a.memory_md == repo_a.resolve() / "MEMORY.md"
+
+    agent.configure_workspace(repo_b)
+    ctx_b = agent.CURRENT_RUNTIME_CONTEXT
+    assert ctx_b is not None
+    assert ctx_b.workdir == repo_b.resolve()
+    assert ctx_b.workspace_id == agent.WORKSPACE_ID
+    assert ctx_b.workspace_id != ctx_a.workspace_id
+    assert ctx_b.graph is agent.claude_code
+    assert ctx_b.checkpointer is agent.checkpointer
+    assert ctx_b.tools == tuple(agent.TOOLS)
+
+
+def test_resolve_runtime_context_validation_states(tmp_path: Path, monkeypatch) -> None:
+    from langchain_core.messages import AIMessage
+
+    from agent.persistence import WorkspaceIsolationError
+
+    repo_a = tmp_path / "resolve_repo_a"
+    repo_b = tmp_path / "resolve_repo_b"
+    repo_a.mkdir()
+    repo_b.mkdir()
+
+    agent, _ = _setup_workspace_agent(
+        tmp_path,
+        monkeypatch,
+        [AIMessage(content="ok")],
+    )
+
+    agent.configure_workspace(repo_a)
+    ctx_a = agent.CURRENT_RUNTIME_CONTEXT
+    assert ctx_a is not None
+
+    # 1. Implicit resolution with initialized active runtime
+    assert agent._resolve_runtime_context() is ctx_a
+
+    # 2. Explicit resolution with current context
+    assert agent._resolve_runtime_context(ctx_a) is ctx_a
+
+    # 3 & 4. Uninitialized implicit and explicit resolution
+    monkeypatch.setattr(agent, "CURRENT_RUNTIME_CONTEXT", None)
+    with pytest.raises(RuntimeError, match="not initialized"):
+        agent._resolve_runtime_context()
+    with pytest.raises(WorkspaceIsolationError, match="no active runtime is initialized"):
+        agent._resolve_runtime_context(ctx_a)
+    monkeypatch.setattr(agent, "CURRENT_RUNTIME_CONTEXT", ctx_a)
+
+    # 5. Stale context after switching to a different workspace
+    agent.configure_workspace(repo_b)
+    ctx_b = agent.CURRENT_RUNTIME_CONTEXT
+    assert ctx_b is not None
+    with pytest.raises(WorkspaceIsolationError, match="Stale runtime context"):
+        agent._resolve_runtime_context(ctx_a)
+
+    # 6. Stale context after reconfiguring the same workspace
+    agent.configure_workspace(repo_b)
+    ctx_b_reconfigured = agent.CURRENT_RUNTIME_CONTEXT
+    assert ctx_b_reconfigured is not None
+    assert ctx_b_reconfigured is not ctx_b
+    with pytest.raises(WorkspaceIsolationError, match="Stale runtime context"):
+        agent._resolve_runtime_context(ctx_b)
+    assert agent._resolve_runtime_context(ctx_b_reconfigured) is ctx_b_reconfigured
+
+
+def test_readonly_thread_operations_consume_runtime_context_and_enforce_isolation(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    from agent.persistence import WorkspaceIsolationError
+
+    repo_a = tmp_path / "ro_repo_a"
+    repo_b = tmp_path / "ro_repo_b"
+    repo_a.mkdir()
+    repo_b.mkdir()
+
+    agent, _ = _setup_workspace_agent(
+        tmp_path,
+        monkeypatch,
+        [AIMessage(content="done")],
+    )
+
+    agent.configure_workspace(repo_a)
+    ctx_a = agent.CURRENT_RUNTIME_CONTEXT
+    assert ctx_a is not None
+    cfg_a = agent.build_run_config(thread_id="ro-ctx-thread")
+
+    res = agent.claude_code.invoke({"messages": [HumanMessage(content="hello")]}, cfg_a)
+    assert isinstance(res, dict)
+
+    # Implicit and explicit context on read-only operations
+    assert agent.get_thread_plan(cfg_a) is None
+    assert agent.get_thread_plan(cfg_a, runtime_context=ctx_a) is None
+    assert agent._load_turn_change_state(cfg_a).changes == ()
+    assert agent._load_turn_change_state(cfg_a, runtime_context=ctx_a).changes == ()
+    assert "No files were modified" in agent.get_thread_changes(cfg_a)
+    assert "No files were modified" in agent.get_thread_changes(cfg_a, runtime_context=ctx_a)
+    assert isinstance(agent.get_thread_trace(cfg_a), list)
+    assert isinstance(agent.get_thread_trace(cfg_a, runtime_context=ctx_a), list)
+    assert "No reportable execution activity" in agent.get_thread_report(cfg_a)
+    assert "No reportable execution activity" in agent.get_thread_report(
+        cfg_a, runtime_context=ctx_a
+    )
+
+    # Switch to repo_b: stale ctx_a and cross-workspace cfg_a must both fail closed
+    agent.configure_workspace(repo_b)
+    ctx_b = agent.CURRENT_RUNTIME_CONTEXT
+    assert ctx_b is not None
+    cfg_b = agent.build_run_config(thread_id="ro-ctx-thread-b")
+
+    for fn in (
+        agent.get_thread_plan,
+        agent._load_turn_change_state,
+        agent.get_thread_changes,
+        agent.get_thread_trace,
+        agent.get_thread_report,
+    ):
+        with pytest.raises(WorkspaceIsolationError):
+            fn(cfg_b, runtime_context=ctx_a)
+        with pytest.raises(WorkspaceIsolationError):
+            fn(cfg_a, runtime_context=ctx_b)
+        with pytest.raises(WorkspaceIsolationError):
+            fn(cfg_a)
+
+
+def test_second_slice_runtime_context_integration_and_isolation(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    from agent.persistence import WorkspaceIsolationError
+
+    repo_a = tmp_path / "slice2_repo_a"
+    repo_b = tmp_path / "slice2_repo_b"
+    repo_a.mkdir()
+    repo_b.mkdir()
+
+    agent, _ = _setup_workspace_agent(
+        tmp_path,
+        monkeypatch,
+        [AIMessage(content="ok a"), AIMessage(content="ok b")],
+    )
+
+    # build_run_config() backward compatibility before runtime initialization
+    monkeypatch.setattr(agent, "CURRENT_RUNTIME_CONTEXT", None)
+    monkeypatch.setattr(agent, "WORKSPACE_ID", "")
+    uninit_cfg = agent.build_run_config(thread_id="pre-init", recursion_limit=17)
+    assert uninit_cfg == {"configurable": {"thread_id": "pre-init"}, "recursion_limit": 17}
+
+    # Initialize repo_a
+    agent.configure_workspace(repo_a)
+    ctx_a = agent.CURRENT_RUNTIME_CONTEXT
+    assert ctx_a is not None
+
+    # Implicit and explicit build_run_config()
+    cfg_a_imp = agent.build_run_config(thread_id="s2-thread-a")
+    cfg_a_exp = agent.build_run_config(thread_id="s2-thread-a", runtime_context=ctx_a)
+    assert cfg_a_imp == cfg_a_exp
+    assert cfg_a_imp["configurable"]["workspace_id"] == ctx_a.workspace_id
+
+    # Seed thread state, permission store, and runtime trace in repo_a
+    res_a = agent.claude_code.invoke({"messages": [HumanMessage(content="hi a")]}, cfg_a_imp)
+    assert isinstance(res_a, dict)
+    ctx_a.permission_store.allow("s2-thread-a", ("read_file", "{}"), workspace_id=ctx_a.workspace_id)
+    ctx_a.runtime_trace_store.record(
+        "s2-thread-a",
+        turn_anchor="a1",
+        event_type="turn_runtime_error",
+        outcome="error",
+        summary="diag event a",
+        workspace_id=ctx_a.workspace_id,
+    )
+
+    # Implicit and explicit get_thread_diagnostics() & show_status()
+    diag_imp = agent.get_thread_diagnostics(cfg_a_imp)
+    diag_exp = agent.get_thread_diagnostics(cfg_a_imp, runtime_context=ctx_a)
+    assert diag_imp.thread.has_checkpoint is True
+    assert diag_exp.thread.has_checkpoint is True
+    assert diag_imp.thread.always_approval_count == 1
+    assert diag_exp.thread.always_approval_count == 1
+
+    agent.show_status(thread_id="s2-thread-a", tts_enabled=False, recursion_limit=25)
+    agent.show_status(
+        thread_id="s2-thread-a",
+        tts_enabled=True,
+        recursion_limit=25,
+        runtime_context=ctx_a,
+    )
+    status_out = capsys.readouterr().out
+    assert "Status" in status_out
+
+    # Uninitialized behavior for get_thread_diagnostics, show_status, clear_conversation, and explicit build_run_config
+    saved_ctx = agent.CURRENT_RUNTIME_CONTEXT
+    monkeypatch.setattr(agent, "CURRENT_RUNTIME_CONTEXT", None)
+    with pytest.raises(WorkspaceIsolationError):
+        agent.build_run_config(thread_id="s2-thread-a", runtime_context=ctx_a)
+    with pytest.raises(RuntimeError, match="not initialized"):
+        agent.get_thread_diagnostics(cfg_a_imp)
+    with pytest.raises(WorkspaceIsolationError):
+        agent.get_thread_diagnostics(cfg_a_imp, runtime_context=ctx_a)
+    with pytest.raises(RuntimeError, match="not initialized"):
+        agent.show_status(thread_id="s2-thread-a", tts_enabled=False, recursion_limit=25)
+    with pytest.raises(WorkspaceIsolationError):
+        agent.show_status(
+            thread_id="s2-thread-a",
+            tts_enabled=False,
+            recursion_limit=25,
+            runtime_context=ctx_a,
+        )
+    with pytest.raises(RuntimeError, match="not initialized"):
+        agent.clear_conversation("s2-thread-a")
+    with pytest.raises(WorkspaceIsolationError):
+        agent.clear_conversation("s2-thread-a", runtime_context=ctx_a)
+    monkeypatch.setattr(agent, "CURRENT_RUNTIME_CONTEXT", saved_ctx)
+
+    # Switch to repo_b: stale ctx_a and cross-workspace cfg_a_imp must fail closed
+    agent.configure_workspace(repo_b)
+    ctx_b = agent.CURRENT_RUNTIME_CONTEXT
+    assert ctx_b is not None
+    cfg_b = agent.build_run_config(thread_id="s2-thread-b")
+    res_b = agent.claude_code.invoke({"messages": [HumanMessage(content="hi b")]}, cfg_b)
+    assert isinstance(res_b, dict)
+
+    with pytest.raises(WorkspaceIsolationError):
+        agent.build_run_config(thread_id="s2-thread-b", runtime_context=ctx_a)
+    with pytest.raises(WorkspaceIsolationError):
+        agent.get_thread_diagnostics(cfg_b, runtime_context=ctx_a)
+    with pytest.raises(WorkspaceIsolationError):
+        agent.get_thread_diagnostics(cfg_a_imp, runtime_context=ctx_b)
+    with pytest.raises(WorkspaceIsolationError):
+        agent.get_thread_diagnostics(cfg_a_imp)
+    with pytest.raises(WorkspaceIsolationError):
+        agent.show_status(
+            thread_id="s2-thread-b",
+            tts_enabled=False,
+            recursion_limit=25,
+            runtime_context=ctx_a,
+        )
+
+    # clear_conversation() with stale ctx_a must fail before any cleanup in repo_b
+    ctx_b.permission_store.allow("s2-thread-b", ("read_file", "{}"), workspace_id=ctx_b.workspace_id)
+    with pytest.raises(WorkspaceIsolationError):
+        agent.clear_conversation("s2-thread-b", runtime_context=ctx_a)
+    assert agent.get_thread_diagnostics(cfg_b).thread.has_checkpoint is True
+    assert ctx_b.permission_store.allowed_for("s2-thread-b", workspace_id=ctx_b.workspace_id)
+
+    # Reconfiguring the same workspace repo_b invalidates ctx_b
+    agent.configure_workspace(repo_b)
+    ctx_b2 = agent.CURRENT_RUNTIME_CONTEXT
+    assert ctx_b2 is not None and ctx_b2 is not ctx_b
+    with pytest.raises(WorkspaceIsolationError):
+        agent.build_run_config(thread_id="s2-thread-b", runtime_context=ctx_b)
+    with pytest.raises(WorkspaceIsolationError):
+        agent.get_thread_diagnostics(cfg_b, runtime_context=ctx_b)
+    with pytest.raises(WorkspaceIsolationError):
+        agent.show_status(
+            thread_id="s2-thread-b",
+            tts_enabled=False,
+            recursion_limit=25,
+            runtime_context=ctx_b,
+        )
+    with pytest.raises(WorkspaceIsolationError):
+        agent.clear_conversation("s2-thread-b", runtime_context=ctx_b)
+
+    # clear_conversation() with valid explicit ctx_b2 cleans repo_b thread without touching repo_a
+    ctx_b2.runtime_trace_store.record(
+        "s2-thread-b",
+        turn_anchor="b1",
+        event_type="turn_runtime_error",
+        outcome="error",
+        summary="diag event b",
+        workspace_id=ctx_b2.workspace_id,
+    )
+    assert ctx_b2.runtime_trace_store.get_events("s2-thread-b", workspace_id=ctx_b2.workspace_id)
+    agent.clear_conversation("s2-thread-b", runtime_context=ctx_b2)
+    diag_b_after = agent.get_thread_diagnostics(cfg_b, runtime_context=ctx_b2)
+    assert diag_b_after.thread.has_checkpoint is False
+    assert diag_b_after.thread.always_approval_count == 0
+    assert not ctx_b2.permission_store.allowed_for("s2-thread-b", workspace_id=ctx_b2.workspace_id)
+    assert not ctx_b2.runtime_trace_store.get_events("s2-thread-b", workspace_id=ctx_b2.workspace_id)
+
+    # Switch back to repo_a and verify repo_a's checkpointed thread state was preserved
+    agent.configure_workspace(repo_a)
+    ctx_a2 = agent.CURRENT_RUNTIME_CONTEXT
+    assert ctx_a2 is not None
+    diag_a_after = agent.get_thread_diagnostics(cfg_a_imp, runtime_context=ctx_a2)
+    assert diag_a_after.thread.has_checkpoint is True
+    assert diag_a_after.thread.message_count == 2
+
+
+def test_turn_execution_and_recovery_consume_runtime_context(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import time
+
+    from langchain_core.messages import AIMessage
+
+    from agent.persistence import WorkspaceIsolationError
+
+    repo = tmp_path / "turn_ctx_repo"
+    repo.mkdir()
+    (repo / "sample.txt").write_text("hello", encoding="utf-8")
+
+    agent, fake_model = _setup_workspace_agent(
+        tmp_path,
+        monkeypatch,
+        [
+            AIMessage(content="first implicit"),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "call_w1",
+                        "name": "write_file",
+                        "args": {"file_path": "out.txt", "text": "ok"},
+                    }
+                ],
+            ),
+            AIMessage(content="resumed explicit"),
+        ],
+    )
+    agent.configure_workspace(repo)
+    ctx = agent.CURRENT_RUNTIME_CONTEXT
+    assert ctx is not None
+    cfg = agent.build_run_config(thread_id="turn-ctx-1")
+
+    # 1. Implicit normal turn
+    res1, shown1 = agent._run_agent_turn("hi implicit", cfg, 0)
+    assert res1 is not None
+    assert shown1 >= 2
+    assert agent._checkpoint_message_count(cfg, 99) == shown1
+    assert agent._checkpoint_turn_anchor(cfg, runtime_context=ctx) != "no-human"
+
+    # 2. Explicit turn with HITL interrupt + _resume_interrupts
+    monkeypatch.setattr(agent, "ask_permission", lambda _calls: ["yes"])
+    res2, shown2 = agent._run_agent_turn("write out.txt", cfg, shown1, runtime_context=ctx)
+    assert res2 is not None
+    assert shown2 > shown1
+    assert (repo / "out.txt").read_text(encoding="utf-8") == "ok"
+
+    # 3. Exception and KeyboardInterrupt trace recording scoped to ctx.workspace_id
+    orig_model_invoke = fake_model.invoke
+
+    def _raise_runtime(*_a, **_kw):
+        raise RuntimeError("boom")
+
+    def _raise_ki(*_a, **_kw):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(fake_model, "invoke", _raise_runtime)
+    res_err, shown_err = agent._run_agent_turn("trigger err", cfg, shown2, runtime_context=ctx)
+    assert res_err is None
+    assert shown_err == agent._checkpoint_message_count(cfg, shown2, runtime_context=ctx)
+
+    monkeypatch.setattr(fake_model, "invoke", _raise_ki)
+    res_ki, _ = agent._run_agent_turn("trigger ki", cfg, shown_err, runtime_context=ctx)
+    assert res_ki is None
+
+    agent._record_runtime_trace_exception(
+        ValueError("direct"),
+        cfg,
+        stage="invoke",
+        started_at=time.perf_counter(),
+        runtime_context=ctx,
+    )
+    rt_events = ctx.runtime_trace_store.get_events("turn-ctx-1", workspace_id=ctx.workspace_id)
+    assert len(rt_events) >= 3
+
+    # 4. Checkpoint fallback on ordinary read failure vs WorkspaceIsolationError propagation
+    orig_get_tuple = ctx.checkpointer.get_tuple
+    monkeypatch.setattr(
+        ctx.checkpointer,
+        "get_tuple",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("transient")),
+    )
+    assert agent._checkpoint_message_count(cfg, 77, runtime_context=ctx) == 77
+    assert agent._checkpoint_turn_anchor(cfg, runtime_context=ctx) == "no-human"
+
+    monkeypatch.setattr(
+        ctx.checkpointer,
+        "get_tuple",
+        lambda *_a, **_kw: (_ for _ in ()).throw(WorkspaceIsolationError("iso")),
+    )
+    with pytest.raises(WorkspaceIsolationError):
+        agent._checkpoint_message_count(cfg, 77, runtime_context=ctx)
+    with pytest.raises(WorkspaceIsolationError):
+        agent._checkpoint_turn_anchor(cfg, runtime_context=ctx)
+    monkeypatch.setattr(ctx.checkpointer, "get_tuple", orig_get_tuple)
+    monkeypatch.setattr(fake_model, "invoke", orig_model_invoke)
+
+    # 5. Startup recovery path with explicit runtime_context
+    cfg_rec = agent.build_run_config(thread_id="turn-ctx-rec", runtime_context=ctx)
+    fake_model.invoke.side_effect = [
+        AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "id": "call_rec",
+                    "name": "write_file",
+                    "args": {"file_path": "rec.txt", "text": "recovered"},
+                }
+            ],
+        ),
+        AIMessage(content="recovered done"),
+    ]
+    paused = ctx.graph.invoke(
+        {"messages": [{"role": "user", "content": "pause"}]},
+        cfg_rec,
+    )
+    assert "__interrupt__" in paused
+    monkeypatch.setattr(agent, "ask_permission", lambda _calls: ["yes"])
+    recovered_shown = agent._inspect_and_recover_session(
+        cfg_rec,
+        "turn-ctx-rec",
+        runtime_context=ctx,
+    )
+    assert recovered_shown >= 2
+    assert (repo / "rec.txt").read_text(encoding="utf-8") == "recovered"
+
+
+def test_turn_execution_and_recovery_reject_stale_uninitialized_and_cross_workspace(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import time
+
+    from langchain_core.messages import AIMessage
+
+    from agent.persistence import WorkspaceIsolationError
+
+    repo_a = tmp_path / "turn_iso_a"
+    repo_b = tmp_path / "turn_iso_b"
+    repo_a.mkdir()
+    repo_b.mkdir()
+
+    agent, _ = _setup_workspace_agent(
+        tmp_path,
+        monkeypatch,
+        [AIMessage(content="ok")],
+    )
+
+    agent.configure_workspace(repo_a)
+    ctx_a = agent.CURRENT_RUNTIME_CONTEXT
+    assert ctx_a is not None
+    cfg_a = agent.build_run_config(thread_id="iso-turn-a")
+
+    # Uninitialized runtime checks for all 6 functions
+    monkeypatch.setattr(agent, "CURRENT_RUNTIME_CONTEXT", None)
+    for fn, args in (
+        (agent._checkpoint_message_count, (cfg_a, 5)),
+        (agent._checkpoint_turn_anchor, (cfg_a,)),
+        (agent._inspect_and_recover_session, (cfg_a, "iso-turn-a")),
+        (agent._run_agent_turn, ("hi", cfg_a, 0)),
+        (agent._resume_interrupts, ({"messages": []}, cfg_a, 0)),
+    ):
+        with pytest.raises(RuntimeError, match="not initialized"):
+            fn(*args)
+        with pytest.raises(WorkspaceIsolationError):
+            fn(*args, runtime_context=ctx_a)
+
+    with pytest.raises(RuntimeError, match="not initialized"):
+        agent._record_runtime_trace_exception(
+            RuntimeError("x"),
+            cfg_a,
+            stage="invoke",
+            started_at=time.perf_counter(),
+        )
+    with pytest.raises(WorkspaceIsolationError):
+        agent._record_runtime_trace_exception(
+            RuntimeError("x"),
+            cfg_a,
+            stage="invoke",
+            started_at=time.perf_counter(),
+            runtime_context=ctx_a,
+        )
+    monkeypatch.setattr(agent, "CURRENT_RUNTIME_CONTEXT", ctx_a)
+
+    # Switch to repo_b: stale ctx_a must fail before any graph invocation or trace mutation
+    agent.configure_workspace(repo_b)
+    ctx_b = agent.CURRENT_RUNTIME_CONTEXT
+    assert ctx_b is not None
+    cfg_b = agent.build_run_config(thread_id="iso-turn-b")
+
+    called_graph = False
+
+    def _spy_fail(*_a, **_kw):
+        nonlocal called_graph
+        called_graph = True
+        raise AssertionError("stale context should fail before graph call")
+
+    monkeypatch.setattr(ctx_a.graph, "invoke", _spy_fail)
+    monkeypatch.setattr(ctx_a.graph, "get_state", _spy_fail)
+    monkeypatch.setattr(ctx_b.graph, "invoke", _spy_fail)
+    monkeypatch.setattr(ctx_b.graph, "get_state", _spy_fail)
+
+    with pytest.raises(WorkspaceIsolationError):
+        agent._run_agent_turn("hi", cfg_b, 0, runtime_context=ctx_a)
+    with pytest.raises(WorkspaceIsolationError):
+        agent._resume_interrupts({"__interrupt__": []}, cfg_b, 0, runtime_context=ctx_a)
+    with pytest.raises(WorkspaceIsolationError):
+        agent._inspect_and_recover_session(cfg_b, "iso-turn-b", runtime_context=ctx_a)
+    with pytest.raises(WorkspaceIsolationError):
+        agent._checkpoint_message_count(cfg_b, 0, runtime_context=ctx_a)
+    with pytest.raises(WorkspaceIsolationError):
+        agent._checkpoint_turn_anchor(cfg_b, runtime_context=ctx_a)
+    with pytest.raises(WorkspaceIsolationError):
+        agent._record_runtime_trace_exception(
+            RuntimeError("stale"),
+            cfg_b,
+            stage="invoke",
+            started_at=time.perf_counter(),
+            runtime_context=ctx_a,
+        )
+
+    # Cross-workspace RunnableConfig with active ctx_b must fail closed before graph call
+    with pytest.raises(WorkspaceIsolationError):
+        agent._run_agent_turn("hi", cfg_a, 0, runtime_context=ctx_b)
+    with pytest.raises(WorkspaceIsolationError):
+        agent._resume_interrupts({"__interrupt__": []}, cfg_a, 0, runtime_context=ctx_b)
+    with pytest.raises(WorkspaceIsolationError):
+        agent._inspect_and_recover_session(cfg_a, "iso-turn-a", runtime_context=ctx_b)
+
+    assert called_graph is False
+    assert ctx_a.runtime_trace_store.get_events("iso-turn-b", workspace_id=ctx_a.workspace_id) == ()
+    assert ctx_b.runtime_trace_store.get_events("iso-turn-b", workspace_id=ctx_b.workspace_id) == ()
+
+    # Same-workspace reconfiguration invalidates ctx_b
+    agent.configure_workspace(repo_b)
+    ctx_b2 = agent.CURRENT_RUNTIME_CONTEXT
+    assert ctx_b2 is not None and ctx_b2 is not ctx_b
+    with pytest.raises(WorkspaceIsolationError):
+        agent._run_agent_turn("hi", cfg_b, 0, runtime_context=ctx_b)
+    with pytest.raises(WorkspaceIsolationError):
+        agent._inspect_and_recover_session(cfg_b, "iso-turn-b", runtime_context=ctx_b)
+
+
+def test_rollback_file_runtime_context_and_isolation(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from langchain_core.messages import AIMessage
+
+    from agent.persistence import WorkspaceIsolationError
+
+    repo_a = tmp_path / "rb_repo_a"
+    repo_b = tmp_path / "rb_repo_b"
+    repo_a.mkdir()
+    repo_b.mkdir()
+    (repo_a / "a.py").write_text("x = 1\n", encoding="utf-8")
+    (repo_b / "b.py").write_text("y = 1\n", encoding="utf-8")
+
+    agent, _ = _setup_workspace_agent(
+        tmp_path,
+        monkeypatch,
+        [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "rb_c1",
+                        "name": "edit_file",
+                        "args": {"file_path": "a.py", "old_text": "x = 1", "new_text": "x = 2"},
+                    }
+                ],
+            ),
+            AIMessage(content="edited a.py"),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "rb_c2",
+                        "name": "edit_file",
+                        "args": {"file_path": "b.py", "old_text": "y = 1", "new_text": "y = 2"},
+                    }
+                ],
+            ),
+            AIMessage(content="edited b.py"),
+        ],
+    )
+
+    # Implicit listing and explicit rollback in repo_a
+    agent.configure_workspace(repo_a)
+    ctx_a = agent.CURRENT_RUNTIME_CONTEXT
+    assert ctx_a is not None
+    cfg_a = agent.build_run_config(thread_id="rb-ctx-a")
+    monkeypatch.setattr(agent, "ask_permission", lambda _calls: ["yes"])
+    res_a, _ = agent._run_agent_turn("edit a.py", cfg_a, 0)
+    assert res_a is not None
+    assert (repo_a / "a.py").read_text(encoding="utf-8") == "x = 2\n"
+
+    agent.rollback_file(cfg_a, "")
+    assert "a.py" in capsys.readouterr().out
+
+    monkeypatch.setattr(agent, "_confirm_yes_no", lambda *_a, **_kw: True)
+    agent.rollback_file(cfg_a, "a.py", runtime_context=ctx_a)
+    assert (repo_a / "a.py").read_text(encoding="utf-8") == "x = 1\n"
+    assert "[rolled_back] a.py" in agent.get_thread_changes(cfg_a, runtime_context=ctx_a)
+
+    # Edit b.py in repo_b
+    agent.configure_workspace(repo_b)
+    ctx_b = agent.CURRENT_RUNTIME_CONTEXT
+    assert ctx_b is not None
+    cfg_b = agent.build_run_config(thread_id="rb-ctx-b")
+    res_b, _ = agent._run_agent_turn("edit b.py", cfg_b, 0, runtime_context=ctx_b)
+    assert res_b is not None
+    assert (repo_b / "b.py").read_text(encoding="utf-8") == "y = 2\n"
+
+    # Rejected stale/cross-workspace calls must not prompt, mutate disk, or invoke graph
+    confirm_called = False
+    graph_called = False
+
+    def _fail_confirm(*_a, **_kw):
+        nonlocal confirm_called
+        confirm_called = True
+        return True
+
+    def _fail_graph(*_a, **_kw):
+        nonlocal graph_called
+        graph_called = True
+        raise AssertionError("rejected rollback_file should not touch graph")
+
+    monkeypatch.setattr(agent, "_confirm_yes_no", _fail_confirm)
+    monkeypatch.setattr(ctx_a.graph, "get_state", _fail_graph)
+    monkeypatch.setattr(ctx_a.graph, "update_state", _fail_graph)
+    monkeypatch.setattr(ctx_b.graph, "get_state", _fail_graph)
+    monkeypatch.setattr(ctx_b.graph, "update_state", _fail_graph)
+
+    with pytest.raises(WorkspaceIsolationError):
+        agent.rollback_file(cfg_b, "b.py", runtime_context=ctx_a)
+    with pytest.raises(WorkspaceIsolationError):
+        agent.rollback_file(cfg_a, "a.py", runtime_context=ctx_b)
+    with pytest.raises(WorkspaceIsolationError):
+        agent.rollback_file(cfg_a, "a.py")
+
+    # Same-workspace reconfiguration invalidates ctx_b
+    agent.configure_workspace(repo_b)
+    ctx_b2 = agent.CURRENT_RUNTIME_CONTEXT
+    assert ctx_b2 is not None and ctx_b2 is not ctx_b
+    with pytest.raises(WorkspaceIsolationError):
+        agent.rollback_file(cfg_b, "b.py", runtime_context=ctx_b)
+
+    assert confirm_called is False
+    assert graph_called is False
+    assert (repo_b / "b.py").read_text(encoding="utf-8") == "y = 2\n"
+    assert (repo_a / "a.py").read_text(encoding="utf-8") == "x = 1\n"

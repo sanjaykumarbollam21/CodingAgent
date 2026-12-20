@@ -4,7 +4,7 @@ import re
 import sys
 import time
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, NotRequired, cast
 
@@ -80,6 +80,7 @@ from agent.permissions import needs_asking as check_needs_asking
 from agent.persistence import (
     PersistenceError,
     WorkspaceIsolationError,
+    WorkspaceScopedSqliteSaver,
     create_sqlite_checkpointer,
     default_checkpoint_db_path,
 )
@@ -191,6 +192,7 @@ TOOL_NODE: ToolNode = cast(ToolNode, None)
 PERMISSION_STORE = ThreadPermissionStore()
 ALLOWED_THIS_SESSION = PERMISSION_STORE
 RUNTIME_TRACE_STORE = ThreadRuntimeTraceStore()
+CURRENT_RUNTIME_CONTEXT: "RuntimeContext | None" = None
 
 
 def needs_asking(
@@ -1623,6 +1625,66 @@ class WorkspaceScopedSaver(InMemorySaver):
         super().delete_thread(self._scope_tid(thread_id))
 
 
+@dataclass(frozen=True)
+class RuntimeContext:
+    """Immutable snapshot of the currently active workspace runtime components."""
+
+    config: AppConfig
+    workdir: Path
+    workspace_id: str
+    model: Any
+    tools: tuple[Any, ...]
+    known_tool_names: frozenset[str]
+    tool_node: ToolNode
+    claude_md: Path
+    memory_md: Path
+    permission_store: ThreadPermissionStore
+    runtime_trace_store: ThreadRuntimeTraceStore
+    checkpointer: WorkspaceScopedSqliteSaver
+    graph: "WorkspaceBoundGraph"
+
+
+def _resolve_runtime_context(
+    runtime_context: "RuntimeContext | None" = None,
+) -> "RuntimeContext":
+    """Resolve and validate the active RuntimeContext, failing closed on stale or uninitialized state."""
+    active = CURRENT_RUNTIME_CONTEXT
+    if runtime_context is None:
+        if active is None:
+            raise RuntimeError(
+                "Runtime context is not initialized. Call configure_workspace() first."
+            )
+        if (
+            not WORKSPACE_ID
+            or WORKDIR is None
+            or active.workspace_id != WORKSPACE_ID
+            or active.workdir != WORKDIR
+        ):
+            raise WorkspaceIsolationError(
+                f"Active runtime context for workspace '{active.workspace_id}' "
+                f"does not match active workspace '{WORKSPACE_ID}'."
+            )
+        return active
+
+    if not isinstance(runtime_context, RuntimeContext):
+        raise TypeError("runtime_context must be a RuntimeContext instance or None.")
+    if active is None or not WORKSPACE_ID or WORKDIR is None:
+        raise WorkspaceIsolationError(
+            f"Stale runtime context for workspace '{runtime_context.workspace_id}' "
+            "cannot be used when no active runtime is initialized."
+        )
+    if (
+        runtime_context is not active
+        or runtime_context.workspace_id != WORKSPACE_ID
+        or runtime_context.workdir != WORKDIR
+    ):
+        raise WorkspaceIsolationError(
+            f"Stale runtime context bound to workspace '{runtime_context.workspace_id}' "
+            f"cannot be used while active workspace is '{WORKSPACE_ID}'."
+        )
+    return runtime_context
+
+
 class WorkspaceBoundGraph:
     """Compiled graph wrapper that fails closed if invoked after workspace reconfiguration."""
 
@@ -1696,7 +1758,7 @@ def configure_runtime(
     global create_plan, update_plan_step, get_plan, clear_plan
     global shell, web_search, save_memory
     global TOOLS, KNOWN_TOOL_NAMES, TOOL_NODE
-    global CLAUDE_MD, MEMORY_MD, checkpointer, claude_code
+    global CLAUDE_MD, MEMORY_MD, checkpointer, claude_code, CURRENT_RUNTIME_CONTEXT
 
     CONFIG = cfg
     WORKDIR = cfg.workdir.resolve()
@@ -1803,6 +1865,21 @@ def configure_runtime(
         workspace_id=WORKSPACE_ID,
         workdir=WORKDIR,
         graph=compiled,
+    )
+    CURRENT_RUNTIME_CONTEXT = RuntimeContext(
+        config=CONFIG,
+        workdir=WORKDIR,
+        workspace_id=WORKSPACE_ID,
+        model=model,
+        tools=tuple(TOOLS),
+        known_tool_names=KNOWN_TOOL_NAMES,
+        tool_node=TOOL_NODE,
+        claude_md=CLAUDE_MD,
+        memory_md=MEMORY_MD,
+        permission_store=PERMISSION_STORE,
+        runtime_trace_store=RUNTIME_TRACE_STORE,
+        checkpointer=checkpointer,
+        graph=claude_code,
     )
     return WORKDIR
 
@@ -2013,12 +2090,18 @@ def select_language(arg: str = "") -> str | None:
 def build_run_config(
     thread_id: str = "1",
     recursion_limit: int = DEFAULT_RECURSION_LIMIT,
+    *,
+    runtime_context: RuntimeContext | None = None,
 ) -> RunnableConfig:
     """Build a validated LangGraph RunnableConfig bound to thread_id and active WORKSPACE_ID."""
     validated_tid = validate_thread_id(thread_id)
+    if runtime_context is not None or CURRENT_RUNTIME_CONTEXT is not None:
+        ws_id = _resolve_runtime_context(runtime_context).workspace_id
+    else:
+        ws_id = WORKSPACE_ID
     configurable: dict[str, Any] = {"thread_id": validated_tid}
-    if WORKSPACE_ID:
-        configurable["workspace_id"] = WORKSPACE_ID
+    if ws_id:
+        configurable["workspace_id"] = ws_id
     return {
         "configurable": configurable,
         "recursion_limit": recursion_limit,
@@ -2078,11 +2161,16 @@ def show_help() -> None:
     )
 
 
-def get_thread_plan(config: RunnableConfig) -> dict[str, Any] | None:
+def get_thread_plan(
+    config: RunnableConfig,
+    *,
+    runtime_context: RuntimeContext | None = None,
+) -> dict[str, Any] | None:
     """Read the active thread's task_plan from graph state/checkpointer without invoking the LLM."""
+    ctx = _resolve_runtime_context(runtime_context)
     _assert_active_workspace_config(config)
     try:
-        snapshot = claude_code.get_state(config)
+        snapshot = ctx.graph.get_state(config)
         if isinstance(snapshot.values, Mapping):
             plan = snapshot.values.get("task_plan")
             return dict(plan) if isinstance(plan, Mapping) else None
@@ -2091,7 +2179,7 @@ def get_thread_plan(config: RunnableConfig) -> dict[str, Any] | None:
     except (KeyError, ValueError, TypeError, AttributeError, RuntimeError):
         pass
     try:
-        tup = checkpointer.get_tuple(config)
+        tup = ctx.checkpointer.get_tuple(config)
         if tup and isinstance(tup.checkpoint, dict):
             plan = tup.checkpoint.get("channel_values", {}).get("task_plan")
             return dict(plan) if isinstance(plan, Mapping) else None
@@ -2112,13 +2200,18 @@ def show_plan(config: RunnableConfig) -> None:
     console.print(Panel(escape(format_task_plan(plan)), title="Task Plan"))
 
 
-def _load_turn_change_state(config: RunnableConfig) -> TurnChangeState:
+def _load_turn_change_state(
+    config: RunnableConfig,
+    *,
+    runtime_context: RuntimeContext | None = None,
+) -> TurnChangeState:
     """Load and turn-synchronize TurnChangeState from checkpoint without calling the LLM."""
+    ctx = _resolve_runtime_context(runtime_context)
     _assert_active_workspace_config(config)
     raw_changes: Any = None
     checkpoint_messages: list[BaseMessage] | None = None
     try:
-        snapshot = claude_code.get_state(config)
+        snapshot = ctx.graph.get_state(config)
         if isinstance(snapshot.values, Mapping):
             raw_changes = snapshot.values.get("change_state")
             msgs = snapshot.values.get("messages")
@@ -2130,7 +2223,7 @@ def _load_turn_change_state(config: RunnableConfig) -> TurnChangeState:
         pass
     if raw_changes is None or checkpoint_messages is None:
         try:
-            tup = checkpointer.get_tuple(config)
+            tup = ctx.checkpointer.get_tuple(config)
             if tup and isinstance(tup.checkpoint, dict):
                 ch = tup.checkpoint.get("channel_values", {})
                 if raw_changes is None:
@@ -2148,9 +2241,14 @@ def _load_turn_change_state(config: RunnableConfig) -> TurnChangeState:
     return sync_turn_change_state(raw_changes, [])
 
 
-def get_thread_changes(config: RunnableConfig) -> str:
+def get_thread_changes(
+    config: RunnableConfig,
+    *,
+    runtime_context: RuntimeContext | None = None,
+) -> str:
     """Read and format the active turn's tracked file changes without invoking the LLM."""
-    cs = _load_turn_change_state(config)
+    ctx = _resolve_runtime_context(runtime_context)
+    cs = _load_turn_change_state(config, runtime_context=ctx)
     return format_turn_changes(cs, redact_fn=_redact_secret_text)
 
 
@@ -2164,14 +2262,19 @@ def show_changes(config: RunnableConfig) -> None:
     console.print(Panel(escape(text), title="Turn File Changes"))
 
 
-def get_thread_report(config: RunnableConfig) -> str:
+def get_thread_report(
+    config: RunnableConfig,
+    *,
+    runtime_context: RuntimeContext | None = None,
+) -> str:
     """Build and format the current-turn execution report without invoking the LLM."""
+    ctx = _resolve_runtime_context(runtime_context)
     _assert_active_workspace_config(config)
-    cs = _load_turn_change_state(config)
-    trace_events = get_thread_trace(config, current_turn_only=True)
+    cs = _load_turn_change_state(config, runtime_context=ctx)
+    trace_events = get_thread_trace(config, current_turn_only=True, runtime_context=ctx)
     checkpoint_messages: list[BaseMessage] = []
     try:
-        snapshot = claude_code.get_state(config)
+        snapshot = ctx.graph.get_state(config)
         if isinstance(snapshot.values, Mapping):
             msgs = snapshot.values.get("messages")
             if isinstance(msgs, Sequence) and not isinstance(msgs, (str, bytes)):
@@ -2182,7 +2285,7 @@ def get_thread_report(config: RunnableConfig) -> str:
         pass
     if not checkpoint_messages:
         try:
-            tup = checkpointer.get_tuple(config)
+            tup = ctx.checkpointer.get_tuple(config)
             if tup and isinstance(tup.checkpoint, dict):
                 msgs = tup.checkpoint.get("channel_values", {}).get("messages")
                 if isinstance(msgs, Sequence) and not isinstance(msgs, (str, bytes)):
@@ -2211,10 +2314,17 @@ def show_report(config: RunnableConfig) -> None:
     console.print(Panel(escape(text), title="Execution Report"))
 
 
-def rollback_file(config: RunnableConfig, raw_path: str = "") -> None:
+def rollback_file(
+    config: RunnableConfig,
+    raw_path: str = "",
+    *,
+    runtime_context: RuntimeContext | None = None,
+) -> None:
     """List current-turn changes or preview, confirm, and safely roll back one file locally."""
+    ctx = _resolve_runtime_context(runtime_context)
+    _assert_active_workspace_config(config)
     try:
-        cs = _load_turn_change_state(config)
+        cs = _load_turn_change_state(config, runtime_context=ctx)
     except PersistenceError as exc:
         console.print(f"[red]{escape(format_runtime_error(exc))}[/]")
         return
@@ -2229,7 +2339,7 @@ def rollback_file(config: RunnableConfig, raw_path: str = "") -> None:
             )
         return
 
-    plan = prepare_rollback(WORKDIR, cs, cleaned, redact_fn=_redact_secret_text)
+    plan = prepare_rollback(ctx.workdir, cs, cleaned, redact_fn=_redact_secret_text)
     if not plan.allowed:
         console.print(Panel(escape(plan.reason), title="Rollback Refused"))
         return
@@ -2239,10 +2349,10 @@ def rollback_file(config: RunnableConfig, raw_path: str = "") -> None:
         console.print("[yellow]Rollback cancelled.[/]")
         return
 
-    ok, msg, updated_cs = execute_rollback(WORKDIR, cs, cleaned, redact_fn=_redact_secret_text)
+    ok, msg, updated_cs = execute_rollback(ctx.workdir, cs, cleaned, redact_fn=_redact_secret_text)
     if ok:
         try:
-            claude_code.update_state(config, {"change_state": updated_cs.to_dict()})
+            ctx.graph.update_state(config, {"change_state": updated_cs.to_dict()})
         except PersistenceError as exc:
             console.print(f"[green]{escape(msg)}[/]")
             console.print(
@@ -2260,11 +2370,13 @@ def show_status(
     thread_id: str,
     tts_enabled: bool,
     recursion_limit: int,
+    runtime_context: RuntimeContext | None = None,
 ) -> None:
     """Display current runtime status without exposing any API keys or secrets."""
+    ctx = _resolve_runtime_context(runtime_context)
     proc = build_process_diagnostics(
-        model_name=CONFIG.model_name,
-        workdir=WORKDIR,
+        model_name=ctx.config.model_name,
+        workdir=ctx.workdir,
         current_language=CURRENT_LANGUAGE,
         supported_languages=SUPPORTED_LANGUAGES,
         tts_enabled=tts_enabled,
@@ -2275,7 +2387,7 @@ def show_status(
     )
     console.print(
         Panel(
-            format_process_status(proc, workspace_path=WORKDIR, thread_id=thread_id),
+            format_process_status(proc, workspace_path=ctx.workdir, thread_id=thread_id),
             title="Status",
         )
     )
@@ -2286,12 +2398,14 @@ def get_thread_diagnostics(
     *,
     tts_enabled: bool = False,
     recursion_limit: int = DEFAULT_RECURSION_LIMIT,
+    runtime_context: RuntimeContext | None = None,
 ) -> AgentDiagnosticsReport:
     """Read-only aggregation of process, thread, and current-turn diagnostics without calling the LLM."""
+    ctx = _resolve_runtime_context(runtime_context)
     _assert_active_workspace_config(config)
     proc = build_process_diagnostics(
-        model_name=CONFIG.model_name,
-        workdir=WORKDIR,
+        model_name=ctx.config.model_name,
+        workdir=ctx.workdir,
         current_language=CURRENT_LANGUAGE,
         supported_languages=SUPPORTED_LANGUAGES,
         tts_enabled=tts_enabled,
@@ -2315,7 +2429,7 @@ def get_thread_diagnostics(
     raw_trace: Any = None
 
     try:
-        snapshot = claude_code.get_state(config)
+        snapshot = ctx.graph.get_state(config)
         if isinstance(snapshot.values, Mapping) and snapshot.values:
             has_checkpoint = True
             raw_messages = snapshot.values.get("messages")
@@ -2329,7 +2443,7 @@ def get_thread_diagnostics(
 
     if not has_checkpoint:
         try:
-            tup = checkpointer.get_tuple(config)
+            tup = ctx.checkpointer.get_tuple(config)
             if tup and isinstance(tup.checkpoint, dict):
                 ch = tup.checkpoint.get("channel_values")
                 if isinstance(ch, Mapping):
@@ -2343,8 +2457,8 @@ def get_thread_diagnostics(
         except (KeyError, ValueError, TypeError, AttributeError, RuntimeError):
             pass
 
-    always_count = len(PERMISSION_STORE.allowed_for(tid, workspace_id=WORKSPACE_ID or None))
-    rt_events = RUNTIME_TRACE_STORE.get_events(tid, workspace_id=WORKSPACE_ID or None)
+    always_count = len(ctx.permission_store.allowed_for(tid, workspace_id=ctx.workspace_id or None))
+    rt_events = ctx.runtime_trace_store.get_events(tid, workspace_id=ctx.workspace_id or None)
     return collect_agent_diagnostics(
         process=proc,
         has_checkpoint=has_checkpoint,
@@ -2393,8 +2507,10 @@ def get_thread_trace(
     config: RunnableConfig,
     *,
     current_turn_only: bool = False,
+    runtime_context: RuntimeContext | None = None,
 ) -> list[dict[str, Any]]:
     """Return combined committed graph trace events and thread-scoped runtime diagnostic events."""
+    ctx = _resolve_runtime_context(runtime_context)
     _assert_active_workspace_config(config)
     thread_id = get_thread_id(config)
     if thread_id is None:
@@ -2403,7 +2519,7 @@ def get_thread_trace(
     raw_trace: Any = None
     checkpoint_messages: list[BaseMessage] | None = None
     try:
-        snapshot = claude_code.get_state(config)
+        snapshot = ctx.graph.get_state(config)
         if isinstance(snapshot.values, Mapping):
             raw_trace = snapshot.values.get("trace_state")
             msgs = snapshot.values.get("messages")
@@ -2415,7 +2531,7 @@ def get_thread_trace(
         pass
     if raw_trace is None or checkpoint_messages is None:
         try:
-            tup = checkpointer.get_tuple(config)
+            tup = ctx.checkpointer.get_tuple(config)
             if tup and isinstance(tup.checkpoint, dict):
                 ch = tup.checkpoint.get("channel_values", {})
                 if raw_trace is None:
@@ -2445,10 +2561,10 @@ def get_thread_trace(
             )
         )
 
-    rt_events = RUNTIME_TRACE_STORE.get_events(
+    rt_events = ctx.runtime_trace_store.get_events(
         thread_id,
         turn_anchor=(latest_anchor if current_turn_only else None),
-        workspace_id=WORKSPACE_ID or None,
+        workspace_id=ctx.workspace_id or None,
     )
     events.extend(_coerce_trace_events(rt_events))
 
@@ -2487,45 +2603,65 @@ def show_trace(
     console.print(Panel(escape(formatted), title=title))
 
 
-def clear_conversation(thread_id: str) -> None:
+def clear_conversation(
+    thread_id: str,
+    *,
+    runtime_context: RuntimeContext | None = None,
+) -> None:
     """Clear only the active thread's checkpoint state, permissions, and runtime diagnostics."""
-    ws = WORKSPACE_ID or None
-    delete_fn = getattr(checkpointer, "delete_thread", None)
+    ctx = _resolve_runtime_context(runtime_context)
+    ws = ctx.workspace_id or None
+    delete_fn = getattr(ctx.checkpointer, "delete_thread", None)
     if callable(delete_fn):
         try:
             delete_fn(thread_id)
         except PersistenceError as exc:
             console.print(f"[red]{escape(format_runtime_error(exc))}[/]")
             return
-    PERMISSION_STORE.clear_thread(thread_id, workspace_id=ws)
-    RUNTIME_TRACE_STORE.clear_thread(thread_id, workspace_id=ws)
+    ctx.permission_store.clear_thread(thread_id, workspace_id=ws)
+    ctx.runtime_trace_store.clear_thread(thread_id, workspace_id=ws)
     console.print(
         f"[cyan]Cleared conversation for thread '{escape(thread_id)}'. "
         "Workspace files, CLAUDE.md, MEMORY.md, and other threads were preserved.[/]"
     )
 
 
-def _checkpoint_message_count(config: RunnableConfig, fallback: int) -> int:
+def _checkpoint_message_count(
+    config: RunnableConfig,
+    fallback: int,
+    *,
+    runtime_context: RuntimeContext | None = None,
+) -> int:
     """Return current checkpoint message count for thread recovery without dropping history."""
+    ctx = _resolve_runtime_context(runtime_context)
     try:
-        tup = checkpointer.get_tuple(config)
+        tup = ctx.checkpointer.get_tuple(config)
         if tup and isinstance(tup.checkpoint, dict):
             msgs = tup.checkpoint.get("channel_values", {}).get("messages")
             if isinstance(msgs, list):
                 return len(msgs)
+    except WorkspaceIsolationError:
+        raise
     except (KeyError, ValueError, TypeError, AttributeError, RuntimeError):
         pass
     return fallback
 
 
-def _checkpoint_turn_anchor(config: RunnableConfig) -> str:
+def _checkpoint_turn_anchor(
+    config: RunnableConfig,
+    *,
+    runtime_context: RuntimeContext | None = None,
+) -> str:
     """Best-effort current turn anchor from checkpointed messages without mutating state."""
+    ctx = _resolve_runtime_context(runtime_context)
     try:
-        tup = checkpointer.get_tuple(config)
+        tup = ctx.checkpointer.get_tuple(config)
         if tup and isinstance(tup.checkpoint, dict):
             msgs = tup.checkpoint.get("channel_values", {}).get("messages")
             if isinstance(msgs, list):
                 return compute_turn_anchor(msgs)
+    except WorkspaceIsolationError:
+        raise
     except (KeyError, ValueError, TypeError, AttributeError, RuntimeError):
         pass
     return "no-human"
@@ -2537,12 +2673,14 @@ def _record_runtime_trace_exception(
     *,
     stage: str,
     started_at: float,
+    runtime_context: RuntimeContext | None = None,
 ) -> None:
     """Record sanitized metadata for uncaught runtime/LLM errors into RUNTIME_TRACE_STORE."""
+    ctx = _resolve_runtime_context(runtime_context)
     ev_type, ev_outcome, ev_cat, ev_summary = classify_runtime_exception_safe(exc, stage=stage)
-    anchor = _checkpoint_turn_anchor(config)
+    anchor = _checkpoint_turn_anchor(config, runtime_context=ctx)
     duration_ms = max(0.0, (time.perf_counter() - started_at) * 1000.0)
-    RUNTIME_TRACE_STORE.record(
+    ctx.runtime_trace_store.record(
         get_thread_id(config),
         turn_anchor=anchor,
         event_type=ev_type,
@@ -2551,7 +2689,7 @@ def _record_runtime_trace_exception(
         error_category=ev_cat,
         recoverability="non_recoverable",
         summary=ev_summary,
-        workspace_id=WORKSPACE_ID or None,
+        workspace_id=ctx.workspace_id or None,
     )
 
 
@@ -2559,8 +2697,12 @@ def _resume_interrupts(
     result: dict[str, Any],
     config: RunnableConfig,
     shown: int,
+    *,
+    runtime_context: RuntimeContext | None = None,
 ) -> tuple[dict[str, Any] | None, int]:
     """Handle HITL permission interrupts cleanly until completion or cancellation."""
+    ctx = _resolve_runtime_context(runtime_context)
+    _assert_active_workspace_config(config)
     while "__interrupt__" in result:
         interrupts = result.get("__interrupt__") or []
         if not interrupts:
@@ -2570,43 +2712,63 @@ def _resume_interrupts(
         t_resume = time.perf_counter()
         try:
             with console.status("[cyan]Executing approved actions...[/]", spinner="dots"):
-                result = claude_code.invoke(Command(resume=answer), config)
+                result = ctx.graph.invoke(Command(resume=answer), config)
         except WorkspaceIsolationError:
             raise
         except KeyboardInterrupt as exc:
-            _record_runtime_trace_exception(exc, config, stage="resume", started_at=t_resume)
+            _record_runtime_trace_exception(
+                exc,
+                config,
+                stage="resume",
+                started_at=t_resume,
+                runtime_context=ctx,
+            )
             console.print("\n[yellow]Turn interrupted by user.[/]")
-            return None, _checkpoint_message_count(config, shown)
+            return None, _checkpoint_message_count(config, shown, runtime_context=ctx)
         except Exception as exc:  # noqa: BLE001 - CLI/LLM resume boundary: record sanitized error and return to prompt.
-            _record_runtime_trace_exception(exc, config, stage="resume", started_at=t_resume)
+            _record_runtime_trace_exception(
+                exc,
+                config,
+                stage="resume",
+                started_at=t_resume,
+                runtime_context=ctx,
+            )
             console.print(f"[red]Resume error:[/] {escape(format_runtime_error(exc))}")
-            return None, _checkpoint_message_count(config, shown)
+            return None, _checkpoint_message_count(config, shown, runtime_context=ctx)
 
         if not isinstance(result, dict) or not isinstance(result.get("messages"), list):
-            RUNTIME_TRACE_STORE.record(
+            anchor = _checkpoint_turn_anchor(config, runtime_context=ctx)
+            ctx.runtime_trace_store.record(
                 get_thread_id(config),
-                turn_anchor=_checkpoint_turn_anchor(config),
+                turn_anchor=anchor,
                 event_type="turn_runtime_error",
                 outcome="error",
-                idempotency_key=f"{_checkpoint_turn_anchor(config)}:rt:resume:invalid_response",
+                idempotency_key=f"{anchor}:rt:resume:invalid_response",
                 duration_ms=max(0.0, (time.perf_counter() - t_resume) * 1000.0),
                 error_category="internal_error",
                 recoverability="non_recoverable",
                 summary="Agent workflow returned an invalid response after HITL resume.",
-                workspace_id=WORKSPACE_ID or None,
+                workspace_id=ctx.workspace_id or None,
             )
             console.print("[red]Agent error:[/] Received an invalid response after resume.")
-            return None, _checkpoint_message_count(config, shown)
+            return None, _checkpoint_message_count(config, shown, runtime_context=ctx)
 
         shown = show_messages(result["messages"], shown)
 
     return result, shown
 
 
-def _inspect_and_recover_session(config: RunnableConfig, thread_id: str) -> int:
+def _inspect_and_recover_session(
+    config: RunnableConfig,
+    thread_id: str,
+    *,
+    runtime_context: RuntimeContext | None = None,
+) -> int:
     """Inspect persisted checkpoint state on startup and safely handle interrupted turns."""
+    ctx = _resolve_runtime_context(runtime_context)
+    _assert_active_workspace_config(config)
     try:
-        snapshot = claude_code.get_state(config)
+        snapshot = ctx.graph.get_state(config)
     except WorkspaceIsolationError:
         raise
     except PersistenceError as exc:
@@ -2658,18 +2820,18 @@ def _inspect_and_recover_session(config: RunnableConfig, thread_id: str) -> int:
         try:
             answer = ask_permission(pending_interrupts[0].value)
             with console.status("[cyan]Resuming approved actions...[/]", spinner="dots"):
-                res = claude_code.invoke(Command(resume=answer), config)
+                res = ctx.graph.invoke(Command(resume=answer), config)
         except WorkspaceIsolationError:
             raise
         except KeyboardInterrupt:
             console.print("\n[yellow]Session recovery interrupted by user.[/]")
-            return _checkpoint_message_count(config, shown)
+            return _checkpoint_message_count(config, shown, runtime_context=ctx)
         except Exception as exc:  # noqa: BLE001 - CLI recovery boundary: report resume failure without crashing startup.
             console.print(f"[red]Resume error:[/] {escape(format_runtime_error(exc))}")
-            return _checkpoint_message_count(config, shown)
+            return _checkpoint_message_count(config, shown, runtime_context=ctx)
         if isinstance(res, dict) and isinstance(res.get("messages"), list):
             shown = show_messages(res["messages"], shown)
-            _, shown = _resume_interrupts(res, config, shown)
+            _, shown = _resume_interrupts(res, config, shown, runtime_context=ctx)
         return shown
 
     next_nodes = tuple(getattr(snapshot, "next", ()) or ())
@@ -2691,18 +2853,18 @@ def _inspect_and_recover_session(config: RunnableConfig, thread_id: str) -> int:
         if _confirm_yes_no("Resume pending tool execution?"):
             try:
                 with console.status("[cyan]Resuming pending tool execution...[/]", spinner="dots"):
-                    res = claude_code.invoke(None, config)
+                    res = ctx.graph.invoke(None, config)
             except WorkspaceIsolationError:
                 raise
             except KeyboardInterrupt:
                 console.print("\n[yellow]Session recovery interrupted by user.[/]")
-                return _checkpoint_message_count(config, shown)
+                return _checkpoint_message_count(config, shown, runtime_context=ctx)
             except Exception as exc:  # noqa: BLE001 - CLI recovery boundary: report resume failure without crashing startup.
                 console.print(f"[red]Resume error:[/] {escape(format_runtime_error(exc))}")
-                return _checkpoint_message_count(config, shown)
+                return _checkpoint_message_count(config, shown, runtime_context=ctx)
             if isinstance(res, dict) and isinstance(res.get("messages"), list):
                 shown = show_messages(res["messages"], shown)
-                _, shown = _resume_interrupts(res, config, shown)
+                _, shown = _resume_interrupts(res, config, shown, runtime_context=ctx)
         else:
             console.print(
                 "[yellow]Pending tool execution was NOT resumed. "
@@ -2716,45 +2878,61 @@ def _run_agent_turn(
     prompt_text: str,
     config: RunnableConfig,
     shown: int,
+    *,
+    runtime_context: RuntimeContext | None = None,
 ) -> tuple[dict[str, Any] | None, int]:
     """Invoke the agent graph with loading feedback, HITL interrupts, and safe error recovery."""
+    ctx = _resolve_runtime_context(runtime_context)
     _assert_active_workspace_config(config)
     t_invoke = time.perf_counter()
     try:
         with console.status("[cyan]Thinking...[/]", spinner="dots"):
-            result = claude_code.invoke(
+            result = ctx.graph.invoke(
                 {"messages": [HumanMessage(content=prompt_text)]},
                 config,
             )
     except WorkspaceIsolationError:
         raise
     except KeyboardInterrupt as exc:
-        _record_runtime_trace_exception(exc, config, stage="invoke", started_at=t_invoke)
+        _record_runtime_trace_exception(
+            exc,
+            config,
+            stage="invoke",
+            started_at=t_invoke,
+            runtime_context=ctx,
+        )
         console.print("\n[yellow]Turn interrupted by user.[/]")
-        return None, _checkpoint_message_count(config, shown)
+        return None, _checkpoint_message_count(config, shown, runtime_context=ctx)
     except Exception as exc:  # noqa: BLE001 - CLI/LLM turn boundary: record sanitized error and keep CLI session alive.
-        _record_runtime_trace_exception(exc, config, stage="invoke", started_at=t_invoke)
+        _record_runtime_trace_exception(
+            exc,
+            config,
+            stage="invoke",
+            started_at=t_invoke,
+            runtime_context=ctx,
+        )
         console.print(f"[red]Agent error:[/] {escape(format_runtime_error(exc))}")
-        return None, _checkpoint_message_count(config, shown)
+        return None, _checkpoint_message_count(config, shown, runtime_context=ctx)
 
     if not isinstance(result, dict) or not isinstance(result.get("messages"), list):
-        RUNTIME_TRACE_STORE.record(
+        anchor = _checkpoint_turn_anchor(config, runtime_context=ctx)
+        ctx.runtime_trace_store.record(
             get_thread_id(config),
-            turn_anchor=_checkpoint_turn_anchor(config),
+            turn_anchor=anchor,
             event_type="turn_runtime_error",
             outcome="error",
-            idempotency_key=f"{_checkpoint_turn_anchor(config)}:rt:invoke:invalid_response",
+            idempotency_key=f"{anchor}:rt:invoke:invalid_response",
             duration_ms=max(0.0, (time.perf_counter() - t_invoke) * 1000.0),
             error_category="internal_error",
             recoverability="non_recoverable",
             summary="Agent workflow returned an unexpected non-dict or missing messages response.",
-            workspace_id=WORKSPACE_ID or None,
+            workspace_id=ctx.workspace_id or None,
         )
         console.print("[red]Agent error:[/] Received an invalid response from the agent workflow.")
-        return None, _checkpoint_message_count(config, shown)
+        return None, _checkpoint_message_count(config, shown, runtime_context=ctx)
 
     shown = show_messages(result["messages"], shown)
-    return _resume_interrupts(result, config, shown)
+    return _resume_interrupts(result, config, shown, runtime_context=ctx)
 
 
 def build_cli_parser() -> argparse.ArgumentParser:
