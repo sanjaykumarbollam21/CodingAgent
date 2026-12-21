@@ -6,7 +6,7 @@ import time
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, NotRequired, cast
+from typing import Any, Literal, NotRequired, cast
 
 import assemblyai as aai
 from langchain.chat_models import init_chat_model
@@ -42,6 +42,7 @@ from agent.approval_preview import (
 )
 from agent.changes import (
     UNTRACKED_SIDE_EFFECT_TOOLS,
+    RollbackPlan,
     TurnChangeState,
     execute_rollback,
     format_turn_changes,
@@ -2314,6 +2315,59 @@ def show_report(config: RunnableConfig) -> None:
     console.print(Panel(escape(text), title="Execution Report"))
 
 
+@dataclass(frozen=True)
+class RollbackExecutionResult:
+    """Structured outcome of a non-interactive file rollback operation."""
+
+    ok: bool
+    message: str
+    checkpoint_updated: bool = False
+    warning: str | None = None
+
+
+def preview_rollback_service(
+    config: RunnableConfig,
+    raw_path: str,
+    *,
+    runtime_context: RuntimeContext | None = None,
+) -> RollbackPlan:
+    """Validate and build a non-interactive rollback preview without mutating files."""
+    ctx = _resolve_runtime_context(runtime_context)
+    _assert_active_workspace_config(config)
+    cs = _load_turn_change_state(config, runtime_context=ctx)
+    return prepare_rollback(ctx.workdir, cs, raw_path.strip(), redact_fn=_redact_secret_text)
+
+
+def execute_rollback_service(
+    config: RunnableConfig,
+    raw_path: str,
+    *,
+    runtime_context: RuntimeContext | None = None,
+) -> RollbackExecutionResult:
+    """Execute a non-interactive file rollback and update checkpointed change_state."""
+    ctx = _resolve_runtime_context(runtime_context)
+    _assert_active_workspace_config(config)
+    cs = _load_turn_change_state(config, runtime_context=ctx)
+    ok, msg, updated_cs = execute_rollback(
+        ctx.workdir,
+        cs,
+        raw_path.strip(),
+        redact_fn=_redact_secret_text,
+    )
+    if not ok:
+        return RollbackExecutionResult(ok=False, message=msg, checkpoint_updated=False)
+    try:
+        ctx.graph.update_state(config, {"change_state": updated_cs.to_dict()})
+    except PersistenceError as exc:
+        return RollbackExecutionResult(
+            ok=True,
+            message=msg,
+            checkpoint_updated=False,
+            warning=format_runtime_error(exc),
+        )
+    return RollbackExecutionResult(ok=True, message=msg, checkpoint_updated=True)
+
+
 def rollback_file(
     config: RunnableConfig,
     raw_path: str = "",
@@ -2323,13 +2377,13 @@ def rollback_file(
     """List current-turn changes or preview, confirm, and safely roll back one file locally."""
     ctx = _resolve_runtime_context(runtime_context)
     _assert_active_workspace_config(config)
-    try:
-        cs = _load_turn_change_state(config, runtime_context=ctx)
-    except PersistenceError as exc:
-        console.print(f"[red]{escape(format_runtime_error(exc))}[/]")
-        return
     cleaned = raw_path.strip()
     if not cleaned:
+        try:
+            cs = _load_turn_change_state(config, runtime_context=ctx)
+        except PersistenceError as exc:
+            console.print(f"[red]{escape(format_runtime_error(exc))}[/]")
+            return
         console.print(
             Panel(escape(format_turn_changes(cs, redact_fn=_redact_secret_text)), title="Turn File Changes")
         )
@@ -2339,7 +2393,11 @@ def rollback_file(
             )
         return
 
-    plan = prepare_rollback(ctx.workdir, cs, cleaned, redact_fn=_redact_secret_text)
+    try:
+        plan = preview_rollback_service(config, cleaned, runtime_context=ctx)
+    except PersistenceError as exc:
+        console.print(f"[red]{escape(format_runtime_error(exc))}[/]")
+        return
     if not plan.allowed:
         console.print(Panel(escape(plan.reason), title="Rollback Refused"))
         return
@@ -2349,20 +2407,20 @@ def rollback_file(
         console.print("[yellow]Rollback cancelled.[/]")
         return
 
-    ok, msg, updated_cs = execute_rollback(ctx.workdir, cs, cleaned, redact_fn=_redact_secret_text)
-    if ok:
-        try:
-            ctx.graph.update_state(config, {"change_state": updated_cs.to_dict()})
-        except PersistenceError as exc:
-            console.print(f"[green]{escape(msg)}[/]")
+    try:
+        rb_res = execute_rollback_service(config, cleaned, runtime_context=ctx)
+    except PersistenceError as exc:
+        console.print(f"[red]{escape(format_runtime_error(exc))}[/]")
+        return
+    if rb_res.ok:
+        console.print(f"[green]{escape(rb_res.message)}[/]")
+        if not rb_res.checkpoint_updated and rb_res.warning:
             console.print(
                 f"[yellow]Warning:[/] File rollback succeeded on disk, but checkpoint state could not be updated "
-                f"({escape(format_runtime_error(exc))})."
+                f"({escape(rb_res.warning)})."
             )
-            return
-        console.print(f"[green]{escape(msg)}[/]")
     else:
-        console.print(f"[red]{escape(msg)}[/]")
+        console.print(f"[red]{escape(rb_res.message)}[/]")
 
 
 def show_status(
@@ -2693,6 +2751,293 @@ def _record_runtime_trace_exception(
     )
 
 
+@dataclass(frozen=True)
+class TurnResult:
+    """Structured non-interactive outcome of a turn invocation or resume."""
+
+    status: Literal["completed", "interrupted", "error"]
+    messages: tuple[BaseMessage, ...]
+    pending_approvals: tuple[dict[str, Any], ...]
+    message_count: int = 0
+    error: str | None = None
+    error_category: str | None = None
+
+
+def _extract_interrupt_approvals(raw_interrupts: Any) -> tuple[dict[str, Any], ...]:
+    """Normalize LangGraph interrupt payloads into plain approval dictionaries."""
+    if not isinstance(raw_interrupts, Sequence) or isinstance(raw_interrupts, (str, bytes)):
+        return ()
+    if not raw_interrupts:
+        return ()
+    first = raw_interrupts[0]
+    raw_val = getattr(first, "value", first)
+    if not isinstance(raw_val, Sequence) or isinstance(raw_val, (str, bytes)):
+        return ()
+    return tuple(dict(item) for item in raw_val if isinstance(item, Mapping))
+
+
+def _turn_result_from_graph_output(
+    result: Any,
+    config: RunnableConfig,
+    *,
+    stage: str,
+    started_at: float,
+    fallback_count: int,
+    ctx: RuntimeContext,
+) -> TurnResult:
+    """Convert raw graph invoke output into a structured TurnResult."""
+    if isinstance(result, Mapping) and "__interrupt__" in result:
+        approvals = _extract_interrupt_approvals(result.get("__interrupt__"))
+        if not approvals:
+            return TurnResult(
+                status="error",
+                messages=(),
+                pending_approvals=(),
+                message_count=fallback_count,
+                error="Empty permission interrupt payload.",
+                error_category="empty_interrupt",
+            )
+        raw_msgs = result.get("messages")
+        msgs = (
+            tuple(m for m in raw_msgs if isinstance(m, BaseMessage))
+            if isinstance(raw_msgs, Sequence) and not isinstance(raw_msgs, (str, bytes))
+            else ()
+        )
+        return TurnResult(
+            status="interrupted",
+            messages=msgs,
+            pending_approvals=approvals,
+            message_count=len(msgs) if msgs else fallback_count,
+        )
+
+    if not isinstance(result, dict) or not isinstance(result.get("messages"), list):
+        anchor = _checkpoint_turn_anchor(config, runtime_context=ctx)
+        summary = (
+            "Agent workflow returned an unexpected non-dict or missing messages response."
+            if stage == "invoke"
+            else "Agent workflow returned an invalid response after HITL resume."
+        )
+        ctx.runtime_trace_store.record(
+            get_thread_id(config),
+            turn_anchor=anchor,
+            event_type="turn_runtime_error",
+            outcome="error",
+            idempotency_key=f"{anchor}:rt:{stage}:invalid_response",
+            duration_ms=max(0.0, (time.perf_counter() - started_at) * 1000.0),
+            error_category="internal_error",
+            recoverability="non_recoverable",
+            summary=summary,
+            workspace_id=ctx.workspace_id or None,
+        )
+        err_msg = (
+            "Received an invalid response from the agent workflow."
+            if stage == "invoke"
+            else "Received an invalid response after resume."
+        )
+        return TurnResult(
+            status="error",
+            messages=(),
+            pending_approvals=(),
+            message_count=_checkpoint_message_count(config, fallback_count, runtime_context=ctx),
+            error=err_msg,
+            error_category="invalid_response",
+        )
+
+    msgs = tuple(m for m in result["messages"] if isinstance(m, BaseMessage))
+    return TurnResult(
+        status="completed",
+        messages=msgs,
+        pending_approvals=(),
+        message_count=len(msgs),
+    )
+
+
+def get_pending_approvals_service(
+    config: RunnableConfig,
+    *,
+    runtime_context: RuntimeContext | None = None,
+) -> tuple[dict[str, Any], ...]:
+    """Inspect persisted checkpoint state for pending HITL approvals without invoking the LLM."""
+    ctx = _resolve_runtime_context(runtime_context)
+    _assert_active_workspace_config(config)
+    snapshot = ctx.graph.get_state(config)
+    pending_interrupts = [
+        intr
+        for t in (getattr(snapshot, "tasks", ()) or ())
+        for intr in (getattr(t, "interrupts", ()) or ())
+    ]
+    return _extract_interrupt_approvals(pending_interrupts)
+
+
+def run_turn_service(
+    prompt_text: str,
+    config: RunnableConfig,
+    *,
+    runtime_context: RuntimeContext | None = None,
+    fallback_count: int = 0,
+) -> TurnResult:
+    """Invoke a single non-interactive agent turn and return a structured TurnResult."""
+    ctx = _resolve_runtime_context(runtime_context)
+    _assert_active_workspace_config(config)
+    t_invoke = time.perf_counter()
+    try:
+        result = ctx.graph.invoke(
+            {"messages": [HumanMessage(content=prompt_text)]},
+            config,
+        )
+    except WorkspaceIsolationError:
+        raise
+    except KeyboardInterrupt as exc:
+        _record_runtime_trace_exception(
+            exc,
+            config,
+            stage="invoke",
+            started_at=t_invoke,
+            runtime_context=ctx,
+        )
+        return TurnResult(
+            status="error",
+            messages=(),
+            pending_approvals=(),
+            message_count=_checkpoint_message_count(config, fallback_count, runtime_context=ctx),
+            error="Turn interrupted by user.",
+            error_category="user_interrupt",
+        )
+    except Exception as exc:  # noqa: BLE001 - service turn boundary: record sanitized error and return structured failure.
+        _record_runtime_trace_exception(
+            exc,
+            config,
+            stage="invoke",
+            started_at=t_invoke,
+            runtime_context=ctx,
+        )
+        return TurnResult(
+            status="error",
+            messages=(),
+            pending_approvals=(),
+            message_count=_checkpoint_message_count(config, fallback_count, runtime_context=ctx),
+            error=format_runtime_error(exc),
+            error_category=("persistence_error" if isinstance(exc, PersistenceError) else "runtime_error"),
+        )
+
+    return _turn_result_from_graph_output(
+        result,
+        config,
+        stage="invoke",
+        started_at=t_invoke,
+        fallback_count=fallback_count,
+        ctx=ctx,
+    )
+
+
+def resume_turn_service(
+    config: RunnableConfig,
+    *,
+    decisions: Any = None,
+    resume_interrupted_tools: bool = False,
+    runtime_context: RuntimeContext | None = None,
+    fallback_count: int = 0,
+    record_exception_trace: bool = True,
+) -> TurnResult:
+    """Resume an interrupted turn explicitly via approval decisions or interrupted-tool continuation."""
+    ctx = _resolve_runtime_context(runtime_context)
+    _assert_active_workspace_config(config)
+    if resume_interrupted_tools:
+        if decisions is not None:
+            raise ValueError(
+                "Cannot supply approval decisions when resuming interrupted tool execution."
+            )
+        graph_input: Any = None
+    else:
+        if decisions is None:
+            raise ValueError(
+                "Approval decisions are required unless resume_interrupted_tools=True."
+            )
+        graph_input = Command(resume=decisions)
+
+    t_resume = time.perf_counter()
+    try:
+        result = ctx.graph.invoke(graph_input, config)
+    except WorkspaceIsolationError:
+        raise
+    except KeyboardInterrupt as exc:
+        if record_exception_trace:
+            _record_runtime_trace_exception(
+                exc,
+                config,
+                stage="resume",
+                started_at=t_resume,
+                runtime_context=ctx,
+            )
+        return TurnResult(
+            status="error",
+            messages=(),
+            pending_approvals=(),
+            message_count=_checkpoint_message_count(config, fallback_count, runtime_context=ctx),
+            error="Turn interrupted by user.",
+            error_category="user_interrupt",
+        )
+    except Exception as exc:  # noqa: BLE001 - service resume boundary: record sanitized error and return structured failure.
+        if record_exception_trace:
+            _record_runtime_trace_exception(
+                exc,
+                config,
+                stage="resume",
+                started_at=t_resume,
+                runtime_context=ctx,
+            )
+        return TurnResult(
+            status="error",
+            messages=(),
+            pending_approvals=(),
+            message_count=_checkpoint_message_count(config, fallback_count, runtime_context=ctx),
+            error=format_runtime_error(exc),
+            error_category=("persistence_error" if isinstance(exc, PersistenceError) else "runtime_error"),
+        )
+
+    return _turn_result_from_graph_output(
+        result,
+        config,
+        stage="resume",
+        started_at=t_resume,
+        fallback_count=fallback_count,
+        ctx=ctx,
+    )
+
+
+def _continue_cli_interrupts(
+    turn_res: TurnResult,
+    config: RunnableConfig,
+    shown: int,
+    *,
+    ctx: RuntimeContext,
+) -> tuple[dict[str, Any] | None, int]:
+    """Drive interactive CLI approval prompts until TurnResult completes or errors."""
+    while turn_res.status == "interrupted":
+        answer = ask_permission([dict(item) for item in turn_res.pending_approvals])
+        with console.status("[cyan]Executing approved actions...[/]", spinner="dots"):
+            turn_res = resume_turn_service(
+                config,
+                decisions=answer,
+                runtime_context=ctx,
+                fallback_count=shown,
+            )
+        if turn_res.status == "error":
+            if turn_res.error_category == "user_interrupt":
+                console.print("\n[yellow]Turn interrupted by user.[/]")
+            elif turn_res.error_category == "invalid_response":
+                console.print(f"[red]Agent error:[/] {escape(turn_res.error or '')}")
+            else:
+                console.print(f"[red]Resume error:[/] {escape(turn_res.error or '')}")
+            return None, turn_res.message_count
+        shown = show_messages(list(turn_res.messages), shown)
+
+    if turn_res.status == "error":
+        console.print(f"[red]Agent error:[/] {escape(turn_res.error or '')}")
+        return None, turn_res.message_count
+    return {"messages": list(turn_res.messages)}, shown
+
+
 def _resume_interrupts(
     result: dict[str, Any],
     config: RunnableConfig,
@@ -2703,59 +3048,27 @@ def _resume_interrupts(
     """Handle HITL permission interrupts cleanly until completion or cancellation."""
     ctx = _resolve_runtime_context(runtime_context)
     _assert_active_workspace_config(config)
-    while "__interrupt__" in result:
-        interrupts = result.get("__interrupt__") or []
-        if not interrupts:
-            console.print("[red]Agent error:[/] Empty permission interrupt payload.")
-            return None, shown
-        answer = ask_permission(interrupts[0].value)
-        t_resume = time.perf_counter()
-        try:
-            with console.status("[cyan]Executing approved actions...[/]", spinner="dots"):
-                result = ctx.graph.invoke(Command(resume=answer), config)
-        except WorkspaceIsolationError:
-            raise
-        except KeyboardInterrupt as exc:
-            _record_runtime_trace_exception(
-                exc,
-                config,
-                stage="resume",
-                started_at=t_resume,
-                runtime_context=ctx,
-            )
-            console.print("\n[yellow]Turn interrupted by user.[/]")
-            return None, _checkpoint_message_count(config, shown, runtime_context=ctx)
-        except Exception as exc:  # noqa: BLE001 - CLI/LLM resume boundary: record sanitized error and return to prompt.
-            _record_runtime_trace_exception(
-                exc,
-                config,
-                stage="resume",
-                started_at=t_resume,
-                runtime_context=ctx,
-            )
-            console.print(f"[red]Resume error:[/] {escape(format_runtime_error(exc))}")
-            return None, _checkpoint_message_count(config, shown, runtime_context=ctx)
-
-        if not isinstance(result, dict) or not isinstance(result.get("messages"), list):
-            anchor = _checkpoint_turn_anchor(config, runtime_context=ctx)
-            ctx.runtime_trace_store.record(
-                get_thread_id(config),
-                turn_anchor=anchor,
-                event_type="turn_runtime_error",
-                outcome="error",
-                idempotency_key=f"{anchor}:rt:resume:invalid_response",
-                duration_ms=max(0.0, (time.perf_counter() - t_resume) * 1000.0),
-                error_category="internal_error",
-                recoverability="non_recoverable",
-                summary="Agent workflow returned an invalid response after HITL resume.",
-                workspace_id=ctx.workspace_id or None,
-            )
-            console.print("[red]Agent error:[/] Received an invalid response after resume.")
-            return None, _checkpoint_message_count(config, shown, runtime_context=ctx)
-
-        shown = show_messages(result["messages"], shown)
-
-    return result, shown
+    if "__interrupt__" not in result:
+        raw_msgs = result.get("messages")
+        msgs = list(raw_msgs) if isinstance(raw_msgs, list) else []
+        return {"messages": msgs}, shown
+    approvals = _extract_interrupt_approvals(result.get("__interrupt__"))
+    if not approvals:
+        console.print("[red]Agent error:[/] Empty permission interrupt payload.")
+        return None, shown
+    raw_msgs = result.get("messages")
+    msgs = (
+        tuple(m for m in raw_msgs if isinstance(m, BaseMessage))
+        if isinstance(raw_msgs, Sequence) and not isinstance(raw_msgs, (str, bytes))
+        else ()
+    )
+    initial_turn = TurnResult(
+        status="interrupted",
+        messages=msgs,
+        pending_approvals=approvals,
+        message_count=len(msgs) if msgs else shown,
+    )
+    return _continue_cli_interrupts(initial_turn, config, shown, ctx=ctx)
 
 
 def _inspect_and_recover_session(
@@ -2819,19 +3132,26 @@ def _inspect_and_recover_session(
         )
         try:
             answer = ask_permission(pending_interrupts[0].value)
-            with console.status("[cyan]Resuming approved actions...[/]", spinner="dots"):
-                res = ctx.graph.invoke(Command(resume=answer), config)
-        except WorkspaceIsolationError:
-            raise
         except KeyboardInterrupt:
             console.print("\n[yellow]Session recovery interrupted by user.[/]")
             return _checkpoint_message_count(config, shown, runtime_context=ctx)
-        except Exception as exc:  # noqa: BLE001 - CLI recovery boundary: report resume failure without crashing startup.
-            console.print(f"[red]Resume error:[/] {escape(format_runtime_error(exc))}")
-            return _checkpoint_message_count(config, shown, runtime_context=ctx)
-        if isinstance(res, dict) and isinstance(res.get("messages"), list):
-            shown = show_messages(res["messages"], shown)
-            _, shown = _resume_interrupts(res, config, shown, runtime_context=ctx)
+        with console.status("[cyan]Resuming approved actions...[/]", spinner="dots"):
+            turn_res = resume_turn_service(
+                config,
+                decisions=answer,
+                runtime_context=ctx,
+                fallback_count=shown,
+                record_exception_trace=False,
+            )
+        if turn_res.status == "error":
+            if turn_res.error_category == "user_interrupt":
+                console.print("\n[yellow]Session recovery interrupted by user.[/]")
+            else:
+                console.print(f"[red]Resume error:[/] {escape(turn_res.error or '')}")
+            return turn_res.message_count
+        shown = show_messages(list(turn_res.messages), shown)
+        if turn_res.status == "interrupted":
+            _, shown = _continue_cli_interrupts(turn_res, config, shown, ctx=ctx)
         return shown
 
     next_nodes = tuple(getattr(snapshot, "next", ()) or ())
@@ -2851,20 +3171,23 @@ def _inspect_and_recover_session(
             )
         )
         if _confirm_yes_no("Resume pending tool execution?"):
-            try:
-                with console.status("[cyan]Resuming pending tool execution...[/]", spinner="dots"):
-                    res = ctx.graph.invoke(None, config)
-            except WorkspaceIsolationError:
-                raise
-            except KeyboardInterrupt:
-                console.print("\n[yellow]Session recovery interrupted by user.[/]")
-                return _checkpoint_message_count(config, shown, runtime_context=ctx)
-            except Exception as exc:  # noqa: BLE001 - CLI recovery boundary: report resume failure without crashing startup.
-                console.print(f"[red]Resume error:[/] {escape(format_runtime_error(exc))}")
-                return _checkpoint_message_count(config, shown, runtime_context=ctx)
-            if isinstance(res, dict) and isinstance(res.get("messages"), list):
-                shown = show_messages(res["messages"], shown)
-                _, shown = _resume_interrupts(res, config, shown, runtime_context=ctx)
+            with console.status("[cyan]Resuming pending tool execution...[/]", spinner="dots"):
+                turn_res = resume_turn_service(
+                    config,
+                    resume_interrupted_tools=True,
+                    runtime_context=ctx,
+                    fallback_count=shown,
+                    record_exception_trace=False,
+                )
+            if turn_res.status == "error":
+                if turn_res.error_category == "user_interrupt":
+                    console.print("\n[yellow]Session recovery interrupted by user.[/]")
+                else:
+                    console.print(f"[red]Resume error:[/] {escape(turn_res.error or '')}")
+                return turn_res.message_count
+            shown = show_messages(list(turn_res.messages), shown)
+            if turn_res.status == "interrupted":
+                _, shown = _continue_cli_interrupts(turn_res, config, shown, ctx=ctx)
         else:
             console.print(
                 "[yellow]Pending tool execution was NOT resumed. "
@@ -2884,55 +3207,24 @@ def _run_agent_turn(
     """Invoke the agent graph with loading feedback, HITL interrupts, and safe error recovery."""
     ctx = _resolve_runtime_context(runtime_context)
     _assert_active_workspace_config(config)
-    t_invoke = time.perf_counter()
-    try:
-        with console.status("[cyan]Thinking...[/]", spinner="dots"):
-            result = ctx.graph.invoke(
-                {"messages": [HumanMessage(content=prompt_text)]},
-                config,
-            )
-    except WorkspaceIsolationError:
-        raise
-    except KeyboardInterrupt as exc:
-        _record_runtime_trace_exception(
-            exc,
+    with console.status("[cyan]Thinking...[/]", spinner="dots"):
+        turn_res = run_turn_service(
+            prompt_text,
             config,
-            stage="invoke",
-            started_at=t_invoke,
             runtime_context=ctx,
+            fallback_count=shown,
         )
-        console.print("\n[yellow]Turn interrupted by user.[/]")
-        return None, _checkpoint_message_count(config, shown, runtime_context=ctx)
-    except Exception as exc:  # noqa: BLE001 - CLI/LLM turn boundary: record sanitized error and keep CLI session alive.
-        _record_runtime_trace_exception(
-            exc,
-            config,
-            stage="invoke",
-            started_at=t_invoke,
-            runtime_context=ctx,
-        )
-        console.print(f"[red]Agent error:[/] {escape(format_runtime_error(exc))}")
-        return None, _checkpoint_message_count(config, shown, runtime_context=ctx)
+    if turn_res.status == "error":
+        if turn_res.error_category == "user_interrupt":
+            console.print("\n[yellow]Turn interrupted by user.[/]")
+        else:
+            console.print(f"[red]Agent error:[/] {escape(turn_res.error or '')}")
+        return None, turn_res.message_count
 
-    if not isinstance(result, dict) or not isinstance(result.get("messages"), list):
-        anchor = _checkpoint_turn_anchor(config, runtime_context=ctx)
-        ctx.runtime_trace_store.record(
-            get_thread_id(config),
-            turn_anchor=anchor,
-            event_type="turn_runtime_error",
-            outcome="error",
-            idempotency_key=f"{anchor}:rt:invoke:invalid_response",
-            duration_ms=max(0.0, (time.perf_counter() - t_invoke) * 1000.0),
-            error_category="internal_error",
-            recoverability="non_recoverable",
-            summary="Agent workflow returned an unexpected non-dict or missing messages response.",
-            workspace_id=ctx.workspace_id or None,
-        )
-        console.print("[red]Agent error:[/] Received an invalid response from the agent workflow.")
-        return None, _checkpoint_message_count(config, shown, runtime_context=ctx)
-
-    shown = show_messages(result["messages"], shown)
-    return _resume_interrupts(result, config, shown, runtime_context=ctx)
+    shown = show_messages(list(turn_res.messages), shown)
+    if turn_res.status == "interrupted":
+        return _continue_cli_interrupts(turn_res, config, shown, ctx=ctx)
+    return {"messages": list(turn_res.messages)}, shown
 
 
 def build_cli_parser() -> argparse.ArgumentParser:

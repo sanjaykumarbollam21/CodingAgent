@@ -1280,3 +1280,376 @@ def test_rollback_file_runtime_context_and_isolation(
     assert graph_called is False
     assert (repo_b / "b.py").read_text(encoding="utf-8") == "y = 2\n"
     assert (repo_a / "a.py").read_text(encoding="utf-8") == "x = 1\n"
+
+
+def test_non_interactive_turn_resume_pending_and_rollback_services(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from langchain_core.messages import AIMessage
+
+    repo = tmp_path / "svc_repo"
+    repo.mkdir()
+    (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "b.py").write_text("y = 1\n", encoding="utf-8")
+
+    agent, _ = _setup_workspace_agent(
+        tmp_path,
+        monkeypatch,
+        [
+            AIMessage(content="hello from service"),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "svc_c1",
+                        "name": "edit_file",
+                        "args": {"file_path": "a.py", "old_text": "x = 1", "new_text": "x = 2"},
+                    },
+                    {
+                        "id": "svc_c2",
+                        "name": "edit_file",
+                        "args": {"file_path": "b.py", "old_text": "y = 1", "new_text": "y = 2"},
+                    },
+                ],
+            ),
+            AIMessage(content="should not be called after partial denial"),
+        ],
+    )
+    agent.configure_workspace(repo)
+    ctx = agent.CURRENT_RUNTIME_CONTEXT
+    assert ctx is not None
+    cfg = agent.build_run_config(thread_id="svc-t1")
+
+    # Ensure non-interactive services never prompt on terminal input
+    monkeypatch.setattr(
+        agent.console,
+        "input",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("service should not read console.input")),
+    )
+
+    # 1. Normal completion
+    res1 = agent.run_turn_service("say hi", cfg, runtime_context=ctx)
+    assert res1.status == "completed"
+    assert res1.pending_approvals == ()
+    assert res1.message_count >= 2
+    assert res1.error is None
+
+    # 2. Interrupted turn + pending inspection
+    res2 = agent.run_turn_service("edit both files", cfg, runtime_context=ctx)
+    assert res2.status == "interrupted"
+    assert len(res2.pending_approvals) == 2
+    pending = agent.get_pending_approvals_service(cfg, runtime_context=ctx)
+    assert len(pending) == 2
+    assert {p.get("id") for p in pending} == {"svc_c1", "svc_c2"}
+
+    # Explicit resume intent validation
+    with pytest.raises(ValueError, match="Approval decisions are required"):
+        agent.resume_turn_service(cfg, runtime_context=ctx)
+    with pytest.raises(ValueError, match="Cannot supply approval decisions"):
+        agent.resume_turn_service(
+            cfg,
+            decisions={"svc_c1": "yes"},
+            resume_interrupted_tools=True,
+            runtime_context=ctx,
+        )
+
+    # 3. Mixed multi-call resume: approve svc_c1, deny svc_c2
+    res3 = agent.resume_turn_service(
+        cfg,
+        decisions={"svc_c1": "yes", "svc_c2": "no"},
+        runtime_context=ctx,
+    )
+    assert res3.status == "completed"
+    assert (repo / "a.py").read_text(encoding="utf-8") == "x = 2\n"
+    assert (repo / "b.py").read_text(encoding="utf-8") == "y = 1\n"
+    assert agent.get_pending_approvals_service(cfg, runtime_context=ctx) == ()
+
+    # 4. Rollback preview & execution (normal + PersistenceError warning)
+    plan = agent.preview_rollback_service(cfg, "a.py", runtime_context=ctx)
+    assert plan.allowed is True
+    assert plan.action == "restore"
+    assert (repo / "a.py").read_text(encoding="utf-8") == "x = 2\n"
+
+    rb_ok = agent.execute_rollback_service(cfg, "a.py", runtime_context=ctx)
+    assert rb_ok.ok is True
+    assert rb_ok.checkpoint_updated is True
+    assert (repo / "a.py").read_text(encoding="utf-8") == "x = 1\n"
+
+    # Re-edit and test PersistenceError warning in execute_rollback_service
+    (repo / "b.py").write_text("y = 1\n", encoding="utf-8")
+    fake_ai_2 = AIMessage(
+        content="",
+        tool_calls=[
+            {
+                "id": "svc_c3",
+                "name": "edit_file",
+                "args": {"file_path": "b.py", "old_text": "y = 1", "new_text": "y = 3"},
+            }
+        ],
+    )
+    agent, _ = _setup_workspace_agent(tmp_path, monkeypatch, [fake_ai_2, AIMessage(content="done")])
+    agent.configure_workspace(repo)
+    ctx2 = agent.CURRENT_RUNTIME_CONTEXT
+    assert ctx2 is not None
+    cfg2 = agent.build_run_config(thread_id="svc-t2")
+    int_res = agent.run_turn_service("edit b", cfg2, runtime_context=ctx2)
+    assert int_res.status == "interrupted"
+    done_res = agent.resume_turn_service(cfg2, decisions={"svc_c3": "yes"}, runtime_context=ctx2)
+    assert done_res.status == "completed"
+    assert (repo / "b.py").read_text(encoding="utf-8") == "y = 3\n"
+
+    monkeypatch.setattr(
+        ctx2.graph,
+        "update_state",
+        lambda *_a, **_kw: (_ for _ in ()).throw(agent.PersistenceError("ckpt fail")),
+    )
+    rb_warn = agent.execute_rollback_service(cfg2, "b.py", runtime_context=ctx2)
+    assert rb_warn.ok is True
+    assert rb_warn.checkpoint_updated is False
+    assert rb_warn.warning is not None and "ckpt fail" in rb_warn.warning
+    assert (repo / "b.py").read_text(encoding="utf-8") == "y = 1\n"
+
+
+def test_non_interactive_services_reject_stale_and_cross_workspace(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from langchain_core.messages import AIMessage
+
+    from agent.persistence import WorkspaceIsolationError
+
+    repo_a = tmp_path / "svc_iso_a"
+    repo_b = tmp_path / "svc_iso_b"
+    repo_a.mkdir()
+    repo_b.mkdir()
+
+    agent, _ = _setup_workspace_agent(tmp_path, monkeypatch, [AIMessage(content="ok")])
+    agent.configure_workspace(repo_a)
+    ctx_a = agent.CURRENT_RUNTIME_CONTEXT
+    assert ctx_a is not None
+    cfg_a = agent.build_run_config(thread_id="svc-iso-a")
+
+    agent.configure_workspace(repo_b)
+    ctx_b = agent.CURRENT_RUNTIME_CONTEXT
+    assert ctx_b is not None
+    cfg_b = agent.build_run_config(thread_id="svc-iso-b")
+
+    graph_touched = False
+
+    def _fail_graph(*_a, **_kw):
+        nonlocal graph_touched
+        graph_touched = True
+        raise AssertionError("stale/cross-workspace call should not touch graph")
+
+    for target_ctx in (ctx_a, ctx_b):
+        monkeypatch.setattr(target_ctx.graph, "invoke", _fail_graph)
+        monkeypatch.setattr(target_ctx.graph, "get_state", _fail_graph)
+        monkeypatch.setattr(target_ctx.graph, "update_state", _fail_graph)
+
+    for bad_cfg, bad_ctx in ((cfg_b, ctx_a), (cfg_a, ctx_b), (cfg_a, None)):
+        with pytest.raises(WorkspaceIsolationError):
+            agent.run_turn_service("hi", bad_cfg, runtime_context=bad_ctx)
+        with pytest.raises(WorkspaceIsolationError):
+            agent.resume_turn_service(bad_cfg, decisions={"c": "yes"}, runtime_context=bad_ctx)
+        with pytest.raises(WorkspaceIsolationError):
+            agent.get_pending_approvals_service(bad_cfg, runtime_context=bad_ctx)
+        with pytest.raises(WorkspaceIsolationError):
+            agent.preview_rollback_service(bad_cfg, "a.py", runtime_context=bad_ctx)
+        with pytest.raises(WorkspaceIsolationError):
+            agent.execute_rollback_service(bad_cfg, "a.py", runtime_context=bad_ctx)
+
+    assert graph_touched is False
+
+
+def test_non_interactive_services_error_interrupt_and_invalid_response_paths(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from langchain_core.messages import AIMessage
+
+    repo = tmp_path / "svc_err_repo"
+    repo.mkdir()
+    agent, _ = _setup_workspace_agent(tmp_path, monkeypatch, [AIMessage(content="ok")])
+    agent.configure_workspace(repo)
+    ctx = agent.CURRENT_RUNTIME_CONTEXT
+    assert ctx is not None
+
+    # 1. run_turn_service: ordinary RuntimeError, PersistenceError, and KeyboardInterrupt
+    cfg_run = agent.build_run_config(thread_id="svc-err-run")
+    monkeypatch.setattr(
+        ctx.graph,
+        "invoke",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    res_rt = agent.run_turn_service("hi", cfg_run, runtime_context=ctx, fallback_count=3)
+    assert res_rt.status == "error"
+    assert res_rt.error_category == "runtime_error"
+    assert res_rt.message_count == 3
+
+    monkeypatch.setattr(
+        ctx.graph,
+        "invoke",
+        lambda *_a, **_kw: (_ for _ in ()).throw(agent.PersistenceError("db fail")),
+    )
+    res_pe = agent.run_turn_service("hi", cfg_run, runtime_context=ctx, fallback_count=4)
+    assert res_pe.status == "error"
+    assert res_pe.error_category == "persistence_error"
+    assert res_pe.message_count == 4
+
+    monkeypatch.setattr(
+        ctx.graph,
+        "invoke",
+        lambda *_a, **_kw: (_ for _ in ()).throw(KeyboardInterrupt()),
+    )
+    res_ki = agent.run_turn_service("hi", cfg_run, runtime_context=ctx, fallback_count=5)
+    assert res_ki.status == "error"
+    assert res_ki.error_category == "user_interrupt"
+    assert res_ki.message_count == 5
+
+    run_events = ctx.runtime_trace_store.get_events("svc-err-run", workspace_id=ctx.workspace_id)
+    assert len(run_events) == 3
+
+    # 2. resume_turn_service: ordinary exception & KeyboardInterrupt + record_exception_trace toggle
+    cfg_res_no_trace = agent.build_run_config(thread_id="svc-err-res-notrace")
+    monkeypatch.setattr(
+        ctx.graph,
+        "invoke",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("resume boom")),
+    )
+    res_no_trace = agent.resume_turn_service(
+        cfg_res_no_trace,
+        decisions={"c1": "yes"},
+        runtime_context=ctx,
+        fallback_count=2,
+        record_exception_trace=False,
+    )
+    assert res_no_trace.status == "error"
+    assert res_no_trace.error_category == "runtime_error"
+    assert ctx.runtime_trace_store.get_events("svc-err-res-notrace", workspace_id=ctx.workspace_id) == ()
+
+    monkeypatch.setattr(
+        ctx.graph,
+        "invoke",
+        lambda *_a, **_kw: (_ for _ in ()).throw(KeyboardInterrupt()),
+    )
+    res_ki_no_trace = agent.resume_turn_service(
+        cfg_res_no_trace,
+        decisions={"c1": "yes"},
+        runtime_context=ctx,
+        record_exception_trace=False,
+    )
+    assert res_ki_no_trace.status == "error"
+    assert res_ki_no_trace.error_category == "user_interrupt"
+    assert ctx.runtime_trace_store.get_events("svc-err-res-notrace", workspace_id=ctx.workspace_id) == ()
+
+    cfg_res_trace = agent.build_run_config(thread_id="svc-err-res-trace")
+    res_with_trace = agent.resume_turn_service(
+        cfg_res_trace,
+        decisions={"c1": "yes"},
+        runtime_context=ctx,
+        record_exception_trace=True,
+    )
+    assert res_with_trace.status == "error"
+    assert res_with_trace.error_category == "user_interrupt"
+    assert len(ctx.runtime_trace_store.get_events("svc-err-res-trace", workspace_id=ctx.workspace_id)) == 1
+
+    # 3. Invalid graph responses (missing messages, unexpected type, empty/malformed interrupt)
+    cfg_inv = agent.build_run_config(thread_id="svc-err-invalid")
+    for bad_payload in ({"other": 1}, "not-a-dict"):
+        monkeypatch.setattr(ctx.graph, "invoke", lambda *_a, _p=bad_payload, **_kw: _p)
+        bad_res = agent.run_turn_service("hi", cfg_inv, runtime_context=ctx)
+        assert bad_res.status == "error"
+        assert bad_res.error_category == "invalid_response"
+
+    for bad_intr in ({"__interrupt__": []}, {"__interrupt__": ["malformed"]}):
+        monkeypatch.setattr(ctx.graph, "invoke", lambda *_a, _p=bad_intr, **_kw: _p)
+        intr_res = agent.resume_turn_service(cfg_inv, decisions={"c1": "yes"}, runtime_context=ctx)
+        assert intr_res.status == "error"
+        assert intr_res.error_category == "empty_interrupt"
+
+
+def test_startup_recovery_compatibility_for_pending_tools_and_errors(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    repo = tmp_path / "svc_rec_repo"
+    repo.mkdir()
+    agent, fake_model = _setup_workspace_agent(
+        tmp_path,
+        monkeypatch,
+        [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "rec_w1",
+                        "name": "write_file",
+                        "args": {"file_path": "rec_a.txt", "text": "alpha"},
+                    }
+                ],
+            ),
+            AIMessage(content="pending approval recovered"),
+        ],
+    )
+    agent.configure_workspace(repo)
+    ctx = agent.CURRENT_RUNTIME_CONTEXT
+    assert ctx is not None
+
+    # 1. Pending approval recovery
+    cfg_pend = agent.build_run_config(thread_id="rec-pend-1")
+    paused = agent.run_turn_service("create rec_a.txt", cfg_pend, runtime_context=ctx)
+    assert paused.status == "interrupted"
+    monkeypatch.setattr(agent, "ask_permission", lambda _calls: ["yes"])
+    shown_pend = agent._inspect_and_recover_session(cfg_pend, "rec-pend-1", runtime_context=ctx)
+    assert shown_pend >= 2
+    assert (repo / "rec_a.txt").read_text(encoding="utf-8") == "alpha"
+
+    # 2. Interrupted tool execution recovery ('tools' in snapshot.next)
+    cfg_tools = agent.build_run_config(thread_id="rec-tools-1")
+    ctx.graph.update_state(
+        cfg_tools,
+        {
+            "messages": [
+                HumanMessage(content="create rec_b.txt"),
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "rec_w2",
+                            "name": "write_file",
+                            "args": {"file_path": "rec_b.txt", "text": "beta"},
+                        }
+                    ],
+                ),
+            ]
+        },
+        as_node="human_review",
+    )
+    fake_model.invoke.side_effect = [AIMessage(content="tools recovered")]
+    monkeypatch.setattr(agent, "_confirm_yes_no", lambda *_a, **_kw: True)
+    shown_tools = agent._inspect_and_recover_session(cfg_tools, "rec-tools-1", runtime_context=ctx)
+    assert shown_tools >= 2
+    assert (repo / "rec_b.txt").read_text(encoding="utf-8") == "beta"
+
+    # 3. Recovery error handling (RuntimeError during interrupted-tool resume)
+    cfg_err = agent.build_run_config(thread_id="rec-err-1")
+    ctx.graph.update_state(
+        cfg_err,
+        {
+            "messages": [
+                HumanMessage(content="run tool"),
+                AIMessage(
+                    content="",
+                    tool_calls=[{"id": "rec_w3", "name": "terminal", "args": {"commands": "echo hi"}}],
+                ),
+            ]
+        },
+        as_node="human_review",
+    )
+    monkeypatch.setattr(
+        ctx.graph,
+        "invoke",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("resume failed")),
+    )
+    shown_err = agent._inspect_and_recover_session(cfg_err, "rec-err-1", runtime_context=ctx)
+    assert isinstance(shown_err, int)
+    assert "Resume error:" in capsys.readouterr().out
