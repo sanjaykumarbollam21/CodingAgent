@@ -303,3 +303,25 @@ def test_terminal_secret_redaction_and_default_no_redactor(tmp_path: Path) -> No
     )
     assert "TOPSECRET999" not in err_out
     assert "[REDACTED]" in err_out
+
+
+def test_phase15_2_terminal_rejects_newlines_and_unbalanced_quotes(tmp_path: Path) -> None:
+    ws = tmp_path / "term_integrity_ws"
+    ws.mkdir()
+
+    # Embedded LF and CR are rejected
+    for bad_cmd in ("echo hi\necho pwn", "echo hi\recho pwn", ["echo ok", "echo\nbad"]):
+        res = run_terminal_command(ws, bad_cmd)
+        assert "Status: error" in res
+        assert "newline or carriage-return" in res
+
+    # Unbalanced quotes rejected on Windows
+    if os.name == "nt":
+        unbal = run_terminal_command(ws, 'echo "unclosed && whoami')
+        assert "Status: error" in unbal
+        assert "unbalanced quotes" in unbal
+
+    # Balanced shell operators still work cleanly
+    ok = run_terminal_command(ws, "echo hello && echo world")
+    assert "Status: success" in ok
+    assert "hello" in ok and "world" in ok

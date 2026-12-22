@@ -25,8 +25,8 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, get_args
 
@@ -361,8 +361,10 @@ def _check_digest_payload(
     files_checked: int,
     files_skipped: int,
     partial_reason: str,
+    targets: tuple[str, ...] = (),
+    include_targets: bool = True,
 ) -> dict[str, Any]:
-    return {
+    payload: dict[str, Any] = {
         "kind": kind,
         "outcome": outcome,
         "command_label": command_label,
@@ -374,6 +376,9 @@ def _check_digest_payload(
         "files_skipped": files_skipped,
         "partial_reason": partial_reason,
     }
+    if include_targets:
+        payload["targets"] = list(targets)
+    return payload
 
 
 def _suite_digest_payload(
@@ -512,6 +517,7 @@ class VerificationCheckResult:
     files_skipped: int = 0
     partial_reason: str = ""
     digest: str = ""
+    targets: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.kind not in CHECK_KINDS:
@@ -603,6 +609,29 @@ class VerificationCheckResult:
                     f"Passed verification check cannot have incomplete partial_reason {norm_partial!r}."
                 )
 
+        if not isinstance(self.targets, (tuple, list)):
+            raise TypeError("targets must be a sequence of strings.")
+        norm_targets_list: list[str] = []
+        seen_targets: set[str] = set()
+        for item in self.targets:
+            if not isinstance(item, str):
+                raise TypeError("Each target must be a string.")
+            norm_target = (
+                _sanitize_text(
+                    item,
+                    max_chars=MAX_VERIFY_COMMAND_LABEL_CHARS,
+                    preserve_newlines=False,
+                )
+                .replace("\\", "/")
+                .strip()
+            )
+            while norm_target.startswith("./"):
+                norm_target = norm_target[2:]
+            if norm_target and norm_target not in seen_targets:
+                seen_targets.add(norm_target)
+                norm_targets_list.append(norm_target)
+        norm_targets = tuple(norm_targets_list)
+
         object.__setattr__(self, "command_label", norm_label)
         object.__setattr__(self, "duration_seconds", norm_duration)
         object.__setattr__(self, "diagnostics", capped_diags)
@@ -611,6 +640,7 @@ class VerificationCheckResult:
         object.__setattr__(self, "summary", norm_summary)
         object.__setattr__(self, "excerpt", norm_excerpt)
         object.__setattr__(self, "partial_reason", norm_partial)
+        object.__setattr__(self, "targets", norm_targets)
 
         expected_digest = _compute_digest(
             _check_digest_payload(
@@ -624,6 +654,7 @@ class VerificationCheckResult:
                 files_checked=self.files_checked,
                 files_skipped=self.files_skipped,
                 partial_reason=norm_partial,
+                targets=norm_targets,
             )
         )
         if self.digest:
@@ -653,6 +684,7 @@ class VerificationCheckResult:
             "files_skipped": self.files_skipped,
             "partial_reason": self.partial_reason,
             "digest": self.digest,
+            "targets": list(self.targets),
         }
 
     @classmethod
@@ -681,6 +713,49 @@ class VerificationCheckResult:
         if not isinstance(raw_digest, str):
             raise TypeError("digest must be a string.")
 
+        has_targets = "targets" in data
+        raw_targets = data.get("targets", ())
+        if not isinstance(raw_targets, (list, tuple)):
+            raise TypeError("targets must be a list or tuple.")
+
+        if not has_targets and raw_digest:
+            rebuilt = cls(
+                kind=_require_dict_field(data, "kind"),
+                outcome=_require_dict_field(data, "outcome"),
+                command_label=_require_dict_field(data, "command_label"),
+                exit_code=data.get("exit_code"),
+                duration_seconds=data.get("duration_seconds", 0.0),
+                diagnostics=diags,
+                diagnostics_truncated=raw_truncated,
+                total_diagnostics=raw_total,
+                summary=data.get("summary", ""),
+                excerpt=data.get("excerpt", ""),
+                files_checked=raw_checked,
+                files_skipped=raw_skipped,
+                partial_reason=data.get("partial_reason", ""),
+                digest="",
+                targets=(),
+            )
+            legacy_expected_digest = _compute_digest(
+                _check_digest_payload(
+                    kind=rebuilt.kind,
+                    outcome=rebuilt.outcome,
+                    command_label=rebuilt.command_label,
+                    exit_code=rebuilt.exit_code,
+                    diagnostics=rebuilt.diagnostics,
+                    diagnostics_truncated=rebuilt.diagnostics_truncated,
+                    total_diagnostics=rebuilt.total_diagnostics,
+                    files_checked=rebuilt.files_checked,
+                    files_skipped=rebuilt.files_skipped,
+                    partial_reason=rebuilt.partial_reason,
+                    include_targets=False,
+                )
+            )
+            norm_digest = _strip_control_chars(raw_digest, preserve_newlines=False).strip()
+            if norm_digest != legacy_expected_digest:
+                raise ValueError("Check digest does not match canonical payload.")
+            return rebuilt
+
         return cls(
             kind=_require_dict_field(data, "kind"),
             outcome=_require_dict_field(data, "outcome"),
@@ -696,6 +771,7 @@ class VerificationCheckResult:
             files_skipped=raw_skipped,
             partial_reason=data.get("partial_reason", ""),
             digest=raw_digest,
+            targets=tuple(raw_targets),
         )
 
 
@@ -2205,6 +2281,7 @@ def run_verify_syntax(
         files_checked=files_checked,
         files_skipped=files_skipped,
         partial_reason=partial_reason,
+        targets=tuple(ordered_rels),
     )
 
 
@@ -2232,6 +2309,7 @@ def format_verification_check(
     *,
     max_chars: int = MAX_VERIFY_OUTPUT_CHARS,
     redact_fn: Callable[[str], str] | None = None,
+    interpretation: VerificationInterpretation | None = None,
 ) -> str:
     """Render a VerificationCheckResult into bounded, secret-safe text."""
     scan_label = f"partial ({result.partial_reason})" if result.partial_reason else "complete"
@@ -2249,6 +2327,14 @@ def format_verification_check(
     ]
     if result.summary:
         lines.append(f"Summary: {result.summary}")
+    if interpretation is not None:
+        lines.append(
+            f"Interpretation: status={interpretation.status} | attribution={interpretation.attribution}"
+        )
+        if interpretation.failure_locations:
+            lines.append(
+                f"Locations: {', '.join(interpretation.failure_locations[:5])}"
+            )
 
     if result.diagnostics:
         lines.append("Diagnostics:")
@@ -2569,30 +2655,79 @@ def _is_trusted_binary_path(candidate: Path) -> bool:
     return os.access(candidate, os.X_OK)
 
 
+def resolve_workspace_python_executable(
+    workdir: Path,
+    *,
+    fallback_executable: str | Path | None = None,
+    platform_name: str | None = None,
+) -> str:
+    """Resolve a workspace-local .venv Python interpreter if safely confined within workdir.
+
+    Falls back to ``fallback_executable`` (defaulting to ``sys.executable``) whenever the
+    workspace interpreter is missing, inaccessible, or escapes ``workdir`` via symlinks
+    or Windows junctions.
+    """
+    fallback = str(fallback_executable) if fallback_executable is not None else sys.executable
+    try:
+        resolved_workdir = workdir.resolve(strict=True)
+    except (OSError, ValueError):
+        return fallback
+
+    target_os = platform_name if platform_name is not None else os.name
+    rel_candidate = ".venv/Scripts/python.exe" if target_os == "nt" else ".venv/bin/python"
+
+    try:
+        candidate = resolve_workspace_path(resolved_workdir, rel_candidate)
+        if not candidate.exists() or not candidate.is_file():
+            return fallback
+        final_resolved = candidate.resolve(strict=True)
+        if not final_resolved.is_relative_to(resolved_workdir) or not final_resolved.is_file():
+            return fallback
+        return str(final_resolved)
+    except (PathSecurityError, OSError, ValueError):
+        return fallback
+
+
+def _is_path_inside_dir(candidate: Path, root_dir: Path | None) -> bool:
+    if root_dir is None:
+        return False
+    try:
+        return candidate.resolve(strict=False).is_relative_to(root_dir.resolve(strict=False))
+    except (OSError, ValueError):
+        return True
+
+
 def _resolve_analyzer_command(
     tool_name: Literal["pyright", "ruff"],
     *,
     python_executable: str | Path | None = None,
     executable_override: str | Path | None = None,
+    reject_inside_dir: Path | None = None,
 ) -> list[str] | None:
     """Resolve a trusted local analyzer via active Python module or .exe binary (no .cmd/.bat/npx)."""
     if executable_override is not None:
         cand = Path(executable_override)
+        if _is_path_inside_dir(cand, reject_inside_dir):
+            return None
         return [str(cand)] if _is_trusted_binary_path(cand) else None
 
     py_exe = str(python_executable) if python_executable is not None else sys.executable
-    if python_executable is None and importlib.util.find_spec(tool_name) is not None:
+    if (
+        python_executable is None
+        and importlib.util.find_spec(tool_name) is not None
+        and not _is_path_inside_dir(Path(py_exe), reject_inside_dir)
+    ):
         return [py_exe, "-I", "-m", tool_name]
 
     bin_name = f"{tool_name}.exe" if os.name == "nt" else tool_name
     venv_bin = Path(py_exe).resolve().parent / bin_name
-    if _is_trusted_binary_path(venv_bin):
+    if _is_trusted_binary_path(venv_bin) and not _is_path_inside_dir(venv_bin, reject_inside_dir):
         return [str(venv_bin)]
 
     found = shutil.which(tool_name)
     if found:
         found_path = Path(found)
-        if _is_trusted_binary_path(found_path):
+        if _is_trusted_binary_path(found_path) and not _is_path_inside_dir(found_path, reject_inside_dir):
             return [str(found_path)]
 
     return None
@@ -2688,7 +2823,11 @@ def run_pytest_verification(
         max_timeout=max_timeout,
     )
 
-    py_exe = str(python_executable) if python_executable is not None else sys.executable
+    py_exe = (
+        str(python_executable)
+        if python_executable is not None
+        else resolve_workspace_python_executable(resolved_workdir)
+    )
     config_args = _resolve_pytest_config_args(resolved_workdir)
 
     argv: list[str] = [
@@ -2742,6 +2881,7 @@ def run_pytest_verification(
             diagnostics=(diag,),
             total_diagnostics=1,
             summary="Python interpreter unavailable for pytest.",
+            targets=tuple(targets),
         )
     except OSError as exc:
         duration = max(0.0, time.monotonic() - started)
@@ -2760,18 +2900,23 @@ def run_pytest_verification(
             diagnostics=(diag,),
             total_diagnostics=1,
             summary="Failed to launch pytest.",
+            targets=tuple(targets),
         )
 
-    return diagnose_verification_output(
-        "pytest",
-        stdout=stdout_text,
-        stderr=stderr_text,
-        exit_code=exit_code,
-        duration_seconds=duration,
-        command_label=label,
-        workdir=resolved_workdir,
-        redact_fn=redact_fn,
-        timed_out=timed_out,
+    return replace(
+        diagnose_verification_output(
+            "pytest",
+            stdout=stdout_text,
+            stderr=stderr_text,
+            exit_code=exit_code,
+            duration_seconds=duration,
+            command_label=label,
+            workdir=resolved_workdir,
+            redact_fn=redact_fn,
+            timed_out=timed_out,
+        ),
+        targets=tuple(targets),
+        digest="",
     )
 
 
@@ -2797,10 +2942,12 @@ def run_pyright_verification(
         max_timeout=max_timeout,
     )
     label = f"pyright ({len(targets)} target(s))" if targets else "pyright --outputjson"
+    py_exe = str(python_executable) if python_executable is not None else sys.executable
     base_cmd = _resolve_analyzer_command(
         "pyright",
         python_executable=python_executable,
         executable_override=executable_override,
+        reject_inside_dir=resolved_workdir,
     )
     if base_cmd is None:
         diag = _make_diagnostic(
@@ -2818,9 +2965,9 @@ def run_pyright_verification(
             diagnostics=(diag,),
             total_diagnostics=1,
             summary="Pyright executable/module not found.",
+            targets=tuple(targets),
         )
 
-    py_exe = str(python_executable) if python_executable is not None else sys.executable
     argv = [
         *base_cmd,
         "--outputjson",
@@ -2854,6 +3001,7 @@ def run_pyright_verification(
             diagnostics=(diag,),
             total_diagnostics=1,
             summary="Pyright binary unavailable.",
+            targets=tuple(targets),
         )
     except OSError as exc:
         duration = max(0.0, time.monotonic() - started)
@@ -2872,18 +3020,23 @@ def run_pyright_verification(
             diagnostics=(diag,),
             total_diagnostics=1,
             summary="Failed to launch Pyright.",
+            targets=tuple(targets),
         )
 
-    return diagnose_verification_output(
-        "pyright",
-        stdout=stdout_text,
-        stderr=stderr_text,
-        exit_code=exit_code,
-        duration_seconds=duration,
-        command_label=label,
-        workdir=resolved_workdir,
-        redact_fn=redact_fn,
-        timed_out=timed_out,
+    return replace(
+        diagnose_verification_output(
+            "pyright",
+            stdout=stdout_text,
+            stderr=stderr_text,
+            exit_code=exit_code,
+            duration_seconds=duration,
+            command_label=label,
+            workdir=resolved_workdir,
+            redact_fn=redact_fn,
+            timed_out=timed_out,
+        ),
+        targets=tuple(targets),
+        digest="",
     )
 
 
@@ -2915,6 +3068,7 @@ def run_ruff_verification(
         "ruff",
         python_executable=python_executable,
         executable_override=executable_override,
+        reject_inside_dir=resolved_workdir,
     )
     if base_cmd is None:
         diag = _make_diagnostic(
@@ -2932,6 +3086,7 @@ def run_ruff_verification(
             diagnostics=(diag,),
             total_diagnostics=1,
             summary="Ruff executable/module not found.",
+            targets=tuple(targets),
         )
 
     argv: list[str] = [
@@ -2971,6 +3126,7 @@ def run_ruff_verification(
             diagnostics=(diag,),
             total_diagnostics=1,
             summary="Ruff binary unavailable.",
+            targets=tuple(targets),
         )
     except OSError as exc:
         duration = max(0.0, time.monotonic() - started)
@@ -2989,18 +3145,23 @@ def run_ruff_verification(
             diagnostics=(diag,),
             total_diagnostics=1,
             summary="Failed to launch Ruff.",
+            targets=tuple(targets),
         )
 
-    return diagnose_verification_output(
-        "ruff",
-        stdout=stdout_text,
-        stderr=stderr_text,
-        exit_code=exit_code,
-        duration_seconds=duration,
-        command_label=label,
-        workdir=resolved_workdir,
-        redact_fn=redact_fn,
-        timed_out=timed_out,
+    return replace(
+        diagnose_verification_output(
+            "ruff",
+            stdout=stdout_text,
+            stderr=stderr_text,
+            exit_code=exit_code,
+            duration_seconds=duration,
+            command_label=label,
+            workdir=resolved_workdir,
+            redact_fn=redact_fn,
+            timed_out=timed_out,
+        ),
+        targets=tuple(targets),
+        digest="",
     )
 
 
@@ -3063,6 +3224,7 @@ def create_verification_tools(
                 result,
                 max_chars=eff_output_chars,
                 redact_fn=redact_fn,
+                interpretation=interpret_verification_result(result),
             )
         except PathSecurityError as exc:
             return _safe_tool_error(exc, "path_security")
@@ -3081,6 +3243,7 @@ def create_verification_tools(
             result,
             max_chars=eff_output_chars,
             redact_fn=redact_fn,
+            interpretation=interpret_verification_result(result),
         )
         if result.outcome == "timed_out":
             return _bound_output(f"Error [timeout]:\n{formatted}", eff_output_chars)
@@ -3210,6 +3373,491 @@ def create_verification_tools(
     return [verify_syntax, run_pytest, run_pyright, run_ruff]
 
 
+VerificationScopeKind = Literal[
+    "empty",
+    "docs_only",
+    "config_only",
+    "tests_only",
+    "python_source",
+    "mixed",
+    "non_python",
+]
+
+VerificationAttribution = Literal[
+    "resolved",
+    "likely_current_change",
+    "pre_existing",
+    "new_unrelated_failure",
+    "environment_or_infra",
+    "unknown",
+]
+
+InterpretationStatus = Literal[
+    "passed",
+    "failed",
+    "not_run",
+    "unavailable",
+    "timed_out",
+    "inconclusive",
+]
+
+
+@dataclass(frozen=True)
+class VerificationPlanStep:
+    """Single prioritized verification step selected for a set of workspace changes."""
+
+    kind: CheckKind
+    tool_name: str
+    targets: tuple[str, ...]
+    priority: int
+    available: bool
+    reason: str
+
+
+@dataclass(frozen=True)
+class VerificationPlan:
+    """Ordered, workspace-confined verification plan for changed files."""
+
+    scope_kind: VerificationScopeKind
+    changed_files: tuple[str, ...]
+    steps: tuple[VerificationPlanStep, ...]
+    skipped_reasons: tuple[str, ...] = ()
+    escalate_after_targeted: bool = False
+
+
+def format_verification_plan(plan: VerificationPlan) -> str:
+    """Render a VerificationPlan into concise guidance for the model prompt."""
+    files_preview = ", ".join(plan.changed_files[:5])
+    if len(plan.changed_files) > 5:
+        files_preview += f", +{len(plan.changed_files) - 5} more"
+    lines = [
+        f"Scope: {plan.scope_kind} ({len(plan.changed_files)} changed file(s): {files_preview or 'none'})",
+    ]
+    if plan.steps:
+        step_parts: list[str] = []
+        for idx, step in enumerate(plan.steps, start=1):
+            avail = "" if step.available else " [unavailable]"
+            tgt = f" ({', '.join(step.targets[:3])})" if step.targets else ""
+            step_parts.append(f"{idx}. {step.tool_name}{tgt}{avail}")
+        lines.append("Recommended order: " + "; ".join(step_parts))
+        if plan.escalate_after_targeted:
+            lines.append("Escalation: run broader test suite after targeted checks pass.")
+    else:
+        lines.append("Recommended order: none required for this change scope.")
+    if plan.skipped_reasons:
+        lines.append("Skipped: " + "; ".join(plan.skipped_reasons[:3]))
+    return "\n".join(lines)
+
+
+@dataclass(frozen=True)
+class VerificationInterpretation:
+    """Structured interpretation and attribution of a VerificationCheckResult."""
+
+    status: InterpretationStatus
+    attribution: VerificationAttribution
+    affected_files: tuple[str, ...]
+    failure_locations: tuple[str, ...]
+    summary: str
+
+
+_DOC_CHANGE_EXTS: frozenset[str] = frozenset({".md", ".rst", ".txt"})
+_CONFIG_CHANGE_NAMES: frozenset[str] = frozenset(
+    {
+        "pyproject.toml",
+        "requirements.txt",
+        "requirements-dev.txt",
+        "requirements.lock",
+        "pytest.ini",
+        "pyrightconfig.json",
+        "ruff.toml",
+        ".ruff.toml",
+        "tox.ini",
+        "mypy.ini",
+        ".flake8",
+        "package.json",
+        "tsconfig.json",
+    }
+)
+_CONFIG_CHANGE_EXTS: frozenset[str] = frozenset({".toml", ".yaml", ".yml", ".ini", ".cfg", ".json"})
+_PYTHON_TEST_CONFINED_NAMES: frozenset[str] = frozenset({"conftest.py"})
+
+
+def _is_python_test_path(rel_path: str) -> bool:
+    p = Path(rel_path)
+    name = p.name.lower()
+    parts_lower = [part.lower() for part in p.parts[:-1]]
+    return (
+        "tests" in parts_lower
+        or "test" in parts_lower
+        or name in _PYTHON_TEST_CONFINED_NAMES
+        or (p.suffix.lower() in PYTHON_SYNTAX_EXTENSIONS and (name.startswith("test_") or name.endswith("_test.py")))
+    )
+
+
+def _normalize_plan_rel_paths(resolved_workdir: Path, raw_paths: Sequence[str]) -> tuple[str, ...]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_paths:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        try:
+            validated = resolve_workspace_path(resolved_workdir, raw)
+            rel = _to_rel_posix(validated, resolved_workdir)
+        except (PathSecurityError, OSError, ValueError):
+            continue
+        if rel not in seen:
+            seen.add(rel)
+            out.append(rel)
+    return tuple(out)
+
+
+def _normalize_target_key(path: str) -> str:
+    norm = path.replace("\\", "/").strip()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def _is_duplicate_prior_check(
+    kind: CheckKind,
+    targets: tuple[str, ...],
+    prior_checks: Sequence[VerificationCheckResult],
+) -> bool:
+    """Return True when an identical check already passed or was already reported unavailable."""
+    norm_targets = {_normalize_target_key(t) for t in targets if _normalize_target_key(t)}
+    for prev in prior_checks:
+        if prev.kind != kind:
+            continue
+        if prev.outcome not in {"passed", "tool_unavailable"}:
+            continue
+        prev_targets = {_normalize_target_key(t) for t in prev.targets if _normalize_target_key(t)}
+        if not norm_targets:
+            if not prev_targets and "(" not in prev.command_label:
+                return True
+            continue
+        if prev_targets and prev_targets == norm_targets:
+            return True
+    return False
+
+
+def plan_verification_for_changes(
+    workdir: Path,
+    changed_files: Sequence[str],
+    *,
+    test_targets: Sequence[str] = (),
+    prior_checks: Sequence[VerificationCheckResult] = (),
+    check_tool_availability: bool = True,
+) -> VerificationPlan:
+    """Select and order appropriate verification checks based on changed files and tool availability."""
+    resolved_workdir = workdir.resolve()
+    clean_changed = _normalize_plan_rel_paths(resolved_workdir, changed_files)
+    clean_test_targets = _normalize_plan_rel_paths(resolved_workdir, test_targets)
+
+    if not clean_changed:
+        return VerificationPlan(
+            scope_kind="empty",
+            changed_files=(),
+            steps=(),
+            skipped_reasons=("No valid workspace changes provided for verification.",),
+        )
+
+    py_sources: list[str] = []
+    py_tests: list[str] = []
+    configs: list[str] = []
+    docs: list[str] = []
+    non_python: list[str] = []
+
+    for rel in clean_changed:
+        p = Path(rel)
+        name_l = p.name.lower()
+        ext_l = p.suffix.lower()
+        if ext_l in PYTHON_SYNTAX_EXTENSIONS:
+            if _is_python_test_path(rel):
+                py_tests.append(rel)
+            else:
+                py_sources.append(rel)
+        elif name_l in _CONFIG_CHANGE_NAMES or ext_l in _CONFIG_CHANGE_EXTS:
+            configs.append(rel)
+        elif ext_l in _DOC_CHANGE_EXTS and not name_l.startswith("requirements"):
+            docs.append(rel)
+        else:
+            non_python.append(rel)
+
+    if docs and not (py_sources or py_tests or configs or non_python):
+        return VerificationPlan(
+            scope_kind="docs_only",
+            changed_files=clean_changed,
+            steps=(),
+            skipped_reasons=("Documentation-only changes: skipping test and static-analysis suites.",),
+        )
+
+    if non_python and not (py_sources or py_tests or configs):
+        return VerificationPlan(
+            scope_kind="non_python",
+            changed_files=clean_changed,
+            steps=(),
+            skipped_reasons=(
+                f"Non-Python files changed ({', '.join(non_python[:3])}): Python verification tools are not applicable.",
+            ),
+        )
+
+    if py_tests and not (py_sources or configs or non_python):
+        scope_kind: VerificationScopeKind = "tests_only"
+    elif configs and not (py_sources or py_tests or non_python):
+        scope_kind = "config_only"
+    elif py_sources and not (configs or non_python):
+        scope_kind = "python_source"
+    else:
+        scope_kind = "mixed"
+
+    py_exe = resolve_workspace_python_executable(resolved_workdir)
+    analyzer_py = py_exe if py_exe != sys.executable else None
+
+    def _is_tool_available(name: Literal["ruff", "pyright"]) -> bool:
+        if not check_tool_availability:
+            return True
+        cmd = _resolve_analyzer_command(name, python_executable=analyzer_py)
+        if cmd is None and analyzer_py is not None:
+            cmd = _resolve_analyzer_command(name)
+        return cmd is not None
+
+    ruff_ok = _is_tool_available("ruff")
+    pyright_ok = _is_tool_available("pyright")
+
+    steps: list[VerificationPlanStep] = []
+    skipped: list[str] = []
+
+    all_py = tuple(py_sources + py_tests)
+    if all_py:
+        if _is_duplicate_prior_check("syntax", all_py, prior_checks):
+            skipped.append("Skipped duplicate passed verify_syntax check.")
+        else:
+            steps.append(
+                VerificationPlanStep(
+                    kind="syntax",
+                    tool_name="verify_syntax",
+                    targets=all_py,
+                    priority=1,
+                    available=True,
+                    reason="Fast static Python syntax validation on changed Python files.",
+                )
+            )
+
+        if not ruff_ok:
+            skipped.append("run_ruff unavailable in workspace or Skyre environment.")
+        elif _is_duplicate_prior_check("ruff", all_py, prior_checks):
+            skipped.append("Skipped duplicate passed run_ruff check.")
+        else:
+            steps.append(
+                VerificationPlanStep(
+                    kind="ruff",
+                    tool_name="run_ruff",
+                    targets=all_py,
+                    priority=1,
+                    available=True,
+                    reason="Fast lint check on changed Python files.",
+                )
+            )
+
+        if not pyright_ok:
+            skipped.append("run_pyright unavailable in workspace or Skyre environment.")
+        elif _is_duplicate_prior_check("pyright", all_py, prior_checks):
+            skipped.append("Skipped duplicate passed run_pyright check.")
+        else:
+            steps.append(
+                VerificationPlanStep(
+                    kind="pyright",
+                    tool_name="run_pyright",
+                    targets=all_py,
+                    priority=2,
+                    available=True,
+                    reason="Static type check on changed Python files.",
+                )
+            )
+
+    # Determine pytest targets: prefer explicit test_targets or changed test files before full suite
+    effective_test_targets: tuple[str, ...] = ()
+    escalate = False
+    if clean_test_targets:
+        effective_test_targets = clean_test_targets
+        escalate = bool(py_sources or configs)
+    elif py_tests and not py_sources and not configs:
+        effective_test_targets = tuple(py_tests)
+        escalate = False
+    elif py_tests:
+        effective_test_targets = tuple(py_tests)
+        escalate = True
+
+    needs_pytest = bool(py_sources or py_tests) or any(
+        Path(c).name.lower() in {"pyproject.toml", "pytest.ini", "requirements.txt", "requirements-dev.txt"}
+        for c in configs
+    )
+    if needs_pytest:
+        if _is_duplicate_prior_check("pytest", effective_test_targets, prior_checks):
+            skipped.append("Skipped duplicate passed run_pytest check.")
+        else:
+            steps.append(
+                VerificationPlanStep(
+                    kind="pytest",
+                    tool_name="run_pytest",
+                    targets=effective_test_targets,
+                    priority=2 if effective_test_targets else 3,
+                    available=True,
+                    reason=(
+                        "Run targeted tests covering changed modules."
+                        if effective_test_targets
+                        else "Run workspace pytest suite."
+                    ),
+                )
+            )
+    elif configs:
+        if ruff_ok and not _is_duplicate_prior_check("ruff", (), prior_checks):
+            steps.append(
+                VerificationPlanStep(
+                    kind="ruff",
+                    tool_name="run_ruff",
+                    targets=(),
+                    priority=2,
+                    available=True,
+                    reason="Run Ruff after configuration update.",
+                )
+            )
+        if pyright_ok and not _is_duplicate_prior_check("pyright", (), prior_checks):
+            steps.append(
+                VerificationPlanStep(
+                    kind="pyright",
+                    tool_name="run_pyright",
+                    targets=(),
+                    priority=2,
+                    available=True,
+                    reason="Run Pyright after configuration update.",
+                )
+            )
+
+    if non_python:
+        skipped.append(
+            f"Non-Python changes ({', '.join(non_python[:3])}) are outside Python static/pytest analyzers."
+        )
+
+    steps.sort(key=lambda s: (s.priority, s.tool_name))
+    return VerificationPlan(
+        scope_kind=scope_kind,
+        changed_files=clean_changed,
+        steps=tuple(steps),
+        skipped_reasons=tuple(skipped),
+        escalate_after_targeted=escalate,
+    )
+
+
+def interpret_verification_result(
+    current: VerificationCheckResult,
+    *,
+    prior: VerificationCheckResult | None = None,
+    baseline: VerificationCheckResult | None = None,
+    changed_files: Sequence[str] = (),
+) -> VerificationInterpretation:
+    """Interpret a VerificationCheckResult with honest failure attribution."""
+    affected: list[str] = []
+    locations: list[str] = []
+    for diag in current.diagnostics:
+        if diag.file_path:
+            if diag.file_path not in affected:
+                affected.append(diag.file_path)
+            loc = f"{diag.file_path}:{diag.line}" if diag.line is not None else diag.file_path
+            if loc not in locations:
+                locations.append(loc)
+
+    if current.outcome == "passed":
+        attr: VerificationAttribution = (
+            "resolved" if (prior is not None and prior.outcome != "passed") else "unknown"
+        )
+        return VerificationInterpretation(
+            status="passed",
+            attribution=attr,
+            affected_files=tuple(affected),
+            failure_locations=tuple(locations),
+            summary=current.summary or f"{current.kind} passed.",
+        )
+
+    if current.outcome == "tool_unavailable":
+        return VerificationInterpretation(
+            status="unavailable",
+            attribution="environment_or_infra",
+            affected_files=tuple(affected),
+            failure_locations=tuple(locations),
+            summary=current.summary or f"{current.kind} is unavailable.",
+        )
+
+    if current.outcome == "timed_out":
+        return VerificationInterpretation(
+            status="timed_out",
+            attribution="environment_or_infra",
+            affected_files=tuple(affected),
+            failure_locations=tuple(locations),
+            summary=current.summary or f"{current.kind} timed out.",
+        )
+
+    if current.outcome in {"infrastructure_error", "invalid_configuration"}:
+        return VerificationInterpretation(
+            status="inconclusive",
+            attribution="environment_or_infra",
+            affected_files=tuple(affected),
+            failure_locations=tuple(locations),
+            summary=current.summary or f"{current.kind} encountered an infrastructure/config error.",
+        )
+
+    if current.outcome == "skipped_budget":
+        return VerificationInterpretation(
+            status="inconclusive",
+            attribution="unknown",
+            affected_files=tuple(affected),
+            failure_locations=tuple(locations),
+            summary=current.summary or f"{current.kind} was partial due to scan budget.",
+        )
+
+    # current.outcome == "failed"
+    curr_sigs = {(d.file_path, d.message) for d in current.diagnostics}
+    if baseline is not None and baseline.outcome == "failed":
+        base_sigs = {(d.file_path, d.message) for d in baseline.diagnostics}
+        if curr_sigs and curr_sigs.issubset(base_sigs):
+            return VerificationInterpretation(
+                status="failed",
+                attribution="pre_existing",
+                affected_files=tuple(affected),
+                failure_locations=tuple(locations),
+                summary=f"Pre-existing {current.kind} failure matching baseline.",
+            )
+
+    if prior is not None and prior.outcome == "failed":
+        prior_sigs = {(d.file_path, d.message) for d in prior.diagnostics}
+        if curr_sigs and prior_sigs and curr_sigs.isdisjoint(prior_sigs):
+            return VerificationInterpretation(
+                status="failed",
+                attribution="new_unrelated_failure",
+                affected_files=tuple(affected),
+                failure_locations=tuple(locations),
+                summary=f"New {current.kind} failure distinct from prior failure.",
+            )
+
+    changed_norm = {c.replace("\\", "/").lstrip("./") for c in changed_files if isinstance(c, str)}
+    if any(p in changed_norm for p in affected):
+        return VerificationInterpretation(
+            status="failed",
+            attribution="likely_current_change",
+            affected_files=tuple(affected),
+            failure_locations=tuple(locations),
+            summary=current.summary or f"{current.kind} failed in changed file(s).",
+        )
+
+    return VerificationInterpretation(
+        status="failed",
+        attribution="unknown",
+        affected_files=tuple(affected),
+        failure_locations=tuple(locations),
+        summary=current.summary or f"{current.kind} failed.",
+    )
+
+
 __all__ = [
     "CHECK_KINDS",
     "CHECK_OUTCOMES",
@@ -3236,18 +3884,27 @@ __all__ = [
     "CheckKind",
     "CheckOutcome",
     "DiagnosticCategory",
+    "InterpretationStatus",
     "SuiteStatus",
+    "VerificationAttribution",
     "VerificationCheckResult",
     "VerificationDiagnostic",
+    "VerificationInterpretation",
+    "VerificationPlan",
+    "VerificationPlanStep",
+    "VerificationScopeKind",
     "VerificationSuiteResult",
     "create_verification_tools",
     "derive_suite_status",
     "diagnose_verification_output",
     "format_verification_check",
+    "format_verification_plan",
     "format_verification_suite",
+    "interpret_verification_result",
     "parse_pyright_json",
     "parse_pytest_output",
     "parse_ruff_json",
+    "plan_verification_for_changes",
     "run_pyright_verification",
     "run_pytest_verification",
     "run_ruff_verification",

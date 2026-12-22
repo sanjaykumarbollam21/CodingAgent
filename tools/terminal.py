@@ -151,6 +151,18 @@ def _has_unquoted_shell_operator(command_str: str) -> bool:
     return False
 
 
+def _has_unbalanced_quotes(command_str: str) -> bool:
+    """Return True if single or double quotes are unclosed outside matching quotes."""
+    in_single = False
+    in_double = False
+    for ch in command_str:
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+    return in_single or in_double
+
+
 def _build_popen_args(command_str: str, force_shell: bool) -> tuple[str | list[str], str]:
     """Build Popen command argument and display executable name without shell=True."""
     needs_shell = force_shell or _has_unquoted_shell_operator(command_str)
@@ -266,6 +278,16 @@ def run_terminal_command(
         return _apply_redaction("Status: error\nExit code: N/A\nError: commands must not be empty.", redact_fn)
     if "\x00" in command_str:
         return _apply_redaction("Status: error\nExit code: N/A\nError: commands contain invalid NUL byte.", redact_fn)
+    if "\n" in command_str or "\r" in command_str:
+        return _apply_redaction(
+            "Status: error\nExit code: N/A\nError: commands must not contain newline or carriage-return characters.",
+            redact_fn,
+        )
+    if os.name == "nt" and _has_unbalanced_quotes(command_str):
+        return _apply_redaction(
+            "Status: error\nExit code: N/A\nError: commands contain unbalanced quotes that could alter shell parsing.",
+            redact_fn,
+        )
 
     effective_timeout = default_timeout if timeout_seconds is None else timeout_seconds
     if effective_timeout <= 0:

@@ -55,18 +55,58 @@ _KNOWN_MANIFEST_FILES: frozenset[str] = frozenset(
         "pyproject.toml",
         "requirements.txt",
         "requirements-dev.txt",
+        "requirements.lock",
+        "poetry.lock",
         "setup.py",
         "setup.cfg",
         "package.json",
         "tsconfig.json",
         "pytest.ini",
         "pyrightconfig.json",
+        "ruff.toml",
+        ".ruff.toml",
+        "tox.ini",
+        "mypy.ini",
+        ".flake8",
         "dockerfile",
         "makefile",
         "claude.md",
         "readme.md",
     }
 )
+
+_SOURCE_EXTENSIONS: frozenset[str] = frozenset(
+    {".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".sql", ".html", ".css", ".ps1", ".sh"}
+)
+_CONFIG_EXTENSIONS: frozenset[str] = frozenset({".toml", ".yaml", ".yml", ".ini", ".cfg", ".json"})
+_DOC_EXTENSIONS: frozenset[str] = frozenset({".md", ".rst", ".txt"})
+
+
+def _classify_overview_file_role(rel_path: str, fname: str) -> str:
+    """Classify a workspace file into test, doc, config, source, or other."""
+    lower_name = fname.lower()
+    parts_lower = [p.lower() for p in Path(rel_path).parts[:-1]]
+    ext = Path(fname).suffix.lower()
+
+    if (
+        "tests" in parts_lower
+        or "test" in parts_lower
+        or lower_name == "conftest.py"
+        or (ext == ".py" and (lower_name.startswith("test_") or lower_name.endswith("_test.py")))
+        or lower_name.endswith((".test.ts", ".spec.ts", ".test.js", ".spec.js"))
+    ):
+        return "test"
+    if lower_name in _KNOWN_MANIFEST_FILES and ext not in {".md", ".rst"}:
+        return "config"
+    if (ext in _DOC_EXTENSIONS and not lower_name.startswith("requirements")) or any(
+        p in {"docs", "doc"} for p in parts_lower
+    ):
+        return "doc"
+    if ext in _CONFIG_EXTENSIONS:
+        return "config"
+    if ext in _SOURCE_EXTENSIONS:
+        return "source"
+    return "other"
 
 _ENTRY_POINT_NAMES: frozenset[str] = frozenset(
     {
@@ -381,6 +421,9 @@ def create_analysis_tools(
             scan_budget_reached = False
             visited_entries = 0
             ext_counts: Counter[str] = Counter()
+            role_samples: dict[str, list[str]] = {"source": [], "test": [], "config": [], "doc": []}
+            role_counts: Counter[str] = Counter()
+            ignored_dirs_lower = {d.casefold() for d in ignored_dirs}
             manifest_paths: list[Path] = []
             entry_candidates: list[str] = []
             total_files = 0
@@ -397,7 +440,7 @@ def create_analysis_tools(
 
                 safe_dirs: list[str] = []
                 for dname in sorted(dirnames):
-                    if dname in ignored_dirs:
+                    if dname.casefold() in ignored_dirs_lower:
                         continue
                     dpath = cur_path / dname
                     if _is_reparse_link(dpath):
@@ -442,6 +485,11 @@ def create_analysis_tools(
                     lang = _EXTENSION_LANGUAGES.get(ext)
                     if lang:
                         ext_counts[lang] += 1
+                    role = _classify_overview_file_role(rel_display, fname)
+                    if role in role_samples:
+                        role_counts[role] += 1
+                        if len(role_samples[role]) < 4:
+                            role_samples[role].append(rel_display)
                     if fname.lower() in _KNOWN_MANIFEST_FILES:
                         manifest_paths.append(fpath)
 
@@ -486,6 +534,23 @@ def create_analysis_tools(
                 sections.append(f"Detected Languages (by extension): {lang_summary}")
             else:
                 sections.append("Detected Languages (by extension): None detected")
+
+            role_labels = (
+                ("source", "Source"),
+                ("test", "Tests"),
+                ("config", "Config/Manifests"),
+                ("doc", "Docs"),
+            )
+            cat_parts: list[str] = []
+            for r_key, r_label in role_labels:
+                cnt = role_counts.get(r_key, 0)
+                if cnt > 0:
+                    samples = ", ".join(role_samples[r_key])
+                    more = f", +{cnt - len(role_samples[r_key])} more" if cnt > len(role_samples[r_key]) else ""
+                    cat_parts.append(f"{r_label} ({cnt}: {samples}{more})")
+                else:
+                    cat_parts.append(f"{r_label} (0)")
+            sections.append("File Categories (scanned): " + " | ".join(cat_parts))
 
             if manifest_paths:
                 m_list = ", ".join(_to_rel_posix(p, resolved_workdir) for p in manifest_paths)

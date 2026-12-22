@@ -412,3 +412,67 @@ def test_python_outline_nested_non_outlineable_statements_do_not_trigger_false_t
     assert "def m1(self)" in over_out
     assert "def m2(self)" not in over_out
     assert "... (outline truncated at 2 items)" in over_out
+
+
+def test_project_overview_classifies_source_test_config_doc_and_case_insensitive_ignores(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "structured_repo"
+    (ws / "src" / "pkg").mkdir(parents=True)
+    (ws / "tests").mkdir()
+    (ws / "docs").mkdir()
+    (ws / ".VENV" / "Scripts").mkdir(parents=True)
+    (ws / "__PYCACHE__").mkdir()
+    (ws / ".GIT").mkdir()
+
+    (ws / "src" / "pkg" / "core.py").write_text("def run():\n    return 1\n", encoding="utf-8")
+    (ws / "tests" / "test_core.py").write_text("def test_run():\n    assert True\n", encoding="utf-8")
+    (ws / "tests" / "conftest.py").write_text("import pytest\n", encoding="utf-8")
+    (ws / "ruff.toml").write_text("line-length = 100\n", encoding="utf-8")
+    (ws / "requirements.lock").write_text("pytest==9.2.0\n", encoding="utf-8")
+    (ws / "README.md").write_text("# Docs\n", encoding="utf-8")
+    (ws / "docs" / "guide.md").write_text("Guide\n", encoding="utf-8")
+    (ws / ".VENV" / "Scripts" / "python.exe").write_bytes(b"")
+    (ws / "__PYCACHE__" / "core.cpython-313.pyc").write_bytes(b"")
+    (ws / ".GIT" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+
+    tools = _analysis_map(ws)
+    out = tools["project_overview"].invoke({"path": "/"})
+
+    assert "File Categories (scanned):" in out
+    assert "Source (1: src/pkg/core.py)" in out
+    assert "Tests (2:" in out
+    assert "Config/Manifests (2: requirements.lock, ruff.toml)" in out
+    assert "Docs (2: README.md, docs/guide.md)" in out
+    assert "ruff.toml" in out and "requirements.lock" in out
+    assert ".VENV" not in out
+    assert "__PYCACHE__" not in out
+    assert ".GIT" not in out
+
+
+def test_project_overview_and_repo_map_empty_and_non_python_repositories(
+    tmp_path: Path,
+) -> None:
+    from tools.repo_index import create_repo_intelligence_tools
+
+    empty_ws = tmp_path / "empty_ws"
+    empty_ws.mkdir()
+    empty_tools = _analysis_map(empty_ws)
+    empty_out = empty_tools["project_overview"].invoke({"path": "/"})
+    assert "0 file(s), 0 directory(ies)" in empty_out
+    assert "(empty)" in empty_out
+
+    ts_ws = tmp_path / "ts_ws"
+    (ts_ws / "src").mkdir(parents=True)
+    (ts_ws / "src" / "index.ts").write_text("export const x = 1;\n", encoding="utf-8")
+    (ts_ws / "tsconfig.json").write_text("{}\n", encoding="utf-8")
+    (ts_ws / "README.md").write_text("# TS\n", encoding="utf-8")
+
+    ts_overview = _analysis_map(ts_ws)["project_overview"].invoke({"path": "/"})
+    assert "Source (1: src/index.ts)" in ts_overview
+    assert "Config/Manifests (1: tsconfig.json)" in ts_overview
+    assert "Docs (1: README.md)" in ts_overview
+
+    ri_tools = {t.name: t for t in create_repo_intelligence_tools(ts_ws)}
+    rm_out = ri_tools["repo_map"].invoke({"path": "/"})
+    assert "no Python modules found; use project_overview or glob_search" in rm_out

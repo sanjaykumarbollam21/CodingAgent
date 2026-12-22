@@ -26,6 +26,8 @@ _DEFAULT_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"tvly-[0-9A-Za-z\-_]{12,}"),
     re.compile(r"\bsk-[0-9A-Za-z\-_]{16,}"),
     re.compile(r"\bgh[pousr]_[0-9A-Za-z]{20,}"),
+    re.compile(r"\bgithub_pat_[0-9A-Za-z_]{20,}"),
+    re.compile(r"\bxox[baprs]-[0-9A-Za-z\-]{10,}"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"\bBearer\s+[0-9A-Za-z._\-]{16,}", re.IGNORECASE),
 )

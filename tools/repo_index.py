@@ -4023,7 +4023,9 @@ def create_repo_intelligence_tools(
 
         mod_list = sorted(snap.modules_by_path.values(), key=lambda m: m.rel_path)
         if not mod_list:
-            lines.append("Modules: (no Python modules found)")
+            lines.append(
+                "Modules: (no Python modules found; use project_overview or glob_search for non-Python files)"
+            )
         else:
             is_mod_truncated = total_mods > eff_max
             if is_mod_truncated:
