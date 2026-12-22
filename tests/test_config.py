@@ -243,3 +243,49 @@ def test_validate_workspace_path_dotenv_symlink_allowed_dotdirs_and_windows_fall
     assert ws_id_1.startswith("ws-") and len(ws_id_1) == 19
     assert str(real_dir) not in ws_id_1
     assert real_dir.name not in ws_id_1
+
+
+def test_load_config_byok_conditional_provider_validation(tmp_path: Path, monkeypatch) -> None:
+    for key in (
+        "GOOGLE_API_KEY",
+        "OPENROUTER_API_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "SKYRE_PROVIDER",
+        "SKYRE_MODEL",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    # 1. Default Gemini requires only GOOGLE_API_KEY; external provider keys remain optional
+    monkeypatch.setenv("GOOGLE_API_KEY", "AIzaSyGeminiOnlyKey1234567890")
+    cfg_gemini = load_config(tmp_path, load_env_file=False)
+    assert cfg_gemini.provider == "gemini"
+    assert cfg_gemini.model_name == "google_genai:gemini-3.5-flash-lite"
+    assert cfg_gemini.api_key_for_provider() == "AIzaSyGeminiOnlyKey1234567890"
+    assert "AIzaSyGeminiOnlyKey1234567890" not in repr(cfg_gemini)
+
+    # 2. Selecting external providers works without GOOGLE_API_KEY
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-test-1234567890")
+    cfg_openai = load_config(tmp_path, load_env_file=False, provider="openai")
+    assert cfg_openai.provider == "openai"
+    assert cfg_openai.api_key_for_provider() == "sk-openai-test-1234567890"
+    assert "sk-openai-test-1234567890" not in repr(cfg_openai)
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-v1-test-1234567890")
+    cfg_or = load_config(tmp_path, load_env_file=False, provider="openrouter", model_name="meta-llama/llama-3.3-70b")
+    assert cfg_or.provider == "openrouter"
+    assert cfg_or.model_name == "meta-llama/llama-3.3-70b"
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-1234567890")
+    cfg_ant = load_config(tmp_path, load_env_file=False, provider="anthropic")
+    assert cfg_ant.provider == "anthropic"
+
+    # 3. Missing key for selected external provider raises clear ValueError
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    with pytest.raises(ValueError, match="OPENAI_API_KEY is missing"):
+        load_config(tmp_path, load_env_file=False, provider="openai")
+
+    with pytest.raises(ValueError, match="Unsupported provider"):
+        load_config(tmp_path, load_env_file=False, provider="unknown_llm")

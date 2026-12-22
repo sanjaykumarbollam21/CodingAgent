@@ -6,7 +6,14 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import (
+    AIMessage,
+    ChatMessage,
+    FunctionMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from langchain_core.runnables import RunnableConfig
 from langgraph.types import Command
 
@@ -14,7 +21,10 @@ from agent.messages import (
     DEFAULT_MAX_CURRENT_TOOL_CHARS,
     DEFAULT_MAX_PROMPT_CHARS,
     MESSAGE_FRAMING_OVERHEAD_CHARS,
+    MessageGroup,
     PromptBudgetError,
+    UnsupportedMessageContentError,
+    _project_portable_group,
     build_model_messages,
     compact_tool_message,
     estimate_message_chars,
@@ -536,3 +546,163 @@ def test_estimate_message_chars_falls_back_on_unorderable_tool_calls() -> None:
     msg.tool_calls = [{"name": "custom", "args": {1: "a", "b": 2}, "id": "tc1"}]  # type: ignore[assignment]
     chars = estimate_message_chars(msg)
     assert chars > len("ok")
+
+
+def test_build_model_messages_portable_projection_and_id_pairing() -> None:
+    long_id = "call/with spaces and very long suffix " + ("x" * 40)
+    orig_ai = AIMessage(
+        content=[
+            {"type": "thinking", "thinking": "internal chain"},
+            {"type": "text", "text": "Checking file."},
+        ],
+        tool_calls=[{"name": "read_file", "args": {"file_path": "a.py"}, "id": long_id}],
+        additional_kwargs={"thought_signature": "opaque-sig"},
+        response_metadata={"model_provider": "google_genai"},
+    )
+    orig_tool = ToolMessage(
+        content="print('hi')",
+        tool_call_id=long_id,
+        name="read_file",
+        additional_kwargs={"provider_extra": 1},
+    )
+    msgs = [HumanMessage(content="Read a.py"), orig_ai, orig_tool]
+
+    proj = build_model_messages(SystemMessage(content="Sys"), msgs)
+    proj_ai = next(m for m in proj if isinstance(m, AIMessage))
+    proj_tool = next(m for m in proj if isinstance(m, ToolMessage))
+
+    assert proj_ai.content == "Checking file."
+    assert proj_ai.additional_kwargs == {}
+    assert proj_ai.response_metadata == {}
+    assert len(proj_ai.tool_calls) == 1
+    portable_id = proj_ai.tool_calls[0]["id"]
+    assert portable_id is not None
+    assert len(portable_id) <= 40
+    assert proj_tool.tool_call_id == portable_id
+    assert proj_tool.additional_kwargs == {}
+
+    # Original checkpoint objects remain completely untouched
+    assert orig_ai.additional_kwargs == {"thought_signature": "opaque-sig"}
+    assert orig_ai.tool_calls[0]["id"] == long_id
+    assert orig_tool.tool_call_id == long_id
+
+
+def test_build_model_messages_preserves_multimodal_and_rejects_unsupported_content() -> None:
+    mm_human = HumanMessage(
+        content=[
+            {"type": "text", "text": "Inspect screenshot"},
+            {"type": "image_url", "image_url": {"url": "https://example.com/ui.png"}},
+        ]
+    )
+    proj = build_model_messages(SystemMessage(content="Sys"), [mm_human])
+    assert isinstance(proj[1], HumanMessage)
+    assert isinstance(proj[1].content, list)
+    assert proj[1].content[1] == {
+        "type": "image_url",
+        "image_url": {"url": "https://example.com/ui.png"},
+    }
+
+    bad_ai = AIMessage(content=[{"type": "audio", "data": "base64"}])
+    with pytest.raises(UnsupportedMessageContentError, match="audio"):
+        build_model_messages(SystemMessage(content="Sys"), [HumanMessage(content="hi"), bad_ai])
+
+
+def test_build_model_messages_duplicate_ids_across_groups_and_tool_use_checks() -> None:
+    # 1. Duplicate tool_call_id across separate turns/groups stays paired cleanly
+    msgs = [
+        HumanMessage(content="Turn 1"),
+        AIMessage(
+            content=[
+                {"type": "tool_use", "id": "dup_1", "name": "read_file", "input": {"file_path": "a.py"}},
+                {"type": "text", "text": "Reading a.py"},
+            ],
+            tool_calls=[{"name": "read_file", "args": {"file_path": "a.py"}, "id": "dup_1"}],
+        ),
+        ToolMessage(content="a", tool_call_id="dup_1", name="read_file"),
+        HumanMessage(content="Turn 2"),
+        AIMessage(
+            content="",
+            tool_calls=[{"name": "read_file", "args": {"file_path": "b.py"}, "id": "dup_1"}],
+        ),
+        ToolMessage(content="b", tool_call_id="dup_1", name="read_file"),
+    ]
+    proj = build_model_messages(SystemMessage(content="Sys"), msgs)
+    ai_msgs = [m for m in proj if isinstance(m, AIMessage)]
+    tool_msgs = [m for m in proj if isinstance(m, ToolMessage)]
+    assert len(ai_msgs) == 2 and len(tool_msgs) == 2
+    assert ai_msgs[0].tool_calls[0]["id"] == "dup_1"
+    assert tool_msgs[0].tool_call_id == "dup_1"
+    assert ai_msgs[1].tool_calls[0]["id"] != "dup_1"
+    assert tool_msgs[1].tool_call_id == ai_msgs[1].tool_calls[0]["id"]
+
+    # 2. Unrepresented tool_use block in AIMessage.content is rejected
+    unrep_ai = AIMessage(
+        content=[{"type": "tool_use", "id": "ghost_1", "name": "terminal", "input": {"command": "ls"}}],
+        tool_calls=[],
+    )
+    with pytest.raises(UnsupportedMessageContentError, match="tool_use"):
+        build_model_messages(SystemMessage(content="Sys"), [HumanMessage(content="hi"), unrep_ai])
+
+
+def test_portable_projection_tool_message_blocks_non_human_ai_and_empty_id() -> None:
+    # 1. ToolMessage list-of-blocks with valid image_url and unsupported blocks
+    tm_ok = ToolMessage(
+        content=[
+            {"type": "text", "text": "Preview:"},
+            {"type": "image_url", "image_url": {"url": "https://example.com/p.png"}},
+        ],
+        tool_call_id="tc_ok",
+        name="screenshot",
+    )
+    proj_tm = build_model_messages(
+        SystemMessage(content="Sys"),
+        [
+            HumanMessage(content="shot"),
+            AIMessage(content="", tool_calls=[{"name": "screenshot", "args": {}, "id": "tc_ok"}]),
+            tm_ok,
+        ],
+    )
+    assert isinstance(proj_tm[-1], ToolMessage)
+    assert isinstance(proj_tm[-1].content, list)
+    assert isinstance(proj_tm[-1].content[1], dict)
+    assert proj_tm[-1].content[1]["type"] == "image_url"
+
+    tm_bad = ToolMessage(
+        content=[{"type": "file", "data": "opaque"}],
+        tool_call_id="tc_bad",
+        name="read_file",
+    )
+    with pytest.raises(UnsupportedMessageContentError, match="file"):
+        build_model_messages(
+            SystemMessage(content="Sys"),
+            [
+                HumanMessage(content="read"),
+                AIMessage(content="", tool_calls=[{"name": "read_file", "args": {}, "id": "tc_bad"}]),
+                tm_bad,
+            ],
+        )
+
+    # 2. ChatMessage metadata stripped; unsupported FunctionMessage rejected
+    chat_msg = ChatMessage(
+        role="assistant",
+        content="Note",
+        additional_kwargs={"provider_extra": "secret"},
+        response_metadata={"provider": "x"},
+    )
+    proj_chat = build_model_messages(
+        SystemMessage(content="Sys"),
+        [HumanMessage(content="hi"), chat_msg],
+    )
+    assert isinstance(proj_chat[-1], ChatMessage)
+    assert proj_chat[-1].additional_kwargs == {}
+    assert proj_chat[-1].response_metadata == {}
+    assert chat_msg.additional_kwargs == {"provider_extra": "secret"}
+
+    fn_msg = FunctionMessage(name="legacy", content="x")
+    with pytest.raises(UnsupportedMessageContentError, match="FunctionMessage"):
+        build_model_messages(SystemMessage(content="Sys"), [HumanMessage(content="hi"), fn_msg])
+
+    # 3. Direct _project_portable_group rejects empty tool_call_id
+    empty_id_ai = AIMessage(content="", tool_calls=[{"name": "read_file", "args": {}, "id": "  "}])
+    with pytest.raises(PromptBudgetError, match="missing a non-empty id"):
+        _project_portable_group(MessageGroup(messages=(empty_id_ai,), is_human=False), set())

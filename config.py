@@ -10,7 +10,16 @@ from typing import Any
 
 from dotenv import load_dotenv
 
-DEFAULT_MODEL = "google_genai:gemini-3.5-flash-lite"
+from agent.providers import (
+    DEFAULT_GEMINI_MODEL,
+    DEFAULT_PROVIDER,
+    ProviderId,
+    normalize_provider,
+    resolve_provider_and_model,
+    validate_provider_api_key,
+)
+
+DEFAULT_MODEL = DEFAULT_GEMINI_MODEL
 MAX_THREAD_ID_CHARS = 128
 _THREAD_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 
@@ -158,8 +167,12 @@ class AppConfig:
 
     base_dir: Path
     workdir: Path
+    provider: ProviderId = DEFAULT_PROVIDER
     model_name: str = DEFAULT_MODEL
     google_api_key: str = field(repr=False, default="")
+    openrouter_api_key: str = field(repr=False, default="")
+    openai_api_key: str = field(repr=False, default="")
+    anthropic_api_key: str = field(repr=False, default="")
     tavily_api_key: str = field(repr=False, default="")
     assemblyai_api_key: str = field(repr=False, default="")
 
@@ -171,6 +184,30 @@ class AppConfig:
     def has_assemblyai(self) -> bool:
         return bool(self.assemblyai_api_key)
 
+    def api_key_for_provider(self, provider: str | None = None) -> str:
+        canonical = normalize_provider(provider if provider is not None else self.provider)
+        key_map: dict[ProviderId, str] = {
+            "gemini": self.google_api_key,
+            "openrouter": self.openrouter_api_key,
+            "openai": self.openai_api_key,
+            "anthropic": self.anthropic_api_key,
+        }
+        return key_map[canonical]
+
+    def configured_secrets(self) -> tuple[str, ...]:
+        return tuple(
+            secret
+            for secret in (
+                self.google_api_key,
+                self.openrouter_api_key,
+                self.openai_api_key,
+                self.anthropic_api_key,
+                self.tavily_api_key,
+                self.assemblyai_api_key,
+            )
+            if secret
+        )
+
 
 def load_config(
     base_dir: Path | None = None,
@@ -178,6 +215,8 @@ def load_config(
     load_env_file: bool = True,
     workdir: str | Path | None = None,
     validate_explicit_workdir: bool = False,
+    provider: str | None = None,
+    model_name: str | None = None,
 ) -> AppConfig:
     """Load and validate environment configuration from .env and process env."""
     resolved_base = (base_dir or Path(__file__).resolve().parent).resolve()
@@ -186,12 +225,23 @@ def load_config(
     if load_env_file and env_path.is_file():
         load_dotenv(dotenv_path=env_path, override=False)
 
+    resolved_provider, resolved_model = resolve_provider_and_model(
+        provider if provider is not None else os.getenv("SKYRE_PROVIDER"),
+        model_name if model_name is not None else os.getenv("SKYRE_MODEL"),
+    )
+
     google_api_key = (os.getenv("GOOGLE_API_KEY") or "").strip()
-    if not google_api_key:
-        raise ValueError(
-            "GOOGLE_API_KEY is missing. Set GOOGLE_API_KEY in .env or your "
-            "environment (see .env.example)."
-        )
+    openrouter_api_key = (os.getenv("OPENROUTER_API_KEY") or "").strip()
+    openai_api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
+    anthropic_api_key = (os.getenv("ANTHROPIC_API_KEY") or "").strip()
+
+    key_by_provider: dict[ProviderId, str] = {
+        "gemini": google_api_key,
+        "openrouter": openrouter_api_key,
+        "openai": openai_api_key,
+        "anthropic": anthropic_api_key,
+    }
+    validate_provider_api_key(resolved_provider, key_by_provider[resolved_provider])
 
     # Prefer standard TAVILY_API_KEY while preserving backward compatibility with tavilyAPI.
     tavily_api_key = (
@@ -211,7 +261,12 @@ def load_config(
     return AppConfig(
         base_dir=resolved_base,
         workdir=resolved_workdir,
+        provider=resolved_provider,
+        model_name=resolved_model,
         google_api_key=google_api_key,
+        openrouter_api_key=openrouter_api_key,
+        openai_api_key=openai_api_key,
+        anthropic_api_key=anthropic_api_key,
         tavily_api_key=tavily_api_key,
         assemblyai_api_key=assemblyai_api_key,
     )

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -8,6 +10,7 @@ from typing import Any
 from langchain_core.messages import (
     AIMessage,
     BaseMessage,
+    ChatMessage,
     HumanMessage,
     SystemMessage,
     ToolMessage,
@@ -70,6 +73,175 @@ _DEDUP_READONLY_TOOLS: frozenset[str] = frozenset(
 
 class PromptBudgetError(ValueError):
     """Raised when the system prompt or indispensable current turn cannot fit in budget."""
+
+
+class UnsupportedMessageContentError(PromptBudgetError):
+    """Raised when a message contains non-portable content that cannot be projected."""
+
+
+_PORTABLE_TOOL_CALL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+_STRIPPABLE_PROVIDER_BLOCK_TYPES: frozenset[str] = frozenset(
+    {"thinking", "redacted_thinking", "reasoning"}
+)
+
+
+def _normalize_portable_content(
+    content: Any,
+    *,
+    represented_tool_call_ids: set[str] | None = None,
+) -> str | list[str | dict[str, Any]]:
+    """Normalize message content to portable text/image_url blocks or reject unsupported blocks."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        out: list[str | dict[str, Any]] = []
+        for item in content:
+            if isinstance(item, str):
+                out.append(item)
+                continue
+            if isinstance(item, Mapping):
+                block_type = str(item.get("type") or "").strip().lower()
+                if block_type == "text" and isinstance(item.get("text"), str):
+                    out.append({"type": "text", "text": item["text"]})
+                    continue
+                if block_type == "image_url":
+                    img = item.get("image_url")
+                    if isinstance(img, str) and img.strip():
+                        out.append({"type": "image_url", "image_url": img})
+                        continue
+                    if isinstance(img, Mapping) and isinstance(img.get("url"), str) and img["url"].strip():
+                        out.append({"type": "image_url", "image_url": dict(img)})
+                        continue
+                if block_type == "tool_use":
+                    block_id = str(item.get("id") or "").strip()
+                    if (
+                        represented_tool_call_ids is not None
+                        and block_id
+                        and block_id in represented_tool_call_ids
+                    ):
+                        continue
+                    raise UnsupportedMessageContentError(
+                        "Unrepresented 'tool_use' content block cannot be projected safely."
+                    )
+                if block_type in _STRIPPABLE_PROVIDER_BLOCK_TYPES:
+                    continue
+                raise UnsupportedMessageContentError(
+                    f"Unsupported message content block type '{block_type or '<unknown>'}' "
+                    "cannot be projected safely."
+                )
+            raise UnsupportedMessageContentError(
+                f"Unsupported message content item of type '{type(item).__name__}' "
+                "cannot be projected safely."
+            )
+        if all(
+            isinstance(part, str) or (isinstance(part, dict) and part.get("type") == "text")
+            for part in out
+        ):
+            return "\n".join(
+                part if isinstance(part, str) else str(part["text"]) for part in out
+            )
+        return out
+    raise UnsupportedMessageContentError(
+        f"Unsupported message content type '{type(content).__name__}' cannot be projected safely."
+    )
+
+
+def _portable_tool_call_id(raw_id: str, used_ids: set[str]) -> str:
+    """Return a portable <=40-char alphanumeric/underscore/dash tool_call_id."""
+    cleaned = raw_id.strip()
+    if _PORTABLE_TOOL_CALL_ID_RE.fullmatch(cleaned) and cleaned not in used_ids:
+        used_ids.add(cleaned)
+        return cleaned
+    seed = cleaned
+    for attempt in range(100):
+        suffix = f":{attempt}" if attempt else ""
+        digest = hashlib.sha256(f"{seed}{suffix}".encode()).hexdigest()[:16]
+        candidate = f"tc_{digest}"
+        if candidate not in used_ids:
+            used_ids.add(candidate)
+            return candidate
+    raise PromptBudgetError("Failed to allocate unique portable tool_call_id.")
+
+
+def _project_portable_other_message(msg: BaseMessage) -> BaseMessage:
+    """Normalize standard non-AI/non-Tool messages or reject unsupported message types."""
+    if isinstance(msg, (HumanMessage, ChatMessage, SystemMessage)):
+        return msg.model_copy(
+            update={
+                "content": _normalize_portable_content(msg.content),
+                "additional_kwargs": {},
+                "response_metadata": {},
+            }
+        )
+    raise UnsupportedMessageContentError(
+        f"Unsupported message type '{type(msg).__name__}' cannot be projected safely."
+    )
+
+
+def _project_portable_group(group: MessageGroup, used_ids: set[str]) -> list[BaseMessage]:
+    """Return portable copies of messages in a group without mutating checkpoint objects."""
+    if not group.messages:
+        return []
+    first = group.messages[0]
+    if isinstance(first, HumanMessage):
+        return [_project_portable_other_message(first)]
+
+    if isinstance(first, AIMessage):
+        raw_calls = getattr(first, "tool_calls", None) or []
+        id_map: dict[str, str] = {}
+        portable_calls: list[dict[str, Any]] = []
+        for call in raw_calls:
+            if not isinstance(call, Mapping):
+                continue
+            orig_id = str(call.get("id") or "").strip()
+            if not orig_id:
+                raise PromptBudgetError("AIMessage tool call is missing a non-empty id.")
+            if orig_id in id_map:
+                raise PromptBudgetError(f"Duplicate tool_call_id '{orig_id}' within AIMessage.")
+            new_id = _portable_tool_call_id(orig_id, used_ids)
+            id_map[orig_id] = new_id
+            portable_calls.append(
+                {
+                    "id": new_id,
+                    "name": str(call.get("name") or ""),
+                    "args": dict(call.get("args") or {})
+                    if isinstance(call.get("args"), Mapping)
+                    else {},
+                    "type": "tool_call",
+                }
+            )
+        ai_content = _normalize_portable_content(
+            first.content,
+            represented_tool_call_ids=set(id_map.keys()),
+        )
+        ai_copy = AIMessage(
+            content=ai_content,
+            tool_calls=portable_calls,
+            id=first.id,
+            name=first.name,
+        )
+        out: list[BaseMessage] = [ai_copy]
+        for msg in group.messages[1:]:
+            if isinstance(msg, ToolMessage):
+                orig_tid = str(getattr(msg, "tool_call_id", "") or "").strip()
+                mapped_tid = id_map.get(orig_tid, orig_tid)
+                out.append(
+                    msg.model_copy(
+                        update={
+                            "tool_call_id": mapped_tid,
+                            "content": _normalize_portable_content(msg.content),
+                            "additional_kwargs": {},
+                            "response_metadata": {},
+                        }
+                    )
+                )
+            else:
+                out.append(_project_portable_other_message(msg))
+        return out
+
+    return [_project_portable_other_message(msg) for msg in group.messages]
 
 
 @dataclass(frozen=True)
@@ -574,9 +746,12 @@ def build_model_messages(
     retained_prior.reverse()
 
     projected: list[BaseMessage] = [system_message]
+    used_tool_ids: set[str] = set()
     for turn in retained_prior:
-        projected.extend(turn.all_messages())
-    projected.extend(current_msgs)
+        for grp in turn.groups:
+            projected.extend(_project_portable_group(grp, used_tool_ids))
+    for grp in current_turn.groups:
+        projected.extend(_project_portable_group(grp, used_tool_ids))
 
     final_chars = sum(estimate_message_chars(m) for m in projected)
     if final_chars + safety_margin_chars > max_prompt_chars:
