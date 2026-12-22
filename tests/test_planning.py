@@ -910,3 +910,90 @@ def test_phase9d3_interrupted_tools_not_replayed_and_malformed_legacy_plan_safe(
         assert format_task_plan(skyre.get_thread_plan(malformed_cfg)) == "No active task plan for this thread."
     finally:
         os.chdir(orig_cwd)
+
+
+def test_phase13_2_engineering_plan_simple_vs_complex_bounds_and_preservation(
+    tmp_path: Path,
+) -> None:
+    from agent.planning import (
+        MAX_PLAN_FORMAT_CHARS,
+        MAX_PLAN_RISKS,
+        PlanValidationError,
+        TaskPlan,
+        create_task_plan,
+        format_task_plan,
+        update_task_plan_step,
+    )
+    from agent.prompts import build_system_prompt
+
+    # 1. Simple task stays compact without engineering-metadata bloat
+    simple = create_task_plan("Fix typo in README", ["Update typo in README.md"])
+    simple_text = format_task_plan(simple)
+    assert "Goal: Fix typo in README" in simple_text
+    assert "Assumptions / Open Questions:" not in simple_text
+    assert "Risks & Compatibility:" not in simple_text
+    assert "Verification Strategy:" not in simple_text
+    assert "Completion Criteria:" not in simple_text
+
+    # 2. Complex engineering plan carries risks, assumptions, verification_strategy, completion_criteria
+    complex_plan = create_task_plan(
+        "Refactor auth token validation",
+        [
+            {
+                "id": "inspect",
+                "title": "Inspect token validator and callers",
+                "target_files": ["src/auth.py", "tests/test_auth.py"],
+                "verification": "symbol_references confirms all callers",
+            },
+            {
+                "id": "implement",
+                "title": "Update token expiry check",
+                "depends_on": ["inspect"],
+                "target_files": ["src/auth.py"],
+                "verification": "run_pytest tests/test_auth.py",
+            },
+        ],
+        risks=["Backward compatibility for legacy token format"],
+        assumptions=["Clock skew tolerance of 30s is acceptable"],
+        verification_strategy="Run pytest, pyright, and ruff on src/auth.py and tests/test_auth.py",
+        completion_criteria="All auth tests pass and pyright/ruff report 0 issues",
+    )
+    roundtrip = TaskPlan.from_dict(complex_plan.to_dict())
+    assert roundtrip == complex_plan
+
+    # update_task_plan_step preserves engineering metadata
+    updated = update_task_plan_step(complex_plan, "inspect", "completed", note="Checked 3 callers")
+    assert updated.risks == complex_plan.risks
+    assert updated.assumptions == complex_plan.assumptions
+    assert updated.verification_strategy == complex_plan.verification_strategy
+    assert updated.completion_criteria == complex_plan.completion_criteria
+
+    formatted = format_task_plan(updated)
+    assert "Assumptions / Open Questions:" in formatted
+    assert "Clock skew tolerance of 30s is acceptable" in formatted
+    assert "Risks & Compatibility:" in formatted
+    assert "Backward compatibility for legacy token format" in formatted
+    assert "Verification Strategy: Run pytest, pyright, and ruff" in formatted
+    assert "Completion Criteria: All auth tests pass" in formatted
+
+    # 3. Bounds enforced cleanly
+    with pytest.raises(PlanValidationError, match="risks cannot exceed"):
+        create_task_plan(
+            "Too many risks",
+            ["step 1"],
+            risks=[f"risk {i}" for i in range(MAX_PLAN_RISKS + 1)],
+        )
+
+    huge_plan = create_task_plan(
+        "Large plan formatting bound",
+        [{"id": f"s{i}", "title": "A" * 180, "verification": "B" * 180} for i in range(20)],
+        risks=["R" * 220 for _ in range(10)],
+        assumptions=["U" * 220 for _ in range(10)],
+    )
+    bounded_text = format_task_plan(huge_plan)
+    assert len(bounded_text) <= MAX_PLAN_FORMAT_CHARS
+    assert f"plan truncated at {MAX_PLAN_FORMAT_CHARS} chars" in bounded_text
+
+    # 4. System prompt preserves planning-vs-approval separation
+    sys_msg = build_system_prompt(tmp_path)
+    assert "Creating a plan never grants permission to execute approval-gated tools" in str(sys_msg.content)

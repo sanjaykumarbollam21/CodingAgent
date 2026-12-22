@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -1508,6 +1509,16 @@ def test_non_interactive_services_error_interrupt_and_invalid_response_paths(
     assert len(run_events) == 3
 
     # 2. resume_turn_service: ordinary exception & KeyboardInterrupt + record_exception_trace toggle
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        ctx.graph,
+        "get_state",
+        lambda *_a, **_kw: SimpleNamespace(
+            tasks=(SimpleNamespace(interrupts=(SimpleNamespace(value=[{"tool": "write_file", "args": {}}]),)),),
+            next=(),
+        ),
+    )
     cfg_res_no_trace = agent.build_run_config(thread_id="svc-err-res-notrace")
     monkeypatch.setattr(
         ctx.graph,
@@ -1653,3 +1664,548 @@ def test_startup_recovery_compatibility_for_pending_tools_and_errors(
     shown_err = agent._inspect_and_recover_session(cfg_err, "rec-err-1", runtime_context=ctx)
     assert isinstance(shown_err, int)
     assert "Resume error:" in capsys.readouterr().out
+
+
+def test_concurrency_serialization_independent_threads_and_duplicate_resumes(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import threading
+
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    repo = tmp_path / "conc_repo"
+    repo.mkdir()
+    (repo / "f.py").write_text("x = 1\n", encoding="utf-8")
+
+    agent, fake_model = _setup_workspace_agent(
+        tmp_path,
+        monkeypatch,
+        [
+            AIMessage(content="ok 1"),
+            AIMessage(content="ok 2"),
+            AIMessage(content="ok 3"),
+            AIMessage(content="ok 4"),
+        ],
+    )
+    agent.configure_workspace(repo)
+    ctx = agent.CURRENT_RUNTIME_CONTEXT
+    assert ctx is not None
+
+    # 1. Concurrent same-thread turns serialize without overlapping invoke()
+    active_same = 0
+    max_same = 0
+    same_entered = threading.Event()
+    same_release = threading.Event()
+    count_lock = threading.Lock()
+    orig_invoke = ctx.graph.invoke
+
+    def _controlled_invoke(inp, config, *args, **kwargs):
+        nonlocal active_same, max_same
+        with count_lock:
+            active_same += 1
+            max_same = max(max_same, active_same)
+            first_call = active_same == 1 and not same_entered.is_set()
+            if first_call:
+                same_entered.set()
+        if first_call:
+            assert same_release.wait(timeout=5.0)
+        try:
+            return orig_invoke(inp, config, *args, **kwargs)
+        finally:
+            with count_lock:
+                active_same -= 1
+
+    monkeypatch.setattr(ctx.graph, "invoke", _controlled_invoke)
+    cfg_same = agent.build_run_config(thread_id="conc-same")
+    same_results: list[Any] = []
+
+    def _run_same(prompt: str) -> None:
+        same_results.append(agent.run_turn_service(prompt, cfg_same, runtime_context=ctx))
+
+    t1 = threading.Thread(target=_run_same, args=("turn 1",))
+    t2 = threading.Thread(target=_run_same, args=("turn 2",))
+    t1.start()
+    assert same_entered.wait(timeout=5.0)
+    t2.start()
+    same_release.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert max_same == 1
+    assert len(same_results) == 2
+    assert all(r.status == "completed" for r in same_results)
+    assert not agent._THREAD_LOCK_REGISTRY._entries
+
+    # 2. Independent thread IDs execute concurrently (Barrier(2) proves overlap)
+    barrier = threading.Barrier(2, timeout=5.0)
+
+    def _barrier_invoke(inp, config, *args, **kwargs):
+        barrier.wait()
+        return orig_invoke(inp, config, *args, **kwargs)
+
+    monkeypatch.setattr(ctx.graph, "invoke", _barrier_invoke)
+    cfg_ind_a = agent.build_run_config(thread_id="conc-ind-a")
+    cfg_ind_b = agent.build_run_config(thread_id="conc-ind-b")
+    ind_results: list[Any] = []
+
+    def _run_ind(cfg) -> None:
+        ind_results.append(agent.run_turn_service("parallel", cfg, runtime_context=ctx))
+
+    ta = threading.Thread(target=_run_ind, args=(cfg_ind_a,))
+    tb = threading.Thread(target=_run_ind, args=(cfg_ind_b,))
+    ta.start()
+    tb.start()
+    ta.join(timeout=5.0)
+    tb.join(timeout=5.0)
+    assert len(ind_results) == 2
+    assert all(r.status == "completed" for r in ind_results)
+
+    # 3. Duplicate approval resumes are rejected without invoking the graph twice
+    monkeypatch.setattr(ctx.graph, "invoke", orig_invoke)
+    fake_model.invoke.side_effect = [
+        AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "id": "dup_c1",
+                    "name": "edit_file",
+                    "args": {"file_path": "f.py", "old_text": "x = 1", "new_text": "x = 2"},
+                }
+            ],
+        ),
+        AIMessage(content="approved done"),
+    ]
+    cfg_dup = agent.build_run_config(thread_id="conc-dup-app")
+    paused = agent.run_turn_service("edit f.py", cfg_dup, runtime_context=ctx)
+    assert paused.status == "interrupted"
+
+    resume_entered = threading.Event()
+    resume_release = threading.Event()
+    resume_invoke_calls = 0
+
+    def _gated_resume_invoke(inp, config, *args, **kwargs):
+        nonlocal resume_invoke_calls
+        resume_invoke_calls += 1
+        resume_entered.set()
+        assert resume_release.wait(timeout=5.0)
+        return orig_invoke(inp, config, *args, **kwargs)
+
+    monkeypatch.setattr(ctx.graph, "invoke", _gated_resume_invoke)
+    dup_results: list[Any] = []
+
+    def _do_resume() -> None:
+        dup_results.append(
+            agent.resume_turn_service(cfg_dup, decisions={"dup_c1": "yes"}, runtime_context=ctx)
+        )
+
+    r1 = threading.Thread(target=_do_resume)
+    r2 = threading.Thread(target=_do_resume)
+    r1.start()
+    assert resume_entered.wait(timeout=5.0)
+    r2.start()
+    resume_release.set()
+    r1.join(timeout=5.0)
+    r2.join(timeout=5.0)
+    assert resume_invoke_calls == 1
+    assert sorted(r.status for r in dup_results) == ["completed", "error"]
+    err_res = next(r for r in dup_results if r.status == "error")
+    assert err_res.error_category == "no_pending_interrupt"
+
+    # 4. Duplicate interrupted-tool resumes are rejected
+    monkeypatch.setattr(ctx.graph, "invoke", orig_invoke)
+    cfg_dup_tools = agent.build_run_config(thread_id="conc-dup-tools")
+    ctx.graph.update_state(
+        cfg_dup_tools,
+        {
+            "messages": [
+                HumanMessage(content="write g.txt"),
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "dup_t1",
+                            "name": "write_file",
+                            "args": {"file_path": "g.txt", "text": "g"},
+                        }
+                    ],
+                ),
+            ]
+        },
+        as_node="human_review",
+    )
+    fake_model.invoke.side_effect = [AIMessage(content="tools done")]
+    tool_calls_count = 0
+    tool_entered = threading.Event()
+    tool_release = threading.Event()
+
+    def _gated_tool_invoke(inp, config, *args, **kwargs):
+        nonlocal tool_calls_count
+        tool_calls_count += 1
+        tool_entered.set()
+        assert tool_release.wait(timeout=5.0)
+        return orig_invoke(inp, config, *args, **kwargs)
+
+    monkeypatch.setattr(ctx.graph, "invoke", _gated_tool_invoke)
+    dup_tool_results: list[Any] = []
+
+    def _do_tool_resume() -> None:
+        dup_tool_results.append(
+            agent.resume_turn_service(
+                cfg_dup_tools,
+                resume_interrupted_tools=True,
+                runtime_context=ctx,
+            )
+        )
+
+    rt1 = threading.Thread(target=_do_tool_resume)
+    rt2 = threading.Thread(target=_do_tool_resume)
+    rt1.start()
+    assert tool_entered.wait(timeout=5.0)
+    rt2.start()
+    tool_release.set()
+    rt1.join(timeout=5.0)
+    rt2.join(timeout=5.0)
+    assert tool_calls_count == 1
+    assert sorted(r.status for r in dup_tool_results) == ["completed", "error"]
+    err_tool = next(r for r in dup_tool_results if r.status == "error")
+    assert err_tool.error_category == "no_interrupted_tools"
+    assert not agent._THREAD_LOCK_REGISTRY._entries
+
+
+def test_rollback_clear_exception_and_keyboard_interrupt_lock_safety(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import threading
+
+    from langchain_core.messages import AIMessage
+
+    repo = tmp_path / "lock_safety_repo"
+    repo.mkdir()
+    (repo / "a.py").write_text("v = 1\n", encoding="utf-8")
+
+    agent, fake_model = _setup_workspace_agent(
+        tmp_path,
+        monkeypatch,
+        [
+            AIMessage(content="ok 1"),
+            AIMessage(content="ok 2"),
+            AIMessage(content="ok 3"),
+            AIMessage(content="ok 4"),
+        ],
+    )
+    agent.configure_workspace(repo)
+    ctx = agent.CURRENT_RUNTIME_CONTEXT
+    assert ctx is not None
+
+    # 5 & 6. Rollback and clear_conversation serialize against active execution
+    fake_model.invoke.side_effect = [
+        AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "id": "ls_1",
+                    "name": "edit_file",
+                    "args": {"file_path": "a.py", "old_text": "v = 1", "new_text": "v = 2"},
+                }
+            ],
+        ),
+        AIMessage(content="edited"),
+        AIMessage(content="second turn"),
+    ]
+    cfg = agent.build_run_config(thread_id="lock-safe-1")
+    assert agent.run_turn_service("edit a", cfg, runtime_context=ctx).status == "interrupted"
+    assert agent.resume_turn_service(cfg, decisions={"ls_1": "yes"}, runtime_context=ctx).status == "completed"
+
+    orig_invoke = ctx.graph.invoke
+    turn_entered = threading.Event()
+    turn_release = threading.Event()
+    events: list[str] = []
+
+    def _slow_turn(inp, config, *args, **kwargs):
+        events.append("turn_start")
+        turn_entered.set()
+        assert turn_release.wait(timeout=5.0)
+        res = orig_invoke(inp, config, *args, **kwargs)
+        events.append("turn_end")
+        return res
+
+    monkeypatch.setattr(ctx.graph, "invoke", _slow_turn)
+    t_turn = threading.Thread(target=lambda: agent.run_turn_service("t2", cfg, runtime_context=ctx))
+    t_turn.start()
+    assert turn_entered.wait(timeout=5.0)
+
+    def _do_rb() -> None:
+        agent.execute_rollback_service(cfg, "a.py", runtime_context=ctx)
+        events.append("rb_done")
+
+    def _do_clear() -> None:
+        agent.clear_conversation("lock-safe-1", runtime_context=ctx)
+        events.append("clear_done")
+
+    t_rb = threading.Thread(target=_do_rb)
+    t_clr = threading.Thread(target=_do_clear)
+    t_rb.start()
+    t_clr.start()
+    turn_release.set()
+    t_turn.join(timeout=5.0)
+    t_rb.join(timeout=5.0)
+    t_clr.join(timeout=5.0)
+    assert events.index("turn_end") < events.index("rb_done")
+    assert events.index("turn_end") < events.index("clear_done")
+    assert not agent._THREAD_LOCK_REGISTRY._entries
+
+    # 7. Exceptions release locks and restore ref counts
+    monkeypatch.setattr(
+        ctx.graph,
+        "invoke",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    err_res = agent.run_turn_service("boom", cfg, runtime_context=ctx)
+    assert err_res.status == "error"
+    assert not agent._THREAD_LOCK_REGISTRY._entries
+
+    # 8. KeyboardInterrupt during lock acquisition does not release an unacquired lock
+    registry = agent._ThreadExecutionLockRegistry()
+
+    class _FakeLock:
+        def __init__(self) -> None:
+            self.release_calls = 0
+
+        def acquire(self) -> bool:
+            raise KeyboardInterrupt()
+
+        def release(self) -> None:
+            self.release_calls += 1
+
+    fake_lock = _FakeLock()
+    key = ("ws-ki", "tid-ki")
+    registry._entries[key] = agent._ThreadLockEntry(lock=fake_lock, ref_count=0)  # type: ignore[arg-type]
+    with pytest.raises(KeyboardInterrupt), registry.acquire("ws-ki", "tid-ki"):
+        pass
+    assert fake_lock.release_calls == 0
+    assert key not in registry._entries
+
+
+def test_runtime_lifecycle_gate_reconfig_waits_and_fails_closed_for_waiters(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import threading
+
+    from langchain_core.messages import AIMessage
+
+    from agent.persistence import WorkspaceIsolationError
+
+    repo_a = tmp_path / "gate_repo_a"
+    repo_b = tmp_path / "gate_repo_b"
+    repo_a.mkdir()
+    repo_b.mkdir()
+
+    agent, _ = _setup_workspace_agent(
+        tmp_path,
+        monkeypatch,
+        [AIMessage(content="ok a"), AIMessage(content="ok b")],
+    )
+    agent.configure_workspace(repo_a)
+    ctx_a = agent.CURRENT_RUNTIME_CONTEXT
+    assert ctx_a is not None
+    cfg_a = agent.build_run_config(thread_id="gate-t1")
+
+    # 9 & 10. Workspace reconfiguration waits for active service op, and waiting caller fails closed
+    op_entered = threading.Event()
+    op_release = threading.Event()
+    order: list[str] = []
+    orig_invoke = ctx_a.graph.invoke
+
+    def _blocking_invoke(inp, config, *args, **kwargs):
+        order.append("op1_start")
+        op_entered.set()
+        assert op_release.wait(timeout=5.0)
+        res = orig_invoke(inp, config, *args, **kwargs)
+        order.append("op1_end")
+        return res
+
+    monkeypatch.setattr(ctx_a.graph, "invoke", _blocking_invoke)
+    op1_res: list[Any] = []
+    waiter_exc: list[BaseException] = []
+
+    import time
+
+    t_op1 = threading.Thread(
+        target=lambda: op1_res.append(agent.run_turn_service("first", cfg_a, runtime_context=ctx_a))
+    )
+    t_reconfig: threading.Thread | None = None
+    t_waiter: threading.Thread | None = None
+
+    def _reconfig() -> None:
+        agent.configure_workspace(repo_b)
+        order.append("reconfig_done")
+
+    def _waiting_op() -> None:
+        try:
+            agent.run_turn_service("stale waiter", cfg_a, runtime_context=ctx_a)
+        except BaseException as exc:  # noqa: BLE001
+            waiter_exc.append(exc)
+
+    try:
+        t_op1.start()
+        assert op_entered.wait(timeout=5.0)
+
+        # Start reconfiguration (writer waits for op1 to exit shared()), then a waiting reader
+        t_reconfig = threading.Thread(target=_reconfig)
+        t_reconfig.start()
+
+        # Wait until writer is registered as waiting before launching waiter
+        wait_stop = threading.Event()
+        wait_deadline = time.monotonic() + 5.0
+        while agent._RUNTIME_LIFECYCLE_GATE._waiting_writers == 0:
+            if time.monotonic() >= wait_deadline:
+                raise AssertionError("Timed out waiting for lifecycle writer to register")
+            wait_stop.wait(0.005)
+        t_waiter = threading.Thread(target=_waiting_op)
+        t_waiter.start()
+    finally:
+        op_release.set()
+        threads = (("t_op1", t_op1), ("t_reconfig", t_reconfig), ("t_waiter", t_waiter))
+        for _label, thr in threads:
+            if thr is not None and thr.is_alive():
+                thr.join(timeout=5.0)
+        for label, thr in threads:
+            if thr is not None:
+                assert not thr.is_alive(), f"Worker thread '{label}' did not terminate within timeout"
+
+    assert op1_res[0].status == "completed"
+    assert order == ["op1_start", "op1_end", "reconfig_done"]
+    assert len(waiter_exc) == 1 and isinstance(waiter_exc[0], WorkspaceIsolationError)
+    assert agent._RUNTIME_LIFECYCLE_GATE._active_ops == 0
+
+    # 11. Read-only checkpoint operations protected against concurrent runtime replacement
+    ctx_b = agent.CURRENT_RUNTIME_CONTEXT
+    assert ctx_b is not None
+    cfg_b = agent.build_run_config(thread_id="gate-ro")
+    ro_entered = threading.Event()
+    ro_release = threading.Event()
+    ro_order: list[str] = []
+    orig_get_state = ctx_b.graph.get_state
+
+    def _slow_get_state(config, *args, **kwargs):
+        ro_order.append("ro_start")
+        ro_entered.set()
+        assert ro_release.wait(timeout=5.0)
+        res = orig_get_state(config, *args, **kwargs)
+        ro_order.append("ro_end")
+        return res
+
+    monkeypatch.setattr(ctx_b.graph, "get_state", _slow_get_state)
+    t_ro = threading.Thread(
+        target=lambda: agent.get_pending_approvals_service(cfg_b, runtime_context=ctx_b)
+    )
+    t_ro.start()
+    assert ro_entered.wait(timeout=5.0)
+    t_reconfig_2 = threading.Thread(
+        target=lambda: (agent.configure_workspace(repo_a), ro_order.append("reconfig2_done"))
+    )
+    t_reconfig_2.start()
+    ro_release.set()
+    t_ro.join(timeout=5.0)
+    t_reconfig_2.join(timeout=5.0)
+    assert ro_order == ["ro_start", "ro_end", "reconfig2_done"]
+
+    # 12. Nested shared() access does not deadlock even when a writer is queued
+    gate = agent._RuntimeLifecycleGate()
+    with gate.shared():
+        gate._waiting_writers += 1
+        try:
+            with gate.shared():
+                assert gate._active_ops == 1
+        finally:
+            gate._waiting_writers -= 1
+    assert gate._active_ops == 0
+
+
+def test_clear_thread_service_behavior_isolation_and_persistence_errors(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from langchain_core.messages import AIMessage
+
+    from agent.persistence import PersistenceError, WorkspaceIsolationError
+
+    repo_a = tmp_path / "clear_svc_a"
+    repo_b = tmp_path / "clear_svc_b"
+    repo_a.mkdir()
+    repo_b.mkdir()
+    (repo_a / "keep.txt").write_text("keep me\n", encoding="utf-8")
+
+    agent, _fake_model = _setup_workspace_agent(
+        tmp_path,
+        monkeypatch,
+        [AIMessage(content="ok 1"), AIMessage(content="ok 2")],
+    )
+    agent.configure_workspace(repo_a)
+    ctx_a = agent.CURRENT_RUNTIME_CONTEXT
+    assert ctx_a is not None
+
+    cfg_1 = agent.build_run_config(thread_id="svc-t1", runtime_context=ctx_a)
+    cfg_2 = agent.build_run_config(thread_id="svc-t2", runtime_context=ctx_a)
+    assert agent.run_turn_service("turn 1", cfg_1, runtime_context=ctx_a).status == "completed"
+    assert agent.run_turn_service("turn 2", cfg_2, runtime_context=ctx_a).status == "completed"
+
+    ctx_a.permission_store.allow("svc-t1", ("read_file", "{}"), workspace_id=ctx_a.workspace_id)
+    ctx_a.runtime_trace_store.record(
+        "svc-t1",
+        turn_anchor="h1",
+        event_type="llm_error",
+        outcome="error",
+        summary="err 1",
+        workspace_id=ctx_a.workspace_id,
+    )
+
+    # 1. Service clears target thread and preserves workspace files & other threads
+    res = agent.clear_thread_service(cfg_1, runtime_context=ctx_a)
+    assert res.ok is True
+    assert res.thread_id == "svc-t1"
+    assert "svc-t1" in res.message
+    assert agent.get_thread_diagnostics(cfg_1, runtime_context=ctx_a).thread.has_checkpoint is False
+    assert not ctx_a.permission_store.allowed_for("svc-t1", workspace_id=ctx_a.workspace_id)
+    assert not ctx_a.runtime_trace_store.get_events("svc-t1", workspace_id=ctx_a.workspace_id)
+    assert agent.get_thread_diagnostics(cfg_2, runtime_context=ctx_a).thread.has_checkpoint is True
+    assert (repo_a / "keep.txt").read_text(encoding="utf-8") == "keep me\n"
+
+    # 2. Idempotent clear on already-cleared thread
+    res_again = agent.clear_thread_service(cfg_1, runtime_context=ctx_a)
+    assert res_again.ok is True
+
+    # 3. PersistenceError propagates and retains in-memory permission & trace stores
+    ctx_a.permission_store.allow("svc-t2", ("read_file", "{}"), workspace_id=ctx_a.workspace_id)
+    ctx_a.runtime_trace_store.record(
+        "svc-t2",
+        turn_anchor="h2",
+        event_type="llm_error",
+        outcome="error",
+        summary="err 2",
+        workspace_id=ctx_a.workspace_id,
+    )
+
+    def _fail_delete(_tid: str) -> None:
+        raise PersistenceError("disk delete failed")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ctx_a.checkpointer, "delete_thread", _fail_delete)
+        with pytest.raises(PersistenceError, match="disk delete failed"):
+            agent.clear_thread_service(cfg_2, runtime_context=ctx_a)
+        assert ctx_a.permission_store.allowed_for("svc-t2", workspace_id=ctx_a.workspace_id)
+        assert ctx_a.runtime_trace_store.get_events("svc-t2", workspace_id=ctx_a.workspace_id)
+
+        # CLI wrapper catches PersistenceError and prints to console without clearing stores
+        agent.clear_conversation("svc-t2", runtime_context=ctx_a)
+        out = capsys.readouterr().out
+        assert "disk delete failed" in out or "Persistence" in out
+        assert ctx_a.permission_store.allowed_for("svc-t2", workspace_id=ctx_a.workspace_id)
+        assert ctx_a.runtime_trace_store.get_events("svc-t2", workspace_id=ctx_a.workspace_id)
+
+    # 4. Stale RuntimeContext & cross-workspace config fail with WorkspaceIsolationError
+    agent.configure_workspace(repo_b)
+    ctx_b = agent.CURRENT_RUNTIME_CONTEXT
+    assert ctx_b is not None
+    with pytest.raises(WorkspaceIsolationError):
+        agent.clear_thread_service(cfg_2, runtime_context=ctx_a)
+    with pytest.raises(WorkspaceIsolationError):
+        agent.clear_thread_service(cfg_2, runtime_context=ctx_b)

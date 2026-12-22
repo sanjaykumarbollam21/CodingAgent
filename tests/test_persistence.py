@@ -436,3 +436,66 @@ def test_startup_recovery_propagates_workspace_isolation_error(
         agent._close_active_checkpointer()
     finally:
         os.chdir(orig_cwd)
+
+
+def test_phase15_4_lockfile_consistency_and_ci_alignment() -> None:
+    import re
+
+    root = Path(__file__).resolve().parent.parent
+    lock_lines = (root / "requirements.lock").read_text(encoding="utf-8").splitlines()
+    locked: dict[str, str] = {}
+    for line in lock_lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        m = re.match(r"^([A-Za-z0-9_.-]+)==([^\s]+)$", stripped)
+        assert m is not None, f"Unpinned or malformed lockfile line: {line!r}"
+        locked[m.group(1).lower().replace("_", "-")] = m.group(2)
+
+    for req_file in ("requirements.txt", "requirements-dev.txt"):
+        for raw in (root / req_file).read_text(encoding="utf-8").splitlines():
+            item = raw.strip()
+            if not item or item.startswith(("#", "-r ")):
+                continue
+            pkg_name = re.split(r"[<>=!~]", item, maxsplit=1)[0].strip().lower().replace("_", "-")
+            assert pkg_name in locked, f"{pkg_name} from {req_file} missing from requirements.lock"
+
+    ci_text = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "requirements.lock" in ci_text
+    assert "pip check" in ci_text
+
+
+def test_phase15_4_persistence_state_permissions_and_oserror_safety(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from agent.persistence import (
+        _harden_state_permissions,
+        create_sqlite_checkpointer,
+        default_checkpoint_db_path,
+    )
+
+    db_path = default_checkpoint_db_path(tmp_path)
+    saver = create_sqlite_checkpointer(db_path=db_path, workspace_id="ws-perm-1")
+    saver.close()
+    assert db_path.exists()
+
+    # Simulate sidecar files and chmod failure safety
+    wal = db_path.with_name(f"{db_path.name}-wal")
+    shm = db_path.with_name(f"{db_path.name}-shm")
+    wal.write_bytes(b"")
+    shm.write_bytes(b"")
+
+    monkeypatch.setattr(os, "name", "posix")
+    seen_chmods: list[tuple[str, int]] = []
+
+    def _fake_chmod(path, mode):
+        seen_chmods.append((str(path), mode))
+        if str(path) == str(wal):
+            raise OSError("simulated chmod failure")
+
+    monkeypatch.setattr(os, "chmod", _fake_chmod)
+    _harden_state_permissions(db_path)
+
+    assert (str(db_path.parent), 0o700) in seen_chmods
+    assert (str(db_path), 0o600) in seen_chmods
+    assert (str(shm), 0o600) in seen_chmods

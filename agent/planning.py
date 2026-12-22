@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Annotated, Any, Literal
 
@@ -35,6 +35,11 @@ MAX_STEP_DEPENDS_ON = 20
 MAX_STEP_TARGET_FILES = 20
 MAX_TARGET_FILE_CHARS = 260
 MAX_VERIFICATION_CHARS = 200
+MAX_PLAN_RISKS = 10
+MAX_PLAN_ASSUMPTIONS = 10
+MAX_PLAN_NOTE_ITEM_CHARS = 240
+MAX_COMPLETION_CRITERIA_CHARS = 300
+MAX_PLAN_FORMAT_CHARS = 6000
 
 _STATUS_MARKERS: dict[PlanStatus, str] = {
     "pending": "[ ] PENDING",
@@ -245,12 +250,25 @@ class TaskPlan:
 
     goal: str
     steps: tuple[PlanStep, ...]
+    risks: tuple[str, ...] = ()
+    assumptions: tuple[str, ...] = ()
+    verification_strategy: str = ""
+    completion_criteria: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "goal": self.goal,
             "steps": [step.to_dict() for step in self.steps],
         }
+        if self.risks:
+            out["risks"] = list(self.risks)
+        if self.assumptions:
+            out["assumptions"] = list(self.assumptions)
+        if self.verification_strategy:
+            out["verification_strategy"] = self.verification_strategy
+        if self.completion_criteria:
+            out["completion_criteria"] = self.completion_criteria
+        return out
 
     @classmethod
     def from_dict(cls, data: Any) -> TaskPlan:
@@ -275,10 +293,46 @@ class TaskPlan:
             seen_ids.add(step.id)
             parsed_steps.append(step)
         _validate_plan_dependencies(parsed_steps)
-        return cls(goal=goal, steps=tuple(parsed_steps))
+
+        risks = _parse_str_tuple(
+            data.get("risks"),
+            "risks",
+            MAX_PLAN_RISKS,
+            lambda x: _sanitize_text(x, "risk entry", MAX_PLAN_NOTE_ITEM_CHARS),
+        )
+        assumptions = _parse_str_tuple(
+            data.get("assumptions"),
+            "assumptions",
+            MAX_PLAN_ASSUMPTIONS,
+            lambda x: _sanitize_text(x, "assumption entry", MAX_PLAN_NOTE_ITEM_CHARS),
+        )
+        raw_vs = data.get("verification_strategy", "")
+        verification_strategy = "" if raw_vs is None else _sanitize_text(
+            raw_vs, "verification_strategy", MAX_VERIFICATION_CHARS, allow_empty=True
+        )
+        raw_cc = data.get("completion_criteria", "")
+        completion_criteria = "" if raw_cc is None else _sanitize_text(
+            raw_cc, "completion_criteria", MAX_COMPLETION_CRITERIA_CHARS, allow_empty=True
+        )
+        return cls(
+            goal=goal,
+            steps=tuple(parsed_steps),
+            risks=risks,
+            assumptions=assumptions,
+            verification_strategy=verification_strategy,
+            completion_criteria=completion_criteria,
+        )
 
 
-def create_task_plan(goal: str, steps: Sequence[str | Mapping[str, Any]]) -> TaskPlan:
+def create_task_plan(
+    goal: str,
+    steps: Sequence[str | Mapping[str, Any]],
+    *,
+    risks: Sequence[str] | None = None,
+    assumptions: Sequence[str] | None = None,
+    verification_strategy: str | None = None,
+    completion_criteria: str | None = None,
+) -> TaskPlan:
     """Create a validated TaskPlan with all steps initialized as pending."""
     clean_goal = _sanitize_text(goal, "goal", MAX_GOAL_CHARS)
     if not isinstance(steps, Sequence) or isinstance(steps, (str, bytes)):
@@ -343,8 +397,33 @@ def create_task_plan(goal: str, steps: Sequence[str | Mapping[str, Any]]) -> Tas
         seen_ids.add(step.id)
         plan_steps.append(step)
 
+    clean_risks = _parse_str_tuple(
+        risks,
+        "risks",
+        MAX_PLAN_RISKS,
+        lambda x: _sanitize_text(x, "risk entry", MAX_PLAN_NOTE_ITEM_CHARS),
+    )
+    clean_assumptions = _parse_str_tuple(
+        assumptions,
+        "assumptions",
+        MAX_PLAN_ASSUMPTIONS,
+        lambda x: _sanitize_text(x, "assumption entry", MAX_PLAN_NOTE_ITEM_CHARS),
+    )
+    clean_vs = "" if verification_strategy is None else _sanitize_text(
+        verification_strategy, "verification_strategy", MAX_VERIFICATION_CHARS, allow_empty=True
+    )
+    clean_cc = "" if completion_criteria is None else _sanitize_text(
+        completion_criteria, "completion_criteria", MAX_COMPLETION_CRITERIA_CHARS, allow_empty=True
+    )
     _validate_plan_dependencies(plan_steps)
-    return TaskPlan(goal=clean_goal, steps=tuple(plan_steps))
+    return TaskPlan(
+        goal=clean_goal,
+        steps=tuple(plan_steps),
+        risks=clean_risks,
+        assumptions=clean_assumptions,
+        verification_strategy=clean_vs,
+        completion_criteria=clean_cc,
+    )
 
 
 def update_task_plan_step(
@@ -407,7 +486,7 @@ def update_task_plan_step(
     if not found:
         raise PlanValidationError(f"Error: unknown step_id '{clean_id}'.")
 
-    return TaskPlan(goal=plan.goal, steps=tuple(updated_steps))
+    return replace(plan, steps=tuple(updated_steps))
 
 
 @dataclass(frozen=True)
@@ -592,7 +671,24 @@ def format_task_plan(raw_plan: Mapping[str, Any] | TaskPlan | None) -> str:
         if step.note:
             line += f" (note: {step.note})"
         lines.append(line)
-    return "\n".join(lines)
+    if plan.assumptions:
+        lines.append("Assumptions / Open Questions:")
+        for item in plan.assumptions:
+            lines.append(f"  - {item}")
+    if plan.risks:
+        lines.append("Risks & Compatibility:")
+        for item in plan.risks:
+            lines.append(f"  - {item}")
+    if plan.verification_strategy:
+        lines.append(f"Verification Strategy: {plan.verification_strategy}")
+    if plan.completion_criteria:
+        lines.append(f"Completion Criteria: {plan.completion_criteria}")
+
+    rendered = "\n".join(lines)
+    if len(rendered) > MAX_PLAN_FORMAT_CHARS:
+        notice = f"\n... (plan truncated at {MAX_PLAN_FORMAT_CHARS} chars)"
+        rendered = rendered[: MAX_PLAN_FORMAT_CHARS - len(notice)].rstrip() + notice
+    return rendered
 
 
 def create_planning_tools() -> list:
@@ -604,13 +700,19 @@ def create_planning_tools() -> list:
         steps: list[str | dict[str, Any]],
         tool_call_id: Annotated[str, InjectedToolCallId],
         config: RunnableConfig,
+        risks: list[str] | None = None,
+        assumptions: list[str] | None = None,
+        verification_strategy: str | None = None,
+        completion_criteria: str | None = None,
         task_plan: Annotated[dict[str, Any] | None, InjectedState("task_plan")] = None,
     ) -> Command | ToolMessage:
         """Create or replace the active task plan for this conversation thread.
 
         All steps start as 'pending'. Legacy string steps receive generated IDs
         ('step-1', 'step-2', ...); structured step objects may provide custom IDs,
-        'depends_on', 'target_files', and 'verification'. Use step IDs with update_plan_step.
+        'depends_on', 'target_files', and 'verification'. For complex multi-step
+        tasks, optionally include 'risks', 'assumptions', 'verification_strategy',
+        and 'completion_criteria'. Use step IDs with update_plan_step.
         """
         _ = task_plan
         if get_thread_id(config) is None:
@@ -619,7 +721,14 @@ def create_planning_tools() -> list:
                 tool_call_id=tool_call_id,
             )
         try:
-            plan = create_task_plan(goal, steps)
+            plan = create_task_plan(
+                goal,
+                steps,
+                risks=risks,
+                assumptions=assumptions,
+                verification_strategy=verification_strategy,
+                completion_criteria=completion_criteria,
+            )
         except PlanValidationError as exc:
             return ToolMessage(content=str(exc), tool_call_id=tool_call_id)
 

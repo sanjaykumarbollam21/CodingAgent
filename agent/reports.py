@@ -24,6 +24,7 @@ _VERIFY_HEADER_RE = re.compile(
     re.MULTILINE,
 )
 _VERIFY_SUMMARY_RE = re.compile(r"^Summary:\s*(.+)$", re.MULTILINE)
+_VERIFY_INTERPRETATION_RE = re.compile(r"^Interpretation:\s*(.+)$", re.MULTILINE)
 _ERROR_PREFIX_RE = re.compile(r"^Error\s+\[([a-z_]+)\]:\s*(.*)$", re.IGNORECASE)
 
 
@@ -104,6 +105,7 @@ def _parse_verification_tool_message(
 
     header_match = _VERIFY_HEADER_RE.search(content)
     summary_match = _VERIFY_SUMMARY_RE.search(content)
+    interp_match = _VERIFY_INTERPRETATION_RE.search(content)
     if header_match:
         label = _sanitize_report_text(header_match.group(1), redact_fn=redact_fn)
         kind = header_match.group(2).strip()
@@ -113,6 +115,9 @@ def _parse_verification_tool_message(
             if summary_match
             else ""
         )
+        if interp_match:
+            interp_text = _sanitize_report_text(interp_match.group(1), redact_fn=redact_fn)
+            summary = f"{summary} ({interp_text})" if summary else interp_text
         return VerificationRecord(
             tool_name=tool_name,
             kind=kind,

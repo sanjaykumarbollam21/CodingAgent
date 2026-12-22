@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import importlib
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -312,3 +314,47 @@ def test_coding_agent_memory_tool_and_dynamic_prompt_injection(
         assert standalone_tool.invoke({"note": "Standalone memory note."}) == "Saved 1 memory."
     finally:
         os.chdir(orig_cwd)
+
+
+def test_max_entries_limit_rejects_overflow_and_preserves_existing(tmp_path: Path) -> None:
+    workdir = tmp_path / "ws"
+    workdir.mkdir()
+
+    assert append_memory(workdir, "First note.", max_entries=2) == "Saved 1 memory."
+    assert append_memory(workdir, "Second note.", max_entries=2) == "Saved 1 memory."
+
+    mem_file = workdir / "MEMORY.md"
+    before = mem_file.read_text(encoding="utf-8")
+
+    res = append_memory(workdir, "Third note.", max_entries=2)
+    assert res.startswith("Error:") and "2 entries" in res
+    assert mem_file.read_text(encoding="utf-8") == before
+
+
+def test_concurrent_append_memory_preserves_all_distinct_notes(tmp_path: Path) -> None:
+    workdir = tmp_path / "ws"
+    workdir.mkdir()
+
+    worker_count = 8
+    barrier = threading.Barrier(worker_count)
+
+    def _worker(idx: int) -> str:
+        barrier.wait(timeout=5.0)
+        return append_memory(workdir, f"Concurrent memory note {idx}")
+
+    with ThreadPoolExecutor(max_workers=worker_count) as pool:
+        futures = [pool.submit(_worker, i) for i in range(worker_count)]
+        results = {idx: fut.result(timeout=10.0) for idx, fut in enumerate(futures)}
+
+    assert len(results) == worker_count
+
+    lines = (workdir / "MEMORY.md").read_text(encoding="utf-8").splitlines()
+    successful_notes = [
+        f"- Concurrent memory note {idx}"
+        for idx, res in results.items()
+        if res == "Saved 1 memory."
+    ]
+    assert len(successful_notes) == worker_count
+    assert len(lines) == len(successful_notes)
+    for note_line in successful_notes:
+        assert lines.count(note_line) == 1

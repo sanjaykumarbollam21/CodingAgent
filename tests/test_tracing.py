@@ -101,6 +101,40 @@ def test_trace_event_immutability_and_validation() -> None:
         TraceEvent.from_dict({"seq": 1, "event_type": "llm_call", "outcome": "ok", "duration_ms": -1})
 
 
+@pytest.mark.parametrize(
+    "bad_duration",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        10**400,
+    ],
+)
+def test_trace_event_from_dict_rejects_non_finite_and_overflow_durations(bad_duration: float) -> None:
+    with pytest.raises(TraceValidationError, match="finite"):
+        TraceEvent.from_dict(
+            {"seq": 1, "event_type": "llm_call", "outcome": "ok", "duration_ms": bad_duration}
+        )
+
+
+@pytest.mark.parametrize(
+    ("raw_duration", "expected_duration"),
+    [
+        (0, 0.0),
+        (25, 25.0),
+        (12.3456, 12.346),
+    ],
+)
+def test_trace_event_from_dict_accepts_valid_durations(
+    raw_duration: float,
+    expected_duration: float,
+) -> None:
+    ev = TraceEvent.from_dict(
+        {"seq": 1, "event_type": "llm_call", "outcome": "ok", "duration_ms": raw_duration}
+    )
+    assert ev.duration_ms == expected_duration
+
+
 def test_turn_trace_state_sequence_dedup_limits_and_serialized_size() -> None:
     ts = TurnTraceState.empty("0:h1")
     ts = ts.append_event(
@@ -420,12 +454,15 @@ def test_secrets_and_dotenv_never_enter_stored_events_and_runtime_errors_safe(
                         {"name": "terminal", "args": {"commands": f"echo {t_secret}"}, "id": "sec_t"},
                     ],
                 ),
-                # Next turn raises runtime TimeoutError containing raw secret text
+                # Next turn raises runtime TimeoutError containing raw secret text (exhausts 2 retries)
+                TimeoutError(f"API failed with key={g_secret} and Bearer {raw_env_secret}"),
+                TimeoutError(f"API failed with key={g_secret} and Bearer {raw_env_secret}"),
                 TimeoutError(f"API failed with key={g_secret} and Bearer {raw_env_secret}"),
             ],
             google_secret=g_secret,
             tavily_secret=t_secret,
         )
+        monkeypatch.setattr(agent, "_llm_sleep", lambda *_a: None)
         (workdir / ".env.local").write_text(f"SECRET={raw_env_secret}\n", encoding="utf-8")
 
         cfg = agent.build_run_config(thread_id="secret-trace")
@@ -511,10 +548,13 @@ def test_current_turn_only_includes_turn2_runtime_error_when_llm_fails_before_co
                 # Turn 1: succeeds normally
                 AIMessage(content="", tool_calls=[{"name": "read_file", "args": {"file_path": "hello.py"}, "id": "t1_r"}]),
                 AIMessage(content="Turn 1 done."),
-                # Turn 2: raises before llm() can commit new trace_state
+                # Turn 2: raises before llm() can commit new trace_state (exhausts 2 retries)
+                TimeoutError("Turn 2 timed out inside model invoke"),
+                TimeoutError("Turn 2 timed out inside model invoke"),
                 TimeoutError("Turn 2 timed out inside model invoke"),
             ],
         )
+        monkeypatch.setattr(agent, "_llm_sleep", lambda *_a: None)
         cfg = agent.build_run_config(thread_id="turn2-fail-current")
         other_cfg = agent.build_run_config(thread_id="other-thread")
 

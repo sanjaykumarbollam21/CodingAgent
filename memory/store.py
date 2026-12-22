@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from langchain.tools import tool
@@ -178,6 +178,7 @@ def append_memory(
     *,
     filename: str = "MEMORY.md",
     known_secrets: Sequence[str] = (),
+    known_secrets_fn: Callable[[], Sequence[str]] | None = None,
     max_note_chars: int = MAX_MEMORY_NOTE_CHARS,
     max_file_bytes: int = MAX_MEMORY_FILE_BYTES,
     max_entries: int = MAX_MEMORY_ENTRIES,
@@ -196,7 +197,10 @@ def append_memory(
             f"max {max_note_chars} chars)."
         )
 
-    if contains_secret(cleaned, known_secrets):
+    effective_secrets = tuple(known_secrets) + (
+        tuple(known_secrets_fn()) if known_secrets_fn is not None else ()
+    )
+    if contains_secret(cleaned, effective_secrets):
         return (
             "Error: memory note appears to contain a secret or credential "
             "and was not saved."
@@ -253,6 +257,7 @@ def create_save_memory_tool(
     workdir: Path,
     *,
     known_secrets: Sequence[str] = (),
+    known_secrets_fn: Callable[[], Sequence[str]] | None = None,
     max_note_chars: int = MAX_MEMORY_NOTE_CHARS,
     max_file_bytes: int = MAX_MEMORY_FILE_BYTES,
     max_entries: int = MAX_MEMORY_ENTRIES,
@@ -268,6 +273,7 @@ def create_save_memory_tool(
             resolved_workdir,
             note,
             known_secrets=known_secrets,
+            known_secrets_fn=known_secrets_fn,
             max_note_chars=max_note_chars,
             max_file_bytes=max_file_bytes,
             max_entries=max_entries,

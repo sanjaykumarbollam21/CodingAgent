@@ -1701,3 +1701,594 @@ def test_run_pyright_and_ruff_use_restricted_env_excluding_secrets(
             "HTTP_PROXY",
         ):
             assert secret_key not in child_env
+
+
+def test_workspace_python_executable_resolution_windows_posix_and_escapes(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import sys
+
+    import tools.verification as tv
+
+    ws = tmp_path / "ext_repo"
+    ws.mkdir()
+
+    # 1. Missing .venv falls back to sys.executable
+    assert tv.resolve_workspace_python_executable(ws) == sys.executable
+
+    # 2. Missing interpreter inside .venv falls back to sys.executable
+    (ws / ".venv" / "Scripts").mkdir(parents=True)
+    assert tv.resolve_workspace_python_executable(ws, platform_name="nt") == sys.executable
+
+    # 3. Valid Windows & POSIX workspace-local interpreters resolve strictly inside WORKDIR
+    win_py = ws / ".venv" / "Scripts" / "python.exe"
+    win_py.write_bytes(b"")
+    resolved_win = tv.resolve_workspace_python_executable(ws, platform_name="nt")
+    assert Path(resolved_win) == win_py.resolve()
+    assert Path(resolved_win).is_relative_to(ws.resolve())
+
+    (ws / ".venv" / "bin").mkdir(parents=True)
+    posix_py = ws / ".venv" / "bin" / "python"
+    posix_py.write_bytes(b"")
+    resolved_posix = tv.resolve_workspace_python_executable(ws, platform_name="posix")
+    assert Path(resolved_posix) == posix_py.resolve()
+    assert Path(resolved_posix).is_relative_to(ws.resolve())
+
+    # 4. Non-existent or inaccessible workdir falls back safely
+    missing_ws = tmp_path / "does_not_exist"
+    assert tv.resolve_workspace_python_executable(missing_ws) == sys.executable
+
+    # 5. Directory instead of file at python.exe falls back safely
+    dir_ws = tmp_path / "dir_py_ws"
+    (dir_ws / ".venv" / "Scripts" / "python.exe").mkdir(parents=True)
+    assert tv.resolve_workspace_python_executable(dir_ws, platform_name="nt") == sys.executable
+
+    # 6. Symlink escape outside WORKDIR is rejected
+    outside_dir = tmp_path / "outside_venv"
+    outside_dir.mkdir()
+    outside_py = outside_dir / "python.exe"
+    outside_py.write_bytes(b"")
+    sym_ws = tmp_path / "sym_ws"
+    (sym_ws / ".venv" / "Scripts").mkdir(parents=True)
+    sym_py = sym_ws / ".venv" / "Scripts" / "python.exe"
+    try:
+        sym_py.symlink_to(outside_py)
+    except OSError:
+        pass
+    else:
+        assert tv.resolve_workspace_python_executable(sym_ws, platform_name="nt") == sys.executable
+
+    # 7. Windows junction escape outside WORKDIR is rejected
+    if os.name == "nt":
+        junc_ws = tmp_path / "junc_ws"
+        (junc_ws / ".venv").mkdir(parents=True)
+        junc_scripts = junc_ws / ".venv" / "Scripts"
+        outside_scripts = tmp_path / "outside_scripts"
+        outside_scripts.mkdir()
+        (outside_scripts / "python.exe").write_bytes(b"")
+        res = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(junc_scripts), str(outside_scripts)],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0 and junc_scripts.exists():
+            assert tv.resolve_workspace_python_executable(junc_ws, platform_name="nt") == sys.executable
+
+    # 8. Simulated resolve() pointing outside WORKDIR is rejected
+    orig_resolve = Path.resolve
+
+    def _escape_resolve(self_path: Path, *args, **kwargs):
+        if self_path.name == "python.exe" and "ext_repo" in str(self_path):
+            return outside_py
+        return orig_resolve(self_path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", _escape_resolve)
+    assert tv.resolve_workspace_python_executable(ws, platform_name="nt") == sys.executable
+
+
+def test_verification_tools_use_workspace_interpreter_and_preserve_security(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import sys
+
+    import tools.verification as tv
+
+    ws = tmp_path / "ext_proj"
+    ws.mkdir()
+    (ws / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (ws / "tests").mkdir()
+    (ws / "tests" / "test_app.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+
+    if os.name == "nt":
+        bin_dir = ws / ".venv" / "Scripts"
+        ws_py = bin_dir / "python.exe"
+        ws_pyright = bin_dir / "pyright.exe"
+        ws_ruff = bin_dir / "ruff.exe"
+    else:
+        bin_dir = ws / ".venv" / "bin"
+        ws_py = bin_dir / "python"
+        ws_pyright = bin_dir / "pyright"
+        ws_ruff = bin_dir / "ruff"
+    bin_dir.mkdir(parents=True)
+    ws_py.write_bytes(b"")
+
+    orig_sys_exe = sys.executable
+    monkeypatch.setenv("GOOGLE_API_KEY", "AIzaExtWsSecret123456")
+
+    # 1. run_pytest selects workspace .venv Python, preserves restricted env, no shell=True
+    fake_pt, pt_argvs, pt_kwargs = _fake_popen_factory(b"1 passed in 0.01s\n", returncode=0)
+    with patch.object(subprocess, "Popen", fake_pt):
+        pt_res = tv.run_pytest_verification(
+            ws,
+            paths=["tests/test_app.py"],
+            redact_fn=lambda s: s.replace("AIzaExtWsSecret123456", "[REDACTED]"),
+        )
+    assert pt_res.outcome == "passed"
+    assert Path(pt_argvs[0][0]) == ws_py.resolve()
+    assert pt_kwargs[0].get("shell", False) is False
+    pt_env = pt_kwargs[0]["env"]
+    assert isinstance(pt_env, dict)
+    assert "GOOGLE_API_KEY" not in pt_env
+
+    valid_pyright_json = b'{"generalDiagnostics": [], "summary": {"errorCount": 0, "warningCount": 0, "informationCount": 0}}'
+
+    # 2. When workspace .venv has pyright/ruff/python, unapproved analyzers NEVER execute workspace .venv binaries
+    ws_pyright.write_bytes(b"")
+    ws_ruff.write_bytes(b"")
+    if os.name != "nt":
+        ws_pyright.chmod(0o755)
+        ws_ruff.chmod(0o755)
+
+    fake_pr_fb, pr_fb_argvs, _ = _fake_popen_factory(valid_pyright_json, returncode=0)
+    with patch.object(subprocess, "Popen", fake_pr_fb):
+        pr_fb = tv.run_pyright_verification(ws, paths=["app.py"])
+    assert pr_fb.outcome == "passed"
+    assert Path(pr_fb_argvs[0][0]) != ws_pyright.resolve()
+    assert not Path(pr_fb_argvs[0][0]).resolve().is_relative_to(ws.resolve())
+    assert "--pythonpath" in pr_fb_argvs[0]
+    idx = pr_fb_argvs[0].index("--pythonpath")
+    assert Path(pr_fb_argvs[0][idx + 1]) == Path(sys.executable)
+
+    fake_rf_ws, rf_ws_argvs, rf_ws_kwargs = _fake_popen_factory(b"[]", returncode=0)
+    with patch.object(subprocess, "Popen", fake_rf_ws):
+        rf_ws = tv.run_ruff_verification(ws, paths=["app.py"])
+    assert rf_ws.outcome == "passed"
+    assert Path(rf_ws_argvs[0][0]) != ws_ruff.resolve()
+    assert not Path(rf_ws_argvs[0][0]).resolve().is_relative_to(ws.resolve())
+    rf_env = rf_ws_kwargs[0]["env"]
+    assert isinstance(rf_env, dict)
+    assert "GOOGLE_API_KEY" not in rf_env
+
+    # 3. Even if PATH includes workspace .venv/Scripts or executable_override points inside ws,
+    #    _resolve_analyzer_command rejects it when reject_inside_dir=ws
+    monkeypatch.setenv("PATH", str(bin_dir))
+    import importlib.util
+
+    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: None)
+    assert tv._resolve_analyzer_command("ruff", executable_override=ws_ruff, reject_inside_dir=ws) is None
+    assert (
+        tv._resolve_analyzer_command(
+            "ruff",
+            python_executable=tmp_path / "empty_py" / "python.exe",
+            reject_inside_dir=ws,
+        )
+        is None
+    )
+
+    # 4. Missing system analyzer returns tool_unavailable without falling back to workspace .venv
+    monkeypatch.setattr(tv, "_resolve_analyzer_command", lambda *_a, **_kw: None)
+    unavail = tv.run_pyright_verification(ws, paths=["app.py"])
+    assert unavail.outcome == "tool_unavailable"
+
+    # 5. Skyre's own sys.executable was never modified
+    assert sys.executable == orig_sys_exe
+
+
+def test_phase13_5_verification_selection_ordering_availability_and_dedup(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import tools.verification as tv
+
+    ws = tmp_path / "vi_ws"
+    (ws / "src").mkdir(parents=True)
+    (ws / "tests").mkdir()
+    (ws / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (ws / "tests" / "test_app.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    (ws / "README.md").write_text("# Docs\n", encoding="utf-8")
+    (ws / "ruff.toml").write_text("line-length = 100\n", encoding="utf-8")
+    (ws / "index.ts").write_text("export const a = 1;\n", encoding="utf-8")
+    (tmp_path / "outside.py").write_text("OUT = 1\n", encoding="utf-8")
+
+    # Assume both analyzers available
+    monkeypatch.setattr(tv, "_resolve_analyzer_command", lambda name, **_kw: [f"C:/tools/{name}.exe"])
+
+    # 1. Documentation-only changes skip tests and static analyzers
+    docs_plan = tv.plan_verification_for_changes(ws, ["README.md"])
+    assert docs_plan.scope_kind == "docs_only"
+    assert docs_plan.steps == ()
+    assert any("Documentation-only" in r for r in docs_plan.skipped_reasons)
+
+    # 2. Non-Python changes report honest unsupported/non-applicable status
+    np_plan = tv.plan_verification_for_changes(ws, ["index.ts"])
+    assert np_plan.scope_kind == "non_python"
+    assert np_plan.steps == ()
+    assert any("Non-Python" in r for r in np_plan.skipped_reasons)
+
+    # 3. Python source with targeted test_targets orders syntax/ruff (p=1) -> pyright/pytest (p=2) and sets escalate
+    py_plan = tv.plan_verification_for_changes(
+        ws,
+        ["src/app.py", "../outside.py", ".env"],
+        test_targets=["tests/test_app.py"],
+    )
+    assert py_plan.scope_kind == "python_source"
+    # Workspace isolation: outside.py and .env excluded
+    assert py_plan.changed_files == ("src/app.py",)
+    assert [s.tool_name for s in py_plan.steps] == ["run_ruff", "verify_syntax", "run_pyright", "run_pytest"]
+    assert py_plan.steps[-1].targets == ("tests/test_app.py",)
+    assert py_plan.escalate_after_targeted is True
+
+    # 4. Tests-only changes target test files directly without escalate_after_targeted
+    tests_plan = tv.plan_verification_for_changes(ws, ["tests/test_app.py"])
+    assert tests_plan.scope_kind == "tests_only"
+    assert tests_plan.escalate_after_targeted is False
+    assert tests_plan.steps[-1].targets == ("tests/test_app.py",)
+
+    # 5. Config-only (ruff.toml) selects ruff/pyright without pytest
+    cfg_plan = tv.plan_verification_for_changes(ws, ["ruff.toml"])
+    assert cfg_plan.scope_kind == "config_only"
+    assert {s.tool_name for s in cfg_plan.steps} == {"run_ruff", "run_pyright"}
+
+    # 6. Mixed changes combine relevant checks
+    mixed_plan = tv.plan_verification_for_changes(ws, ["src/app.py", "index.ts", "README.md"])
+    assert mixed_plan.scope_kind == "mixed"
+    assert any("Non-Python" in r for r in mixed_plan.skipped_reasons)
+
+    # 7. Missing analyzers are reported honestly without failing or installing
+    monkeypatch.setattr(tv, "_resolve_analyzer_command", lambda *_a, **_kw: None)
+    no_tools_plan = tv.plan_verification_for_changes(ws, ["src/app.py"])
+    assert [s.tool_name for s in no_tools_plan.steps] == ["verify_syntax", "run_pytest"]
+    assert any("run_ruff unavailable" in r for r in no_tools_plan.skipped_reasons)
+    assert any("run_pyright unavailable" in r for r in no_tools_plan.skipped_reasons)
+
+    # 8. Duplicate-check avoidance skips checks that already passed
+    prior_syntax = tv.VerificationCheckResult(
+        kind="syntax",
+        outcome="passed",
+        command_label="verify_syntax (1 target(s))",
+        exit_code=0,
+        duration_seconds=0.01,
+        summary="ok",
+        targets=("src/app.py",),
+    )
+    dedup_plan = tv.plan_verification_for_changes(
+        ws, ["src/app.py"], prior_checks=[prior_syntax]
+    )
+    assert all(s.tool_name != "verify_syntax" for s in dedup_plan.steps)
+    assert any("duplicate passed verify_syntax" in r for r in dedup_plan.skipped_reasons)
+
+
+def test_phase13_5_verification_result_interpretation_and_attribution() -> None:
+    import tools.verification as tv
+
+    diag_app = tv.VerificationDiagnostic(
+        category="assertion_failure",
+        message="assert 1 == 2",
+        file_path="src/app.py",
+        line=12,
+    )
+    diag_other = tv.VerificationDiagnostic(
+        category="type_error",
+        message="Incompatible return type",
+        file_path="src/other.py",
+        line=44,
+    )
+
+    failed_curr = tv.VerificationCheckResult(
+        kind="pytest",
+        outcome="failed",
+        command_label="pytest",
+        exit_code=1,
+        duration_seconds=0.1,
+        diagnostics=(diag_app,),
+        total_diagnostics=1,
+        summary="1 failed",
+    )
+    # Without baseline, failure in changed file -> likely_current_change (never claims pre_existing)
+    interp_changed = tv.interpret_verification_result(failed_curr, changed_files=["src/app.py"])
+    assert interp_changed.status == "failed"
+    assert interp_changed.attribution == "likely_current_change"
+    assert interp_changed.affected_files == ("src/app.py",)
+    assert interp_changed.failure_locations == ("src/app.py:12",)
+
+    # With matching baseline -> pre_existing
+    interp_base = tv.interpret_verification_result(failed_curr, baseline=failed_curr)
+    assert interp_base.attribution == "pre_existing"
+
+    # Passed after prior failure -> resolved
+    passed_curr = tv.VerificationCheckResult(
+        kind="pytest",
+        outcome="passed",
+        command_label="pytest",
+        exit_code=0,
+        duration_seconds=0.1,
+        summary="1 passed",
+    )
+    interp_res = tv.interpret_verification_result(passed_curr, prior=failed_curr)
+    assert interp_res.status == "passed"
+    assert interp_res.attribution == "resolved"
+
+    # New distinct failure after prior failure -> new_unrelated_failure
+    failed_new = tv.VerificationCheckResult(
+        kind="pytest",
+        outcome="failed",
+        command_label="pytest",
+        exit_code=1,
+        duration_seconds=0.1,
+        diagnostics=(diag_other,),
+        total_diagnostics=1,
+        summary="1 failed",
+    )
+    interp_new = tv.interpret_verification_result(failed_new, prior=failed_curr)
+    assert interp_new.status == "failed"
+    assert interp_new.attribution == "new_unrelated_failure"
+
+    # Unavailable, timed_out, and inconclusive outcomes
+    unavail = tv.VerificationCheckResult(
+        kind="ruff", outcome="tool_unavailable", command_label="ruff", exit_code=None, duration_seconds=0.0, summary="missing"
+    )
+    assert tv.interpret_verification_result(unavail).status == "unavailable"
+
+    timed = tv.VerificationCheckResult(
+        kind="pytest", outcome="timed_out", command_label="pytest", exit_code=None, duration_seconds=5.0, summary="timeout"
+    )
+    assert tv.interpret_verification_result(timed).status == "timed_out"
+
+    infra = tv.VerificationCheckResult(
+        kind="pyright", outcome="infrastructure_error", command_label="pyright", exit_code=None, duration_seconds=0.0, summary="bad json"
+    )
+    assert tv.interpret_verification_result(infra).status == "inconclusive"
+
+
+def test_phase13_5_runtime_llm_plans_tools_interpret_and_report(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import importlib
+    from unittest.mock import MagicMock
+
+    import langchain.chat_models as lcm
+    from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
+
+    import config as cfg_mod
+    import tools.verification as tv
+
+    (tmp_path / "app.py").write_text("def val() -> int:\n    return 1\n", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_app.py").write_text(
+        "from app import val\n\ndef test_val() -> None:\n    assert val() == 2\n",
+        encoding="utf-8",
+    )
+
+    fake_cfg = cfg_mod.AppConfig(
+        base_dir=tmp_path,
+        workdir=tmp_path,
+        google_api_key="AIzaFakePhase135TestKey1234567890",
+        tavily_api_key="",
+        assemblyai_api_key="",
+    )
+    monkeypatch.setattr(cfg_mod, "load_config", lambda *_a, **_kw: fake_cfg)
+
+    seen_system_prompts: list[str] = []
+    scripted = [
+        AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "id": "e1",
+                    "name": "edit_file",
+                    "args": {
+                        "file_path": "app.py",
+                        "old_text": "return 1",
+                        "new_text": "return 2",
+                    },
+                }
+            ],
+        ),
+        AIMessage(
+            content="",
+            tool_calls=[
+                {"id": "v1", "name": "verify_syntax", "args": {"paths": ["app.py"]}},
+                {"id": "p1", "name": "run_pytest", "args": {"paths": ["tests/test_app.py"]}},
+            ],
+        ),
+        AIMessage(content="Edited app.py and verified."),
+    ]
+
+    def _fake_invoke(messages, *_a, **_kw):
+        if messages and isinstance(messages[0], SystemMessage):
+            seen_system_prompts.append(str(messages[0].content))
+        return scripted.pop(0)
+
+    bound_model = MagicMock()
+    bound_model.invoke.side_effect = _fake_invoke
+    fake_model = MagicMock()
+    fake_model.bind_tools.return_value = bound_model
+    monkeypatch.setattr(lcm, "init_chat_model", lambda *_a, **_kw: fake_model)
+
+    import skyre
+
+    importlib.reload(skyre)
+    skyre.PERMISSION_STORE.clear()
+    skyre.RUNTIME_TRACE_STORE.clear()
+    monkeypatch.setattr(skyre, "ask_permission", lambda _calls: ["yes"])
+
+    plan_calls: list[tuple[str, ...]] = []
+    orig_plan = tv.plan_verification_for_changes
+
+    def _spy_plan(workdir, changed_files, **kwargs):
+        plan_calls.append(tuple(changed_files))
+        return orig_plan(workdir, changed_files, **kwargs)
+
+    interp_calls: list[str] = []
+    orig_interp = tv.interpret_verification_result
+
+    def _spy_interp(result, **kwargs):
+        interp_calls.append(result.kind)
+        return orig_interp(result, **kwargs)
+
+    monkeypatch.setattr(skyre, "plan_verification_for_changes", _spy_plan)
+    monkeypatch.setattr(tv, "interpret_verification_result", _spy_interp)
+
+    cfg = skyre.build_run_config("t-13-5-runtime")
+    try:
+        res, _ = skyre._run_agent_turn("update val to 2 and verify", cfg, 0)
+        assert res is not None
+        assert "__interrupt__" not in res
+
+        # 1) First LLM call had no changed files -> no verification plan block
+        assert len(seen_system_prompts) == 3
+        assert "VERIFICATION PLAN FOR CURRENT CHANGES:" not in seen_system_prompts[0]
+
+        # 2) Second LLM call after edit_file invoked plan_verification_for_changes on app.py
+        assert plan_calls
+        assert "app.py" in plan_calls[0]
+        assert "VERIFICATION PLAN FOR CURRENT CHANGES:" in seen_system_prompts[1]
+        assert "Scope: python_source" in seen_system_prompts[1]
+        assert "verify_syntax" in seen_system_prompts[1]
+
+        # 3) Verification tools invoked interpret_verification_result and surfaced it in ToolMessages + /report
+        assert "syntax" in interp_calls
+        assert "pytest" in interp_calls
+        tool_msgs = [m for m in res["messages"] if isinstance(m, ToolMessage)]
+        assert any("Interpretation: status=passed" in str(m.content) for m in tool_msgs)
+
+        report_text = skyre.get_thread_report(cfg)
+        assert "status=passed | attribution=unknown" in report_text
+    finally:
+        skyre._close_active_checkpointer()
+
+
+def test_duplicate_prior_check_matches_exact_target_set() -> None:
+    import tools.verification as tv
+
+    # Same kind and identical targets (regardless of order or ./ prefix) -> duplicate
+    prior_syntax = tv.VerificationCheckResult(
+        kind="syntax",
+        outcome="passed",
+        command_label="verify_syntax (2 target(s))",
+        exit_code=0,
+        duration_seconds=0.01,
+        summary="ok",
+        targets=("src/b.py", "./src/a.py"),
+    )
+    assert tv._is_duplicate_prior_check("syntax", ("src/a.py", "src/b.py"), [prior_syntax]) is True
+
+    # Same kind and different targets with equal count -> NOT a duplicate
+    assert tv._is_duplicate_prior_check("syntax", ("src/a.py", "src/c.py"), [prior_syntax]) is False
+
+    # Count-only command_label without targets must NOT match by target count alone
+    count_only_prior = tv.VerificationCheckResult(
+        kind="syntax",
+        outcome="passed",
+        command_label="verify_syntax (1 target(s))",
+        exit_code=0,
+        duration_seconds=0.01,
+        summary="ok",
+    )
+    assert tv._is_duplicate_prior_check("syntax", ("src/a.py",), [count_only_prior]) is False
+
+    # Different check kind with identical targets -> NOT a duplicate
+    assert tv._is_duplicate_prior_check("ruff", ("src/a.py", "src/b.py"), [prior_syntax]) is False
+
+    # Empty-target checks
+    prior_full_pytest = tv.VerificationCheckResult(
+        kind="pytest",
+        outcome="passed",
+        command_label="pytest",
+        exit_code=0,
+        duration_seconds=0.05,
+        summary="ok",
+    )
+    assert tv._is_duplicate_prior_check("pytest", (), [prior_full_pytest]) is True
+    assert tv._is_duplicate_prior_check("pytest", ("tests/test_a.py",), [prior_full_pytest]) is False
+
+    prior_targeted_pytest = tv.VerificationCheckResult(
+        kind="pytest",
+        outcome="passed",
+        command_label="pytest (1 target(s))",
+        exit_code=0,
+        duration_seconds=0.02,
+        summary="ok",
+        targets=("tests/test_a.py",),
+    )
+    assert tv._is_duplicate_prior_check("pytest", (), [prior_targeted_pytest]) is False
+    assert tv._is_duplicate_prior_check("pytest", ("tests/test_a.py",), [prior_targeted_pytest]) is True
+
+
+def test_verification_check_result_legacy_and_targets_digest_compatibility() -> None:
+    import pytest
+
+    import tools.verification as tv
+
+    # 1. Valid legacy serialized result (no 'targets' key, digest without 'targets')
+    legacy_digest = tv._compute_digest(
+        tv._check_digest_payload(
+            kind="pytest",
+            outcome="passed",
+            command_label="pytest",
+            exit_code=0,
+            diagnostics=(),
+            diagnostics_truncated=False,
+            total_diagnostics=0,
+            files_checked=0,
+            files_skipped=0,
+            partial_reason="",
+            include_targets=False,
+        )
+    )
+    legacy_payload = {
+        "kind": "pytest",
+        "outcome": "passed",
+        "command_label": "pytest",
+        "exit_code": 0,
+        "duration_seconds": 0.12,
+        "diagnostics": [],
+        "diagnostics_truncated": False,
+        "total_diagnostics": 0,
+        "summary": "All tests passed.",
+        "excerpt": "",
+        "files_checked": 0,
+        "files_skipped": 0,
+        "partial_reason": "",
+        "digest": legacy_digest,
+    }
+    restored_legacy = tv.VerificationCheckResult.from_dict(legacy_payload)
+    assert restored_legacy.targets == ()
+    assert restored_legacy.kind == "pytest"
+    assert restored_legacy.outcome == "passed"
+    assert tv.VerificationCheckResult.from_dict(restored_legacy.to_dict()) == restored_legacy
+
+    # 2. Legacy serialized result with invalid digest must be rejected
+    bad_legacy = {**legacy_payload, "digest": "0000000000000000"}
+    with pytest.raises(ValueError, match="digest"):
+        tv.VerificationCheckResult.from_dict(bad_legacy)
+
+    # 3. Current-format serialization/deserialization with non-empty targets
+    current = tv.VerificationCheckResult(
+        kind="syntax",
+        outcome="passed",
+        command_label="verify_syntax(2 path(s))",
+        exit_code=0,
+        duration_seconds=0.02,
+        summary="Syntax OK.",
+        targets=("./src/a.py", "src\\b.py"),
+    )
+    assert current.targets == ("src/a.py", "src/b.py")
+    current_dict = current.to_dict()
+    assert current_dict["targets"] == ["src/a.py", "src/b.py"]
+    assert tv.VerificationCheckResult.from_dict(current_dict) == current
+
+    # Tampering targets on current-format payload must fail digest validation
+    tampered_targets = {**current_dict, "targets": ["src/a.py", "src/c.py"]}
+    with pytest.raises(ValueError, match="digest"):
+        tv.VerificationCheckResult.from_dict(tampered_targets)

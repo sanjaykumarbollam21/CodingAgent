@@ -1153,3 +1153,118 @@ def test_post_exhaustion_plan_block_exception_allows_only_marking_step_blocked(
         assert steps_by_id["step-2"]["status"] == "completed"
     finally:
         os.chdir(orig_cwd)
+
+
+def test_phase13_4_debugging_targeted_fix_reverify_and_new_failure_distinction(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import io
+    import subprocess
+    from unittest.mock import patch
+
+    orig_cwd = Path.cwd()
+    try:
+        agent, workdir, bound_model = _setup_agent(tmp_path, monkeypatch, [])
+        (workdir / "math_ops.py").write_text(
+            "def mul(a: int, b: int) -> int:\n    return a + b\n\n"
+            "def keep_fn() -> str:\n    return 'untouched'\n",
+            encoding="utf-8",
+        )
+        (workdir / "other.py").write_text("OTHER = 1\n", encoding="utf-8")
+        (workdir / "tests").mkdir()
+        (workdir / "tests" / "test_math_ops.py").write_text(
+            "from math_ops import mul\n\ndef test_mul():\n    assert mul(3, 4) == 12\n",
+            encoding="utf-8",
+        )
+
+        # Scenario A: failing pytest -> targeted edit -> re-run pytest -> new unrelated failure
+        bound_model.invoke.side_effect = [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"id": "dbg_pt1", "name": "run_pytest", "args": {"paths": ["tests/test_math_ops.py"]}}
+                ],
+            ),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "dbg_e1",
+                        "name": "edit_file",
+                        "args": {
+                            "file_path": "math_ops.py",
+                            "old_text": "return a + b",
+                            "new_text": "return a * b",
+                        },
+                    }
+                ],
+            ),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"id": "dbg_pt2", "name": "run_pytest", "args": {"paths": ["tests/test_math_ops.py"]}}
+                ],
+            ),
+            AIMessage(
+                content="Original mul() failure resolved, but re-verification hit a new unrelated failure in test_other."
+            ),
+        ]
+
+        popen_outcomes = iter(
+            [
+                (b"FAILED tests/test_math_ops.py::test_mul - assert 7 == 12\n1 failed in 0.01s\n", 1),
+                (b"FAILED tests/test_math_ops.py::test_other - AssertionError: new failure\n1 failed in 0.01s\n", 1),
+            ]
+        )
+
+        def _fake_popen(*_a, **_kw):
+            out_b, rc = next(popen_outcomes)
+            proc = MagicMock()
+            proc.returncode = rc
+            proc.poll.return_value = rc
+            proc.stdout = io.BytesIO(out_b)
+            proc.stderr = io.BytesIO(b"")
+            proc.wait.return_value = rc
+            return proc
+
+        cfg = agent.build_run_config(thread_id="dbg-new-fail")
+        with patch.object(subprocess, "Popen", _fake_popen):
+            r1 = agent.run_turn_service("Debug and fix mul() in math_ops.py", cfg)
+            assert r1.status == "interrupted"
+            r2 = agent.resume_turn_service(cfg, decisions={"dbg_pt1": "yes"})
+            assert r2.status == "interrupted"
+            r3 = agent.resume_turn_service(cfg, decisions={"dbg_e1": "yes"})
+            assert r3.status == "interrupted"
+            r4 = agent.resume_turn_service(cfg, decisions={"dbg_pt2": "yes"})
+
+        assert r4.status == "completed"
+        assert "new unrelated failure" in str(r4.messages[-1].content)
+        math_text = (workdir / "math_ops.py").read_text(encoding="utf-8")
+        assert "return a * b" in math_text
+        assert "def keep_fn() -> str:" in math_text
+        assert (workdir / "other.py").read_text(encoding="utf-8") == "OTHER = 1\n"
+
+        # Scenario B: Approval denial prevents fix
+        bound_model.invoke.side_effect = [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "dbg_deny",
+                        "name": "edit_file",
+                        "args": {
+                            "file_path": "other.py",
+                            "old_text": "OTHER = 1",
+                            "new_text": "OTHER = 99",
+                        },
+                    }
+                ],
+            ),
+        ]
+        r_d1 = agent.run_turn_service("Modify other.py", cfg)
+        assert r_d1.status == "interrupted"
+        r_d2 = agent.resume_turn_service(cfg, decisions={"dbg_deny": "no"})
+        assert r_d2.status == "completed"
+        assert (workdir / "other.py").read_text(encoding="utf-8") == "OTHER = 1\n"
+    finally:
+        os.chdir(orig_cwd)

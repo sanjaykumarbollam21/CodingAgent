@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import threading
 from collections.abc import Callable, Mapping, Sequence
@@ -235,9 +236,15 @@ class TraceEvent:
         if raw_duration is not None:
             if isinstance(raw_duration, bool) or not isinstance(raw_duration, (int, float)):
                 raise TraceValidationError("TraceEvent.duration_ms must be numeric or None.")
-            if float(raw_duration) < 0.0:
+            try:
+                duration_value = float(raw_duration)
+            except OverflowError as exc:
+                raise TraceValidationError("TraceEvent.duration_ms must be a finite number.") from exc
+            if not math.isfinite(duration_value):
+                raise TraceValidationError("TraceEvent.duration_ms must be a finite number.")
+            if duration_value < 0.0:
                 raise TraceValidationError("TraceEvent.duration_ms must be non-negative.")
-            duration = round(float(raw_duration), 3)
+            duration = round(duration_value, 3)
 
         raw_cat = raw.get("error_category")
         cat: ToolErrorCategory | None = None
@@ -531,6 +538,23 @@ def classify_runtime_exception_safe(
             "stopped",
             "retry_exhausted",
             f"Reached graph recursion limit ({exc_type}) during {stage}.",
+        )
+    if (
+        "401" in lowered
+        or "403" in lowered
+        or "unauthorized" in lowered
+        or "authentication" in lowered
+        or "invalid api key" in lowered
+        or "invalid_api_key" in lowered
+        or "api_key_invalid" in lowered
+        or "permissiondenied" in lowered
+        or "permission denied" in lowered
+    ):
+        return (
+            "llm_error",
+            "error",
+            "network_or_api",
+            f"Provider authentication or permission error ({exc_type}) during {stage}.",
         )
     if "429" in lowered or "rate limit" in lowered or "quota" in lowered or "resourceexhausted" in lowered:
         return (

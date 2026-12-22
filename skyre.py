@@ -1,9 +1,13 @@
 import argparse
+import asyncio
 import atexit
+import difflib
 import re
 import sys
+import threading
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, NotRequired, cast
@@ -33,6 +37,7 @@ from langgraph.types import Command, interrupt
 from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
+from rich.prompt import Prompt
 
 from agent.approval_preview import (
     FILESYSTEM_MUTATION_TOOLS,
@@ -52,15 +57,23 @@ from agent.changes import (
     sync_turn_change_state,
 )
 from agent.diagnostics import (
+    _PLANNING_TOOL_NAMES,
+    _VERIFICATION_TOOL_NAMES,
     AgentDiagnosticsReport,
+    LiveProgressStore,
+    OperationProgress,
+    OperationStage,
+    OperationStatus,
     build_process_diagnostics,
     collect_agent_diagnostics,
+    derive_operation_progress,
     format_agent_diagnostics,
     format_process_status,
 )
 from agent.errors import (
     ClassifiedToolError,
     ToolCallValidationResult,
+    ToolErrorCategory,
     build_tool_error_handler,
     classify_tool_output,
     normalize_tavily_error_response,
@@ -69,6 +82,7 @@ from agent.errors import (
 )
 from agent.messages import build_model_messages, estimate_message_chars
 from agent.permissions import (
+    DEFAULT_WORKSPACE_SCOPE,
     NEEDS_PERMISSION,
     ThreadPermissionStore,
     always_scope_description,
@@ -92,6 +106,12 @@ from agent.planning import (
     project_execution_strategy,
 )
 from agent.prompts import build_system_prompt
+from agent.providers import (
+    PROVIDER_SPECS,
+    create_chat_model,
+    resolve_provider_and_model,
+    validate_provider_api_key,
+)
 from agent.recovery import (
     MAX_INVALID_TOOL_CALL_REPAIRS,
     BatchStepOutcome,
@@ -141,7 +161,11 @@ from tools.filesystem import (
 from tools.git import create_git_tools
 from tools.repo_index import create_repo_intelligence_tools
 from tools.terminal import create_terminal_tool
-from tools.verification import create_verification_tools
+from tools.verification import (
+    create_verification_tools,
+    format_verification_plan,
+    plan_verification_for_changes,
+)
 from voice.audio import (
     SUPPORTED_LANGUAGES,
     cleanup_temp_audio,
@@ -193,6 +217,7 @@ TOOL_NODE: ToolNode = cast(ToolNode, None)
 PERMISSION_STORE = ThreadPermissionStore()
 ALLOWED_THIS_SESSION = PERMISSION_STORE
 RUNTIME_TRACE_STORE = ThreadRuntimeTraceStore()
+LIVE_PROGRESS_STORE = LiveProgressStore()
 CURRENT_RUNTIME_CONTEXT: "RuntimeContext | None" = None
 
 
@@ -233,14 +258,50 @@ _SECRET_VALUE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"tvly-[0-9A-Za-z\-_]{12,}"),
     re.compile(r"\bsk-[0-9A-Za-z\-_]{16,}"),
     re.compile(r"\bgh[pousr]_[0-9A-Za-z]{20,}"),
+    re.compile(r"\bgithub_pat_[0-9A-Za-z_]{20,}"),
+    re.compile(r"\bxox[baprs]-[0-9A-Za-z\-]{10,}"),
     re.compile(r"\bBearer\s+[0-9A-Za-z._\-]{16,}", re.IGNORECASE),
 )
+
+_MAX_SESSION_SEEN_SECRETS = 32
+_SESSION_SECRETS_LOCK = threading.Lock()
+_SESSION_SEEN_SECRETS: list[str] = []
+
+
+def _remember_session_secret(secret: str | None) -> None:
+    """Retain a temporary session credential in memory for redaction after provider switches."""
+    cleaned = secret.strip() if isinstance(secret, str) else ""
+    if not cleaned:
+        return
+    with _SESSION_SECRETS_LOCK:
+        if cleaned in _SESSION_SEEN_SECRETS:
+            _SESSION_SEEN_SECRETS.remove(cleaned)
+        _SESSION_SEEN_SECRETS.append(cleaned)
+        while len(_SESSION_SEEN_SECRETS) > _MAX_SESSION_SEEN_SECRETS:
+            _SESSION_SEEN_SECRETS.pop(0)
+
+
+def _clear_session_secrets() -> None:
+    with _SESSION_SECRETS_LOCK:
+        _SESSION_SEEN_SECRETS.clear()
+
+
+def _active_configured_secrets() -> tuple[str, ...]:
+    """Return currently active and session-retained secret values for redaction."""
+    ctx = CURRENT_RUNTIME_CONTEXT
+    cfg = ctx.config if ctx is not None else CONFIG
+    secrets: list[str] = list(cfg.configured_secrets()) if cfg is not None else []
+    with _SESSION_SECRETS_LOCK:
+        for s in _SESSION_SEEN_SECRETS:
+            if s and s not in secrets:
+                secrets.append(s)
+    return tuple(secrets)
 
 
 def _redact_secret_text(text: str) -> str:
     """Mask configured credential values and common token formats in display text."""
     redacted = text
-    for secret in (CONFIG.google_api_key, CONFIG.tavily_api_key, CONFIG.assemblyai_api_key):
+    for secret in _active_configured_secrets():
         if secret and secret in redacted:
             redacted = redacted.replace(secret, "[REDACTED]")
     for pattern in _SECRET_VALUE_PATTERNS:
@@ -255,6 +316,7 @@ def system_prompt(
     turn_failures: int = 0,
     turn_denials: int = 0,
     recovery_exhausted: bool = False,
+    verification_guidance: str | None = None,
 ) -> SystemMessage:
     """Our rules, plus CLAUDE.md, MEMORY.md, and the active thread's task plan.
     Read again before every LLM call."""
@@ -267,6 +329,7 @@ def system_prompt(
         turn_failures=turn_failures,
         turn_denials=turn_denials,
         recovery_exhausted=recovery_exhausted,
+        verification_guidance=verification_guidance,
     )
 
 class AgentState(MessagesState):
@@ -280,6 +343,264 @@ class AgentState(MessagesState):
     change_state: NotRequired[dict[str, Any]]
 
 
+MAX_LLM_TRANSIENT_RETRIES = 2
+LLM_RETRY_BACKOFF_SECONDS: tuple[float, ...] = (0.5, 1.5)
+
+
+def _llm_sleep(seconds: float) -> None:
+    """Sleep between transient LLM retry attempts (monkeypatchable in tests)."""
+    time.sleep(seconds)
+
+
+_PERMANENT_QUOTA_BILLING_MARKERS: tuple[str, ...] = (
+    "insufficient_quota",
+    "insufficient quota",
+    "exceeded your current quota",
+    "plan and billing",
+    "billing_hard_limit",
+    "billing hard limit",
+    "credit balance",
+    "payment required",
+    "account_deactivated",
+)
+
+_STRUCTURED_PERMANENT_CODES: frozenset[str] = frozenset(
+    {
+        "invalid_api_key",
+        "api_key_invalid",
+        "authentication_error",
+        "permission_error",
+        "invalid_request_error",
+        "bad_request",
+        "model_not_found",
+        "not_found_error",
+        "insufficient_quota",
+        "billing_hard_limit_reached",
+        "credit_balance_too_low",
+        "account_deactivated",
+    }
+)
+
+_STRUCTURED_TRANSIENT_CODES: dict[str, ToolErrorCategory] = {
+    "rate_limit_exceeded": "rate_limit",
+    "too_many_requests": "rate_limit",
+    "resource_exhausted": "rate_limit",
+    "timeout": "timeout",
+    "request_timeout": "timeout",
+    "overloaded_error": "network_or_api",
+    "server_error": "network_or_api",
+    "internal_server_error": "network_or_api",
+    "service_unavailable": "network_or_api",
+    "bad_gateway": "network_or_api",
+    "gateway_timeout": "network_or_api",
+}
+
+_EXPLICIT_HTTP_STATUS_RE = re.compile(
+    r"(?:^|[\s(\[:])(?:http(?:/[0-9.]+)?\s+|status(?:\s+code)?[:=\s]+)"
+    r"(400|401|403|404|408|422|429|500|502|503|504)(?=$|[\s)\]:.,;])"
+)
+
+
+def _extract_structured_http_error(exc: BaseException) -> tuple[int | None, str]:
+    """Extract structured HTTP status code and provider error code when present."""
+    status_code: int | None = None
+    for candidate in (
+        getattr(exc, "status_code", None),
+        getattr(getattr(exc, "response", None), "status_code", None),
+        getattr(exc, "code", None),
+    ):
+        if isinstance(candidate, int) and not isinstance(candidate, bool) and 100 <= candidate <= 599:
+            status_code = candidate
+            break
+
+    error_code = ""
+    raw_code = getattr(exc, "code", None)
+    raw_err_code = getattr(exc, "error_code", None)
+    if isinstance(raw_code, str) and raw_code.strip():
+        error_code = raw_code.strip().lower()
+    elif isinstance(raw_err_code, str) and raw_err_code.strip():
+        error_code = raw_err_code.strip().lower()
+    else:
+        body = getattr(exc, "body", None)
+        if isinstance(body, Mapping):
+            err_obj = body.get("error")
+            if isinstance(err_obj, Mapping):
+                nested = err_obj.get("code") or err_obj.get("type")
+                if isinstance(nested, str) and nested.strip():
+                    error_code = nested.strip().lower()
+            elif isinstance(body.get("code"), str):
+                error_code = str(body["code"]).strip().lower()
+
+    return status_code, error_code
+
+
+def _classify_transient_llm_error(
+    exc: BaseException,
+) -> tuple[bool, ToolErrorCategory]:
+    """Return (is_transient, category) for LLM invocation exceptions."""
+    if isinstance(
+        exc,
+        (
+            asyncio.CancelledError,
+            KeyboardInterrupt,
+            SystemExit,
+            GraphBubbleUp,
+            WorkspaceIsolationError,
+            PersistenceError,
+            ValueError,
+            TypeError,
+            KeyError,
+        ),
+    ):
+        return False, "internal_error"
+
+    exc_type_lower = type(exc).__name__.lower()
+    lowered = f"{exc_type_lower} {_redact_secret_text(str(exc))}".lower()
+    has_perm_billing = any(marker in lowered for marker in _PERMANENT_QUOTA_BILLING_MARKERS)
+
+    status_code, error_code = _extract_structured_http_error(exc)
+    if error_code in _STRUCTURED_PERMANENT_CODES or has_perm_billing:
+        return False, "internal_error"
+    if error_code in _STRUCTURED_TRANSIENT_CODES:
+        return True, _STRUCTURED_TRANSIENT_CODES[error_code]
+
+    if status_code is not None:
+        if status_code == 429:
+            return True, "rate_limit"
+        if status_code == 408:
+            return True, "timeout"
+        if status_code in {500, 502, 503, 504}:
+            return True, "network_or_api"
+        return False, "internal_error"
+
+    # Never retry permanent authentication, permission, bad-request, or model-not-found errors.
+    if (
+        "unauthorized" in lowered
+        or "authentication" in lowered
+        or "invalid api key" in lowered
+        or "invalid_api_key" in lowered
+        or "api_key_invalid" in lowered
+        or "permissiondenied" in lowered
+        or "permission denied" in lowered
+        or "invalid_request" in lowered
+        or "badrequest" in lowered
+        or "bad request" in lowered
+        or "model_not_found" in lowered
+        or ("notfound" in lowered and "model" in lowered)
+        or (
+            "model" in lowered
+            and (
+                "does not exist" in lowered
+                or "not found" in lowered
+                or "is not supported" in lowered
+            )
+        )
+    ):
+        return False, "internal_error"
+
+    status_match = _EXPLICIT_HTTP_STATUS_RE.search(lowered)
+    if status_match:
+        matched_code = int(status_match.group(1))
+        if matched_code == 429:
+            return True, "rate_limit"
+        if matched_code == 408:
+            return True, "timeout"
+        if matched_code in {500, 502, 503, 504}:
+            return True, "network_or_api"
+        return False, "internal_error"
+
+    if (
+        "rate limit" in lowered
+        or "ratelimit" in lowered
+        or "too many requests" in lowered
+        or "resourceexhausted" in lowered
+        or (lowered.startswith(f"{exc_type_lower} 429 ") and ("quota" in lowered or "limit" in lowered))
+    ):
+        return True, "rate_limit"
+
+    if (
+        isinstance(exc, TimeoutError)
+        or "timeout" in exc_type_lower
+        or "timed out" in lowered
+        or "request timeout" in lowered
+        or "read timeout" in lowered
+        or "connect timeout" in lowered
+        or "readtimeout" in lowered
+        or "connecttimeout" in lowered
+    ):
+        return True, "timeout"
+
+    if (
+        isinstance(exc, ConnectionError)
+        or "connecterror" in exc_type_lower
+        or "connectionerror" in exc_type_lower
+        or "remotedisconnected" in exc_type_lower
+        or "internal server error" in lowered
+        or "internalservererror" in lowered
+        or "bad gateway" in lowered
+        or "service unavailable" in lowered
+        or "gateway timeout" in lowered
+        or "overloaded" in lowered
+        or "temporarily unavailable" in lowered
+        or "getaddrinfo" in lowered
+        or "connection reset" in lowered
+        or "connection refused" in lowered
+        or "connection aborted" in lowered
+        or "network is unreachable" in lowered
+    ):
+        return True, "network_or_api"
+
+    return False, "internal_error"
+
+
+def _invoke_model_with_retry(
+    invoker: Callable[[list[BaseMessage]], Any],
+    projected_messages: list[BaseMessage],
+    *,
+    ts: Any,
+    thread_id: str | None,
+    msg_idx: int,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> tuple[Any, Any, int]:
+    """Invoke the bound chat model with bounded retry/backoff on transient failures."""
+    sleeper = sleep_fn if sleep_fn is not None else _llm_sleep
+
+    for attempt in range(MAX_LLM_TRANSIENT_RETRIES + 1):
+        try:
+            response = invoker(projected_messages)
+            return response, ts, attempt + 1
+        except Exception as exc:
+            is_transient, category = _classify_transient_llm_error(exc)
+            if not is_transient or attempt >= MAX_LLM_TRANSIENT_RETRIES:
+                raise
+
+            delay = (
+                LLM_RETRY_BACKOFF_SECONDS[attempt]
+                if attempt < len(LLM_RETRY_BACKOFF_SECONDS)
+                else LLM_RETRY_BACKOFF_SECONDS[-1]
+            )
+            retry_num = attempt + 1
+            retry_summary = (
+                f"Transient LLM {category} error ({type(exc).__name__}); "
+                f"retrying ({retry_num}/{MAX_LLM_TRANSIENT_RETRIES}) in {delay:.1f}s."
+            )
+            ts = ts.append_event(
+                idempotency_key=f"{ts.turn_anchor}:llm_retry:{msg_idx}:{retry_num}",
+                thread_id=thread_id,
+                event_type="llm_error",
+                outcome="pending",
+                error_category=category,
+                recoverability="recoverable",
+                decision="retry",
+                summary=retry_summary,
+                metrics={"attempt_count": retry_num},
+                redact_fn=_redact_secret_text,
+            )
+            sleeper(delay)
+
+    raise AssertionError("Unreachable retry loop exit")
+
+
 def llm(state: AgentState, config: RunnableConfig | None = None):
     """The LLM reads the system prompt and a deterministic bounded conversation
     projection (without mutating checkpointed state['messages'])."""
@@ -287,12 +608,22 @@ def llm(state: AgentState, config: RunnableConfig | None = None):
     model_with_tools = model.bind_tools(TOOLS)
     fs = sync_turn_failure_state(state.get("failure_state"), state["messages"])
     ts = sync_turn_trace_state(state.get("trace_state"), state["messages"])
+    cs = sync_turn_change_state(state.get("change_state"), state["messages"])
+    changed_files = [
+        rec.rel_path for rec in cs.changes if rec.operation != "rolled_back"
+    ]
+    verification_guidance = (
+        format_verification_plan(plan_verification_for_changes(WORKDIR, changed_files))
+        if changed_files
+        else None
+    )
     sys_msg = system_prompt(
         task_plan=state.get("task_plan"),
         repair_feedback=fs.pending_repair_feedback,
         turn_failures=fs.total_turn_failures,
         turn_denials=len(fs.denied_signatures),
         recovery_exhausted=fs.recovery_exhausted,
+        verification_guidance=verification_guidance,
     )
     projected_messages = build_model_messages(
         sys_msg,
@@ -301,15 +632,29 @@ def llm(state: AgentState, config: RunnableConfig | None = None):
     )
     projected_chars = sum(estimate_message_chars(m) for m in projected_messages)
     msg_idx = len(state["messages"])
+    thread_id = get_thread_id(config)
+    _publish_live_progress(
+        config,
+        stage="model_execution",
+        status="active",
+        last_event_type="llm_call",
+        increment_llm_calls=1,
+        task_plan=state.get("task_plan"),
+    )
 
     t0 = time.perf_counter()
-    response = model_with_tools.invoke(projected_messages)
+    response, ts, attempts_used = _invoke_model_with_retry(
+        model_with_tools.invoke,
+        projected_messages,
+        ts=ts,
+        thread_id=thread_id,
+        msg_idx=msg_idx,
+    )
     duration_ms = max(0.0, (time.perf_counter() - t0) * 1000.0)
 
     valid_tc = len(getattr(response, "tool_calls", None) or [])
     invalid_tc = len(getattr(response, "invalid_tool_calls", None) or [])
     resp_id = str(getattr(response, "id", "") or "").strip()
-    thread_id = get_thread_id(config)
     ts = ts.append_event(
         idempotency_key=f"{ts.turn_anchor}:llm:{msg_idx}:{resp_id}",
         thread_id=thread_id,
@@ -325,6 +670,7 @@ def llm(state: AgentState, config: RunnableConfig | None = None):
             "projected_chars": projected_chars,
             "valid_tool_calls": valid_tc,
             "invalid_tool_calls": invalid_tc,
+            "attempt_count": attempts_used,
         },
         redact_fn=_redact_secret_text,
     )
@@ -495,6 +841,26 @@ def tools(state: AgentState, config: RunnableConfig):
     ai_idx = len(state["messages"]) - 1
     denied_ids = set(state.get("denied_call_ids") or [])
     expected_map = dict(state.get("expected_file_states") or {})
+    non_denied_calls = [c for c in valid_calls if str(c["id"]) not in denied_ids]
+    if non_denied_calls:
+        tool_names = [str(c.get("name", "")) for c in non_denied_calls]
+        if any(name in _VERIFICATION_TOOL_NAMES for name in tool_names):
+            batch_stage: OperationStage = "verification"
+        elif any(name in _PLANNING_TOOL_NAMES for name in tool_names):
+            batch_stage = "planning"
+        else:
+            batch_stage = "tool_execution"
+        ver_inc = sum(1 for name in tool_names if name in _VERIFICATION_TOOL_NAMES)
+        _publish_live_progress(
+            config,
+            stage=batch_stage,
+            status="active",
+            last_event_type="tool_executed",
+            last_tool_name=tool_names[-1],
+            increment_tool_calls=len(non_denied_calls),
+            increment_verification_checks=ver_inc,
+            task_plan=state.get("task_plan"),
+        )
 
     executed_by_id: dict[str, ToolMessage] = {}
     newly_notified_sigs: list[str] = []
@@ -1352,6 +1718,14 @@ def human_review(state: AgentState, config: RunnableConfig):
             item["preview"] = entry["preview"]
         interrupt_payload.append(item)
 
+    _publish_live_progress(
+        config,
+        stage="awaiting_approval",
+        status="waiting",
+        last_event_type="approval_requested",
+        pending_approval_count=len(interrupt_payload),
+        task_plan=state.get("task_plan"),
+    )
     resume_value = interrupt(interrupt_payload)
     decisions = parse_resume_decisions(resume_value, pending_calls)
 
@@ -1743,6 +2117,126 @@ class WorkspaceBoundGraph:
         return getattr(self._graph, name)
 
 
+class _RuntimeLifecycleGate:
+    """In-process reader/writer gate preventing runtime replacement during active operations."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._active_ops = 0
+        self._waiting_writers = 0
+        self._writer_thread_id: int | None = None
+        self._writer_depth = 0
+        self._shared_depths: dict[int, int] = {}
+
+    @contextmanager
+    def shared(self) -> Iterator[None]:
+        tid = threading.get_ident()
+        entered = False
+        with self._cond:
+            depth = self._shared_depths.get(tid, 0)
+            if depth > 0:
+                self._shared_depths[tid] = depth + 1
+                entered = True
+            else:
+                while self._writer_thread_id is not None or self._waiting_writers > 0:
+                    self._cond.wait()
+                self._shared_depths[tid] = 1
+                self._active_ops += 1
+                entered = True
+        try:
+            yield
+        finally:
+            if entered:
+                with self._cond:
+                    cur = self._shared_depths.get(tid, 1) - 1
+                    if cur <= 0:
+                        self._shared_depths.pop(tid, None)
+                        self._active_ops -= 1
+                        if self._active_ops == 0:
+                            self._cond.notify_all()
+                    else:
+                        self._shared_depths[tid] = cur
+
+    @contextmanager
+    def exclusive(self) -> Iterator[None]:
+        tid = threading.get_ident()
+        entered = False
+        with self._cond:
+            if self._writer_thread_id == tid:
+                self._writer_depth += 1
+                entered = True
+            elif self._shared_depths.get(tid, 0) > 0:
+                raise RuntimeError(
+                    "Cannot reconfigure runtime while holding shared lifecycle access on the same thread."
+                )
+            else:
+                self._waiting_writers += 1
+                try:
+                    while self._active_ops > 0 or self._writer_thread_id is not None:
+                        self._cond.wait()
+                finally:
+                    self._waiting_writers -= 1
+                    if self._waiting_writers == 0 and self._writer_thread_id is None:
+                        self._cond.notify_all()
+                self._writer_thread_id = tid
+                self._writer_depth = 1
+                entered = True
+        try:
+            yield
+        finally:
+            if entered:
+                with self._cond:
+                    self._writer_depth -= 1
+                    if self._writer_depth == 0:
+                        self._writer_thread_id = None
+                        self._cond.notify_all()
+
+
+@dataclass
+class _ThreadLockEntry:
+    lock: threading.Lock
+    ref_count: int = 0
+
+
+class _ThreadExecutionLockRegistry:
+    """Reference-counted per-(workspace_id, thread_id) execution locks."""
+
+    def __init__(self) -> None:
+        self._registry_lock = threading.Lock()
+        self._entries: dict[tuple[str, str | None], _ThreadLockEntry] = {}
+
+    @contextmanager
+    def acquire(
+        self,
+        workspace_id: str | None,
+        thread_id: str | None,
+    ) -> Iterator[None]:
+        ws = workspace_id or DEFAULT_WORKSPACE_SCOPE
+        key: tuple[str, str | None] = (ws, thread_id)
+        with self._registry_lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                entry = _ThreadLockEntry(lock=threading.Lock(), ref_count=0)
+                self._entries[key] = entry
+            entry.ref_count += 1
+
+        acquired = False
+        try:
+            acquired = entry.lock.acquire()
+            yield
+        finally:
+            if acquired:
+                entry.lock.release()
+            with self._registry_lock:
+                entry.ref_count -= 1
+                if entry.ref_count == 0 and self._entries.get(key) is entry:
+                    self._entries.pop(key, None)
+
+
+_RUNTIME_LIFECYCLE_GATE = _RuntimeLifecycleGate()
+_THREAD_LOCK_REGISTRY = _ThreadExecutionLockRegistry()
+
+
 def configure_runtime(
     cfg: AppConfig,
     *,
@@ -1750,6 +2244,20 @@ def configure_runtime(
     reinit_model: bool = True,
 ) -> Path:
     """Bind configuration, workspace tools, stores, and compiled graph cleanly."""
+    with _RUNTIME_LIFECYCLE_GATE.exclusive():
+        return _configure_runtime_locked(
+            cfg,
+            initialize_default_workspace=initialize_default_workspace,
+            reinit_model=reinit_model,
+        )
+
+
+def _configure_runtime_locked(
+    cfg: AppConfig,
+    *,
+    initialize_default_workspace: bool = False,
+    reinit_model: bool = True,
+) -> Path:
     global CONFIG, WORKDIR, WORKSPACE_ID, model
     global read_file, write_file, glob_search, grep_search, edit_file
     global project_overview, python_outline
@@ -1768,9 +2276,11 @@ def configure_runtime(
         initialize_workspace(WORKDIR)
 
     if reinit_model or model is None:
-        model = init_chat_model(
+        model = create_chat_model(
+            CONFIG.provider,
             CONFIG.model_name,
-            api_key=CONFIG.google_api_key,
+            CONFIG.api_key_for_provider(),
+            init_fn=init_chat_model,
         )
 
     read_file, write_file, glob_search, grep_search, edit_file = create_filesystem_tools(
@@ -1800,11 +2310,7 @@ def configure_runtime(
     )
     save_memory = create_save_memory_tool(
         WORKDIR,
-        known_secrets=(
-            CONFIG.google_api_key,
-            CONFIG.tavily_api_key,
-            CONFIG.assemblyai_api_key,
-        ),
+        known_secrets_fn=_active_configured_secrets,
     )
 
     tools_list: list[Any] = [
@@ -1886,9 +2392,11 @@ def configure_runtime(
 
 
 def _close_active_checkpointer() -> None:
-    close_fn = getattr(checkpointer, "close", None)
-    if callable(close_fn):
-        close_fn()
+    with _RUNTIME_LIFECYCLE_GATE.exclusive():
+        close_fn = getattr(checkpointer, "close", None)
+        if callable(close_fn):
+            close_fn()
+        _clear_session_secrets()
 
 
 atexit.register(_close_active_checkpointer)
@@ -1898,35 +2406,193 @@ def configure_workspace(
     workdir: str | Path | None = None,
     *,
     load_env_file: bool = True,
+    provider: str | None = None,
+    model_name: str | None = None,
 ) -> Path:
     """Configure or switch the active workspace safely without creating starter files in existing repos."""
     if workdir is None:
-        if CONFIG is not None:
-            default_dir = (CONFIG.base_dir / "my_project").resolve()
-            cfg = replace(CONFIG, workdir=default_dir)
-        else:
-            cfg = load_config(BASE_DIR, load_env_file=load_env_file)
-        return configure_runtime(
-            cfg,
-            initialize_default_workspace=True,
-            reinit_model=(model is None),
-        )
+        with _RUNTIME_LIFECYCLE_GATE.exclusive():
+            if CONFIG is not None:
+                default_dir = (CONFIG.base_dir / "my_project").resolve()
+                if provider is not None or model_name is not None:
+                    eff_provider = provider if provider is not None else (
+                        None if (model_name and ":" in model_name) else CONFIG.provider
+                    )
+                    new_provider, new_model = resolve_provider_and_model(eff_provider, model_name)
+                    validate_provider_api_key(new_provider, CONFIG.api_key_for_provider(new_provider))
+                    cfg = replace(CONFIG, workdir=default_dir, provider=new_provider, model_name=new_model)
+                    should_reinit = model is None or new_provider != CONFIG.provider or new_model != CONFIG.model_name
+                else:
+                    cfg = replace(CONFIG, workdir=default_dir)
+                    should_reinit = model is None
+            else:
+                cfg = load_config(
+                    BASE_DIR,
+                    load_env_file=load_env_file,
+                    provider=provider,
+                    model_name=model_name,
+                )
+                should_reinit = model is None
+            return configure_runtime(
+                cfg,
+                initialize_default_workspace=True,
+                reinit_model=should_reinit,
+            )
 
     validated_workdir = validate_workspace_path(workdir)
-    if CONFIG is not None:
-        cfg = replace(CONFIG, workdir=validated_workdir)
-    else:
-        cfg = load_config(
-            BASE_DIR,
-            load_env_file=load_env_file,
-            workdir=validated_workdir,
-            validate_explicit_workdir=True,
+    with _RUNTIME_LIFECYCLE_GATE.exclusive():
+        if CONFIG is not None:
+            if provider is not None or model_name is not None:
+                eff_provider = provider if provider is not None else (
+                    None if (model_name and ":" in model_name) else CONFIG.provider
+                )
+                new_provider, new_model = resolve_provider_and_model(eff_provider, model_name)
+                validate_provider_api_key(new_provider, CONFIG.api_key_for_provider(new_provider))
+                cfg = replace(CONFIG, workdir=validated_workdir, provider=new_provider, model_name=new_model)
+                should_reinit = model is None or new_provider != CONFIG.provider or new_model != CONFIG.model_name
+            else:
+                cfg = replace(CONFIG, workdir=validated_workdir)
+                should_reinit = model is None
+        else:
+            cfg = load_config(
+                BASE_DIR,
+                load_env_file=load_env_file,
+                workdir=validated_workdir,
+                validate_explicit_workdir=True,
+                provider=provider,
+                model_name=model_name,
+            )
+            should_reinit = model is None
+        return configure_runtime(
+            cfg,
+            initialize_default_workspace=False,
+            reinit_model=should_reinit,
         )
-    return configure_runtime(
-        cfg,
-        initialize_default_workspace=False,
-        reinit_model=(model is None),
-    )
+
+
+@dataclass(frozen=True)
+class ModelSwitchResult:
+    """Structured outcome of a concurrency-safe runtime provider/model switch."""
+
+    ok: bool
+    provider: str
+    model_name: str
+    previous_provider: str
+    previous_model_name: str
+
+
+def switch_model_service(
+    provider: str | None,
+    model_name: str | None = None,
+    *,
+    api_key: str | None = None,
+    active_thread_id: str | None = None,
+    runtime_context: RuntimeContext | None = None,
+) -> ModelSwitchResult:
+    """Safely switch the active provider/model under the exclusive lifecycle gate."""
+    with _RUNTIME_LIFECYCLE_GATE.exclusive():
+        ctx = _resolve_runtime_context(runtime_context)
+        canonical_provider, resolved_model = resolve_provider_and_model(provider, model_name)
+
+        if api_key is not None and not isinstance(api_key, str):
+            raise TypeError("API key must be a string.")
+        explicit_key = api_key.strip() if isinstance(api_key, str) else None
+        if explicit_key is not None and not explicit_key:
+            raise ValueError("API key must not be empty.")
+
+        candidate_key = (
+            explicit_key
+            if explicit_key is not None
+            else ctx.config.api_key_for_provider(canonical_provider)
+        )
+        validated_key = validate_provider_api_key(canonical_provider, candidate_key)
+
+        thread_ids: list[str] = []
+        seen_tids: set[str] = set()
+        if active_thread_id is not None:
+            clean_active = validate_thread_id(active_thread_id)
+            seen_tids.add(clean_active)
+            thread_ids.append(clean_active)
+
+        try:
+            for tup in ctx.checkpointer.list(None):
+                raw_tid = (tup.config.get("configurable") or {}).get("thread_id")
+                if not isinstance(raw_tid, str) or not raw_tid.strip():
+                    raise PersistenceError(
+                        "Encountered malformed checkpoint thread_id during switch safety check."
+                    )
+                tid = raw_tid.strip()
+                if tid not in seen_tids:
+                    seen_tids.add(tid)
+                    thread_ids.append(tid)
+        except (WorkspaceIsolationError, PersistenceError):
+            raise
+        except Exception as exc:
+            raise PersistenceError(
+                f"Failed to inspect workspace threads before switching provider ({type(exc).__name__})."
+            ) from exc
+
+        for tid in thread_ids:
+            thread_cfg = build_run_config(thread_id=tid, runtime_context=ctx)
+            try:
+                snapshot = ctx.graph.get_state(thread_cfg)
+            except (WorkspaceIsolationError, PersistenceError):
+                raise
+            except Exception as exc:
+                raise PersistenceError(
+                    f"Failed to inspect thread '{tid}' state before switching provider ({type(exc).__name__})."
+                ) from exc
+
+            pending_interrupts = [
+                intr
+                for t in (getattr(snapshot, "tasks", ()) or ())
+                for intr in (getattr(t, "interrupts", ()) or ())
+            ]
+            next_nodes = tuple(getattr(snapshot, "next", ()) or ())
+            if pending_interrupts or next_nodes:
+                raise RuntimeError(
+                    f"Cannot switch provider/model while thread '{tid}' has a pending approval "
+                    "or interrupted operation. Resume (/resume) or clear (/clear) it first."
+                )
+
+        new_model = create_chat_model(
+            canonical_provider,
+            resolved_model,
+            validated_key,
+            init_fn=init_chat_model,
+        )
+
+        prev_provider = ctx.config.provider
+        prev_model_name = ctx.config.model_name
+        key_updates: dict[str, Any] = {
+            "provider": canonical_provider,
+            "model_name": resolved_model,
+        }
+        if explicit_key is not None:
+            for existing_secret in ctx.config.configured_secrets():
+                _remember_session_secret(existing_secret)
+            _remember_session_secret(validated_key)
+            key_field_map = {
+                "gemini": "google_api_key",
+                "openai": "openai_api_key",
+                "openrouter": "openrouter_api_key",
+                "anthropic": "anthropic_api_key",
+            }
+            key_updates[key_field_map[canonical_provider]] = validated_key
+        new_cfg = replace(ctx.config, **key_updates)
+
+        global CONFIG, model, CURRENT_RUNTIME_CONTEXT
+        CONFIG = new_cfg
+        model = new_model
+        CURRENT_RUNTIME_CONTEXT = replace(ctx, config=new_cfg, model=new_model)
+
+        return ModelSwitchResult(
+            ok=True,
+            provider=canonical_provider,
+            model_name=resolved_model,
+            previous_provider=prev_provider,
+            previous_model_name=prev_model_name,
+        )
 
 
 if __name__ != "__main__":
@@ -2064,6 +2730,135 @@ def speak(text: str, language_code: str = "en") -> None:
     _speak_impl(text, language_code, console=console, redact_fn=_redact_secret_text)
 
 
+def _switch_provider_interactive(
+    target_provider: str,
+    target_model: str | None,
+    *,
+    active_thread_id: str | None = None,
+    runtime_context: RuntimeContext | None = None,
+) -> bool:
+    """Validate target provider/model, prompt for missing key if needed, and switch."""
+    explicit_key: str | None = None
+    try:
+        with _RUNTIME_LIFECYCLE_GATE.shared():
+            ctx = _resolve_runtime_context(runtime_context)
+        canonical_provider, resolved_model = resolve_provider_and_model(
+            target_provider,
+            target_model,
+        )
+    except (ValueError, TypeError, WorkspaceIsolationError, RuntimeError) as exc:
+        console.print(f"[red]{escape(_redact_secret_text(str(exc)))}[/]")
+        return False
+
+    existing_key = (ctx.config.api_key_for_provider(canonical_provider) or "").strip()
+    if not existing_key:
+        spec = PROVIDER_SPECS[canonical_provider]
+        try:
+            entered = Prompt.ask(
+                f"Enter {spec.env_var} for {spec.display_name}",
+                password=True,
+                console=console,
+            )
+        except (KeyboardInterrupt, EOFError):
+            console.print("\n[yellow]Provider switch cancelled.[/]")
+            return False
+        cleaned_key = (entered or "").strip()
+        if not cleaned_key:
+            console.print("[yellow]Empty API key; provider switch cancelled.[/]")
+            return False
+        explicit_key = cleaned_key
+
+    try:
+        res = switch_model_service(
+            canonical_provider,
+            resolved_model,
+            api_key=explicit_key,
+            active_thread_id=active_thread_id,
+            runtime_context=ctx,
+        )
+    except (PersistenceError, WorkspaceIsolationError, ValueError, TypeError, RuntimeError) as exc:
+        msg = _redact_secret_text(str(exc))
+        if explicit_key:
+            msg = msg.replace(explicit_key, "[REDACTED]")
+        console.print(f"[red]{escape(msg)}[/]")
+        return False
+    except Exception as exc:  # noqa: BLE001 - CLI provider boundary: SDK auth/init errors must not crash chat loop.
+        msg = format_runtime_error(exc)
+        if explicit_key:
+            msg = msg.replace(explicit_key, "[REDACTED]")
+        console.print(f"[red]{escape(msg)}[/]")
+        return False
+
+    console.print(
+        f"[cyan]Switched to {escape(res.provider)} ({escape(res.model_name)}).[/]"
+    )
+    return True
+
+
+def handle_provider_command(
+    arg: str = "",
+    *,
+    active_thread_id: str | None = None,
+) -> None:
+    """Display active provider/model or switch provider (and optional model)."""
+    try:
+        with _RUNTIME_LIFECYCLE_GATE.shared():
+            ctx = _resolve_runtime_context()
+    except (WorkspaceIsolationError, RuntimeError) as exc:
+        console.print(f"[red]{escape(_redact_secret_text(str(exc)))}[/]")
+        return
+
+    cleaned = arg.strip()
+    if not cleaned:
+        spec = PROVIDER_SPECS.get(ctx.config.provider)
+        display_name = spec.display_name if spec is not None else ctx.config.provider
+        supported = ", ".join(PROVIDER_SPECS)
+        console.print(
+            Panel(
+                f"Active provider: [bold]{escape(ctx.config.provider)}[/] ({escape(display_name)})\n"
+                f"Active model:    [bold]{escape(ctx.config.model_name)}[/]\n"
+                f"Supported:       {escape(supported)}\n"
+                "Usage:           /provider <provider> [model] | /model <model>",
+                title="Provider",
+            )
+        )
+        return
+
+    parts = cleaned.split(None, 1)
+    raw_provider = parts[0]
+    raw_model = parts[1].strip() if len(parts) > 1 and parts[1].strip() else None
+    _switch_provider_interactive(
+        raw_provider,
+        raw_model,
+        active_thread_id=active_thread_id,
+        runtime_context=ctx,
+    )
+
+
+def handle_model_command(
+    arg: str = "",
+    *,
+    active_thread_id: str | None = None,
+) -> None:
+    """Switch the model within the currently active provider."""
+    cleaned = arg.strip()
+    if not cleaned:
+        console.print("[yellow]Usage: /model <model>[/]")
+        return
+    try:
+        with _RUNTIME_LIFECYCLE_GATE.shared():
+            ctx = _resolve_runtime_context()
+    except (WorkspaceIsolationError, RuntimeError) as exc:
+        console.print(f"[red]{escape(_redact_secret_text(str(exc)))}[/]")
+        return
+    _switch_provider_interactive(
+        ctx.config.provider,
+        cleaned,
+        active_thread_id=active_thread_id,
+        runtime_context=ctx,
+    )
+
+
 def select_language(arg: str = "") -> str | None:
     """Switch the active language interactively or from a /lang argument."""
     if arg:
@@ -2121,8 +2916,43 @@ def format_runtime_error(exc: Exception) -> str:
             "Reached the maximum reasoning/tool-call recursion limit before finishing. "
             "Try breaking the request into smaller steps."
         )
+    if (
+        "401" in lowered
+        or "403" in lowered
+        or "unauthorized" in lowered
+        or "authentication" in lowered
+        or "invalid api key" in lowered
+        or "invalid_api_key" in lowered
+        or "api_key_invalid" in lowered
+        or "permissiondenied" in lowered
+        or "permission denied" in lowered
+    ):
+        return (
+            "Authentication or permission failed for the configured AI provider. "
+            "Check your API key (or switch with /provider or /model) and retry."
+        )
+    if (
+        "model_not_found" in lowered
+        or ("notfound" in lowered and "model" in lowered)
+        or ("404" in lowered and "model" in lowered)
+        or (
+            "model" in lowered
+            and (
+                "does not exist" in lowered
+                or "not found" in lowered
+                or "is not supported" in lowered
+            )
+        )
+    ):
+        return (
+            f"Requested model is unavailable or not found: {redacted or type(exc).__name__}. "
+            "Use /model <name> or /provider to switch."
+        )
     if "429" in lowered or "rate limit" in lowered or "quota" in lowered or "resourceexhausted" in lowered:
-        return f"API rate limit or quota reached. Please wait and try again. ({redacted})"
+        return (
+            "API rate limit or quota reached. Please wait and retry, "
+            f"or switch with /provider / /model. ({redacted})"
+        )
     if isinstance(exc, TimeoutError) or "timeout" in lowered or "timed out" in lowered:
         return "Request timed out while waiting for the API. Please try again."
     if (
@@ -2140,26 +2970,66 @@ def format_runtime_error(exc: Exception) -> str:
     return f"Unexpected error ({type(exc).__name__}): {redacted or 'no details'}"
 
 
-def show_help() -> None:
-    """Display supported slash commands and usage notes."""
-    console.print(
-        Panel(
-            "[bold]/help[/]            Show this command list\n"
-            "[bold]/plan[/]            Show the active task plan for the current thread\n"
-            "[bold]/changes[/]         Show files changed by the agent in the current turn\n"
-            "[bold]/rollback \\[path][/] Show changed files or safely roll back a file\n"
-            "[bold]/report[/]          Show current-turn execution report\n"
-            "[bold]/status[/]          Show current model, workspace, thread, language, and modes\n"
-            "[bold]/diagnostics[/]     Show process, thread, and current-turn diagnostics\n"
-            "[bold]/trace \\[all][/]     Show current-turn trace (or retained thread history with 'all')\n"
-            "[bold]/clear[/]           Clear the active conversation thread and task plan (keeps workspace & MEMORY.md)\n"
-            "[bold]/voice[/]           Record from microphone and transcribe via AssemblyAI\n"
-            "[bold]/lang \\[en|te|hi][/] Switch language (English, Telugu, Hindi)\n"
-            "[bold]/tts[/]             Toggle spoken responses on/off\n"
-            "[bold]/exit[/]            Quit the coding agent",
-            title="Commands",
+_COMMAND_HELP: dict[str, tuple[str, str, str]] = {
+    "/help": ("Session & Inspection", "/help [command]", "Show grouped commands or usage details for one command"),
+    "/status": ("Session & Inspection", "/status", "Show active provider, model, workspace, thread, language, and modes"),
+    "/diagnostics": ("Session & Inspection", "/diagnostics", "Show process, thread, and current-turn diagnostics"),
+    "/plan": ("Session & Inspection", "/plan", "Show the active task plan for the current thread"),
+    "/changes": ("Session & Inspection", "/changes", "Show files changed by the agent in the current turn"),
+    "/report": ("Session & Inspection", "/report", "Show current-turn execution report"),
+    "/trace": ("Session & Inspection", "/trace [all]", "Show current-turn trace (or retained thread history with 'all')"),
+    "/clear": ("Session & Inspection", "/clear", "Clear the active conversation thread and task plan (keeps workspace & MEMORY.md)"),
+    "/exit": ("Session & Inspection", "/exit", "Quit the coding agent"),
+    "/rollback": ("Changes & Rollback", "/rollback [path]", "List changed files or safely preview and roll back a file"),
+    "/provider": ("Providers & Models", "/provider [name] [model]", "Show or switch the active AI provider and optional model"),
+    "/model": ("Providers & Models", "/model <model>", "Switch model within the active provider"),
+    "/voice": ("Voice & Language", "/voice", "Record from microphone and transcribe via AssemblyAI"),
+    "/lang": ("Voice & Language", "/lang [en|te|hi]", "Switch language (English, Telugu, Hindi)"),
+    "/tts": ("Voice & Language", "/tts", "Toggle spoken responses on/off"),
+}
+
+
+def show_help(topic: str | None = None) -> None:
+    """Display grouped slash commands or focused usage details for one command."""
+    cleaned = (topic or "").strip().lower()
+    if cleaned:
+        normalized = cleaned if cleaned.startswith("/") else f"/{cleaned}"
+        entry = _COMMAND_HELP.get(normalized)
+        if entry is None:
+            close = difflib.get_close_matches(normalized, list(_COMMAND_HELP.keys()), n=1, cutoff=0.55)
+            hint = f" Did you mean [bold]{escape(close[0])}[/]?" if close else ""
+            console.print(
+                f"[yellow]No help entry for {escape(cleaned)}.{hint} "
+                "Type [bold]/help[/] to list all commands.[/]"
+            )
+            return
+        group, usage, desc = entry
+        console.print(
+            Panel(
+                f"[bold]Usage:[/] {escape(usage)}\n"
+                f"[bold]Group:[/] {escape(group)}\n"
+                f"[bold]Description:[/] {escape(desc)}",
+                title=f"Help: {escape(normalized)}",
+                border_style="cyan",
+            )
         )
-    )
+        return
+
+    sections: dict[str, list[tuple[str, str]]] = {}
+    for group, usage, desc in _COMMAND_HELP.values():
+        sections.setdefault(group, []).append((usage, desc))
+
+    lines: list[str] = []
+    for idx, (group, items) in enumerate(sections.items()):
+        if idx > 0:
+            lines.append("")
+        lines.append(f"[bold cyan]{escape(group)}[/]")
+        for usage, desc in items:
+            lines.append(f"  [bold]{escape(usage):<25}[/] {escape(desc)}")
+
+    lines.append("")
+    lines.append("[dim]Tips: /help <command> for details | Ctrl+C interrupts a running turn[/]")
+    console.print(Panel("\n".join(lines), title="Commands", border_style="cyan"))
 
 
 def get_thread_plan(
@@ -2195,10 +3065,12 @@ def show_plan(config: RunnableConfig) -> None:
     """Display the active thread's task plan locally."""
     try:
         plan = get_thread_plan(config)
-    except PersistenceError as exc:
+    except (PersistenceError, WorkspaceIsolationError) as exc:
         console.print(f"[red]{escape(format_runtime_error(exc))}[/]")
         return
-    console.print(Panel(escape(format_task_plan(plan)), title="Task Plan"))
+    console.print(Panel(escape(format_task_plan(plan)), title="Task Plan", border_style="blue"))
+    if plan is None:
+        console.print("[dim]Tip: Ask Skyre to plan a multi-step task to populate the thread plan.[/]")
 
 
 def _load_turn_change_state(
@@ -2257,10 +3129,12 @@ def show_changes(config: RunnableConfig) -> None:
     """Display tracked current-turn agent file changes locally without invoking the LLM."""
     try:
         text = get_thread_changes(config)
-    except PersistenceError as exc:
+    except (PersistenceError, WorkspaceIsolationError) as exc:
         console.print(f"[red]{escape(format_runtime_error(exc))}[/]")
         return
-    console.print(Panel(escape(text), title="Turn File Changes"))
+    console.print(Panel(escape(text), title="Turn File Changes", border_style="yellow"))
+    if "No file changes" not in text:
+        console.print("[dim]Tip: Use /rollback <path> to revert a file or /report for a full turn summary.[/]")
 
 
 def get_thread_report(
@@ -2309,10 +3183,10 @@ def show_report(config: RunnableConfig) -> None:
     """Display the current-turn execution report locally without invoking the LLM."""
     try:
         text = get_thread_report(config)
-    except PersistenceError as exc:
+    except (PersistenceError, WorkspaceIsolationError) as exc:
         console.print(f"[red]{escape(format_runtime_error(exc))}[/]")
         return
-    console.print(Panel(escape(text), title="Execution Report"))
+    console.print(Panel(escape(text), title="Execution Report", border_style="green"))
 
 
 @dataclass(frozen=True)
@@ -2332,10 +3206,11 @@ def preview_rollback_service(
     runtime_context: RuntimeContext | None = None,
 ) -> RollbackPlan:
     """Validate and build a non-interactive rollback preview without mutating files."""
-    ctx = _resolve_runtime_context(runtime_context)
-    _assert_active_workspace_config(config)
-    cs = _load_turn_change_state(config, runtime_context=ctx)
-    return prepare_rollback(ctx.workdir, cs, raw_path.strip(), redact_fn=_redact_secret_text)
+    with _RUNTIME_LIFECYCLE_GATE.shared():
+        ctx = _resolve_runtime_context(runtime_context)
+        _assert_active_workspace_config(config)
+        cs = _load_turn_change_state(config, runtime_context=ctx)
+        return prepare_rollback(ctx.workdir, cs, raw_path.strip(), redact_fn=_redact_secret_text)
 
 
 def execute_rollback_service(
@@ -2347,25 +3222,32 @@ def execute_rollback_service(
     """Execute a non-interactive file rollback and update checkpointed change_state."""
     ctx = _resolve_runtime_context(runtime_context)
     _assert_active_workspace_config(config)
-    cs = _load_turn_change_state(config, runtime_context=ctx)
-    ok, msg, updated_cs = execute_rollback(
-        ctx.workdir,
-        cs,
-        raw_path.strip(),
-        redact_fn=_redact_secret_text,
-    )
-    if not ok:
-        return RollbackExecutionResult(ok=False, message=msg, checkpoint_updated=False)
-    try:
-        ctx.graph.update_state(config, {"change_state": updated_cs.to_dict()})
-    except PersistenceError as exc:
-        return RollbackExecutionResult(
-            ok=True,
-            message=msg,
-            checkpoint_updated=False,
-            warning=format_runtime_error(exc),
-        )
-    return RollbackExecutionResult(ok=True, message=msg, checkpoint_updated=True)
+    tid = get_thread_id(config) or ""
+    with (
+        _RUNTIME_LIFECYCLE_GATE.shared(),
+        _THREAD_LOCK_REGISTRY.acquire(ctx.workspace_id, tid),
+    ):
+            ctx = _resolve_runtime_context(runtime_context)
+            _assert_active_workspace_config(config)
+            cs = _load_turn_change_state(config, runtime_context=ctx)
+            ok, msg, updated_cs = execute_rollback(
+                ctx.workdir,
+                cs,
+                raw_path.strip(),
+                redact_fn=_redact_secret_text,
+            )
+            if not ok:
+                return RollbackExecutionResult(ok=False, message=msg, checkpoint_updated=False)
+            try:
+                ctx.graph.update_state(config, {"change_state": updated_cs.to_dict()})
+            except PersistenceError as exc:
+                return RollbackExecutionResult(
+                    ok=True,
+                    message=msg,
+                    checkpoint_updated=False,
+                    warning=format_runtime_error(exc),
+                )
+            return RollbackExecutionResult(ok=True, message=msg, checkpoint_updated=True)
 
 
 def rollback_file(
@@ -2441,12 +3323,14 @@ def show_status(
         recursion_limit=recursion_limit,
         web_search_enabled=(web_search is not None),
         voice_configured=bool(aai.settings.api_key),
+        provider=ctx.config.provider,
         redact_fn=_redact_secret_text,
     )
     console.print(
         Panel(
             format_process_status(proc, workspace_path=ctx.workdir, thread_id=thread_id),
             title="Status",
+            border_style="cyan",
         )
     )
 
@@ -2470,6 +3354,7 @@ def get_thread_diagnostics(
         recursion_limit=recursion_limit,
         web_search_enabled=(web_search is not None),
         voice_configured=bool(aai.settings.api_key),
+        provider=ctx.config.provider,
         redact_fn=_redact_secret_text,
     )
     tid = get_thread_id(config)
@@ -2494,7 +3379,7 @@ def get_thread_diagnostics(
             raw_plan = snapshot.values.get("task_plan")
             raw_failure = snapshot.values.get("failure_state")
             raw_trace = snapshot.values.get("trace_state")
-    except WorkspaceIsolationError:
+    except (WorkspaceIsolationError, PersistenceError):
         raise
     except (KeyError, ValueError, TypeError, AttributeError, RuntimeError):
         pass
@@ -2510,7 +3395,7 @@ def get_thread_diagnostics(
                     raw_plan = ch.get("task_plan")
                     raw_failure = ch.get("failure_state")
                     raw_trace = ch.get("trace_state")
-        except WorkspaceIsolationError:
+        except (WorkspaceIsolationError, PersistenceError):
             raise
         except (KeyError, ValueError, TypeError, AttributeError, RuntimeError):
             pass
@@ -2530,6 +3415,144 @@ def get_thread_diagnostics(
     )
 
 
+def _publish_live_progress(
+    config: RunnableConfig | None,
+    *,
+    stage: OperationStage,
+    status: OperationStatus,
+    workspace_id: str | None = None,
+    last_event_type: str | None = None,
+    last_tool_name: str | None = None,
+    pending_approval_count: int = 0,
+    increment_llm_calls: int = 0,
+    increment_tool_calls: int = 0,
+    increment_verification_checks: int = 0,
+    error_summary: str | None = None,
+    task_plan: Any = None,
+) -> OperationProgress:
+    """Publish a bounded, secret-safe live progress update for a thread."""
+    tid = get_thread_id(config) or ""
+    ws_id = workspace_id
+    if ws_id is None and isinstance(config, Mapping):
+        conf = config.get("configurable")
+        if isinstance(conf, Mapping) and conf.get("workspace_id") is not None:
+            ws_id = str(conf.get("workspace_id"))
+    if ws_id is None:
+        ws_id = WORKSPACE_ID or None
+    plan_done: int | None = None
+    plan_total: int | None = None
+    parsed_plan = parse_task_plan(task_plan if isinstance(task_plan, Mapping) else None)
+    if parsed_plan is not None:
+        plan_total = len(parsed_plan.steps)
+        plan_done = sum(1 for s in parsed_plan.steps if s.status == "completed")
+    return LIVE_PROGRESS_STORE.record_stage(
+        tid,
+        stage=stage,
+        status=status,
+        workspace_id=ws_id,
+        last_event_type=last_event_type,
+        last_tool_name=last_tool_name,
+        pending_approval_count=pending_approval_count,
+        plan_completed_steps=plan_done,
+        plan_total_steps=plan_total,
+        increment_llm_calls=increment_llm_calls,
+        increment_tool_calls=increment_tool_calls,
+        increment_verification_checks=increment_verification_checks,
+        error_summary=error_summary,
+        redact_fn=_redact_secret_text,
+    )
+
+
+def _publish_terminal_turn_progress(
+    config: RunnableConfig,
+    turn_res: "TurnResult",
+    *,
+    workspace_id: str | None = None,
+) -> None:
+    if turn_res.status == "interrupted":
+        _publish_live_progress(
+            config,
+            stage="awaiting_approval",
+            status="waiting",
+            workspace_id=workspace_id,
+            last_event_type="approval_requested",
+            pending_approval_count=len(turn_res.pending_approvals),
+        )
+    elif turn_res.status == "completed":
+        _publish_live_progress(
+            config,
+            stage="completed",
+            status="completed",
+            workspace_id=workspace_id,
+            pending_approval_count=0,
+        )
+    elif turn_res.error_category == "user_interrupt":
+        _publish_live_progress(
+            config,
+            stage="interrupted",
+            status="interrupted",
+            workspace_id=workspace_id,
+            error_summary=turn_res.error or "Turn interrupted by user.",
+        )
+    else:
+        _publish_live_progress(
+            config,
+            stage="failed",
+            status="failed",
+            workspace_id=workspace_id,
+            error_summary=turn_res.error or "Turn failed.",
+        )
+
+
+def get_thread_progress(
+    config: RunnableConfig,
+    *,
+    runtime_context: RuntimeContext | None = None,
+) -> OperationProgress:
+    """Derive bounded, secret-free operation progress for a thread without invoking the LLM."""
+    ctx = _resolve_runtime_context(runtime_context)
+    _assert_active_workspace_config(config)
+    tid = get_thread_id(config) or ""
+    live = LIVE_PROGRESS_STORE.get(
+        tid,
+        workspace_id=ctx.workspace_id or None,
+    )
+    if live is not None:
+        return live
+    with _THREAD_LOCK_REGISTRY.acquire(ctx.workspace_id, tid):
+        live = LIVE_PROGRESS_STORE.get(tid, workspace_id=ctx.workspace_id or None)
+        if live is not None:
+            return live
+        diag = get_thread_diagnostics(config, runtime_context=ctx)
+        pending_count = 0
+        next_nodes: tuple[str, ...] = ()
+        last_is_final_ai = False
+        try:
+            snapshot = ctx.graph.get_state(config)
+            next_nodes = tuple(str(n) for n in (getattr(snapshot, "next", ()) or ()))
+            for task in (getattr(snapshot, "tasks", ()) or ()):
+                for intr in (getattr(task, "interrupts", ()) or ()):
+                    val = getattr(intr, "value", None)
+                    pending_count += len(val) if isinstance(val, Sequence) and not isinstance(val, (str, bytes)) else 1
+            values = getattr(snapshot, "values", None)
+            if isinstance(values, Mapping):
+                msgs = values.get("messages")
+                if isinstance(msgs, Sequence) and not isinstance(msgs, (str, bytes)) and msgs:
+                    last_msg = msgs[-1]
+                    last_is_final_ai = isinstance(last_msg, AIMessage) and not bool(last_msg.tool_calls)
+        except (WorkspaceIsolationError, PersistenceError):
+            raise
+        except (KeyError, ValueError, TypeError, AttributeError, RuntimeError):
+            pass
+        return derive_operation_progress(
+            diag,
+            pending_approval_count=pending_count,
+            next_nodes=next_nodes,
+            last_message_is_final_ai=last_is_final_ai,
+            redact_fn=_redact_secret_text,
+        )
+
+
 def show_diagnostics(
     config: RunnableConfig,
     *,
@@ -2537,12 +3560,16 @@ def show_diagnostics(
     recursion_limit: int = DEFAULT_RECURSION_LIMIT,
 ) -> None:
     """Display structured, secret-free diagnostics locally without calling the LLM."""
-    report = get_thread_diagnostics(
-        config,
-        tts_enabled=tts_enabled,
-        recursion_limit=recursion_limit,
-    )
-    console.print(Panel(escape(format_agent_diagnostics(report)), title="Diagnostics"))
+    try:
+        report = get_thread_diagnostics(
+            config,
+            tts_enabled=tts_enabled,
+            recursion_limit=recursion_limit,
+        )
+    except (PersistenceError, WorkspaceIsolationError) as exc:
+        console.print(f"[red]{escape(format_runtime_error(exc))}[/]")
+        return
+    console.print(Panel(escape(format_agent_diagnostics(report)), title="Diagnostics", border_style="cyan"))
 
 
 def _coerce_trace_events(
@@ -2583,7 +3610,7 @@ def get_thread_trace(
             msgs = snapshot.values.get("messages")
             if isinstance(msgs, Sequence) and not isinstance(msgs, (str, bytes)):
                 checkpoint_messages = [m for m in msgs if isinstance(m, BaseMessage)]
-    except WorkspaceIsolationError:
+    except (WorkspaceIsolationError, PersistenceError):
         raise
     except (KeyError, ValueError, TypeError, AttributeError, RuntimeError):
         pass
@@ -2598,7 +3625,7 @@ def get_thread_trace(
                     msgs = ch.get("messages")
                     if isinstance(msgs, Sequence) and not isinstance(msgs, (str, bytes)):
                         checkpoint_messages = [m for m in msgs if isinstance(m, BaseMessage)]
-        except WorkspaceIsolationError:
+        except (WorkspaceIsolationError, PersistenceError):
             raise
         except (KeyError, ValueError, TypeError, AttributeError, RuntimeError):
             pass
@@ -2644,7 +3671,11 @@ def show_trace(
     current_turn_only: bool = True,
 ) -> None:
     """Display bounded, secret-free execution trace events locally without calling the LLM."""
-    raw_events = get_thread_trace(config, current_turn_only=current_turn_only)
+    try:
+        raw_events = get_thread_trace(config, current_turn_only=current_turn_only)
+    except (PersistenceError, WorkspaceIsolationError) as exc:
+        console.print(f"[red]{escape(format_runtime_error(exc))}[/]")
+        return
     empty_message = (
         "No execution trace events recorded for the current turn."
         if current_turn_only
@@ -2658,7 +3689,49 @@ def show_trace(
         redact_fn=_redact_secret_text,
     )
     title = "Execution Trace (Current Turn)" if current_turn_only else "Execution Trace (Thread History)"
-    console.print(Panel(escape(formatted), title=title))
+    console.print(Panel(escape(formatted), title=title, border_style="cyan"))
+
+
+@dataclass(frozen=True)
+class ClearThreadResult:
+    """Structured outcome of a non-interactive thread-clear operation."""
+
+    ok: bool
+    thread_id: str
+    message: str
+
+
+def clear_thread_service(
+    config: RunnableConfig,
+    *,
+    runtime_context: RuntimeContext | None = None,
+) -> ClearThreadResult:
+    """Clear only the target thread's checkpoint state, permissions, and runtime diagnostics."""
+    ctx = _resolve_runtime_context(runtime_context)
+    _assert_active_workspace_config(config)
+    raw_tid = get_thread_id(config)
+    tid = validate_thread_id(raw_tid if raw_tid is not None else "")
+    with (
+        _RUNTIME_LIFECYCLE_GATE.shared(),
+        _THREAD_LOCK_REGISTRY.acquire(ctx.workspace_id, tid),
+    ):
+        ctx = _resolve_runtime_context(runtime_context)
+        _assert_active_workspace_config(config)
+        ws = ctx.workspace_id or None
+        delete_fn = getattr(ctx.checkpointer, "delete_thread", None)
+        if callable(delete_fn):
+            delete_fn(tid)
+        ctx.permission_store.clear_thread(tid, workspace_id=ws)
+        ctx.runtime_trace_store.clear_thread(tid, workspace_id=ws)
+        LIVE_PROGRESS_STORE.clear(tid, workspace_id=ws)
+    return ClearThreadResult(
+        ok=True,
+        thread_id=tid,
+        message=(
+            f"Cleared conversation for thread '{tid}'. "
+            "Workspace files, CLAUDE.md, MEMORY.md, and other threads were preserved."
+        ),
+    )
 
 
 def clear_conversation(
@@ -2668,16 +3741,12 @@ def clear_conversation(
 ) -> None:
     """Clear only the active thread's checkpoint state, permissions, and runtime diagnostics."""
     ctx = _resolve_runtime_context(runtime_context)
-    ws = ctx.workspace_id or None
-    delete_fn = getattr(ctx.checkpointer, "delete_thread", None)
-    if callable(delete_fn):
-        try:
-            delete_fn(thread_id)
-        except PersistenceError as exc:
-            console.print(f"[red]{escape(format_runtime_error(exc))}[/]")
-            return
-    ctx.permission_store.clear_thread(thread_id, workspace_id=ws)
-    ctx.runtime_trace_store.clear_thread(thread_id, workspace_id=ws)
+    config = build_run_config(thread_id=thread_id, runtime_context=ctx)
+    try:
+        clear_thread_service(config, runtime_context=ctx)
+    except PersistenceError as exc:
+        console.print(f"[red]{escape(format_runtime_error(exc))}[/]")
+        return
     console.print(
         f"[cyan]Cleared conversation for thread '{escape(thread_id)}'. "
         "Workspace files, CLAUDE.md, MEMORY.md, and other threads were preserved.[/]"
@@ -2858,15 +3927,16 @@ def get_pending_approvals_service(
     runtime_context: RuntimeContext | None = None,
 ) -> tuple[dict[str, Any], ...]:
     """Inspect persisted checkpoint state for pending HITL approvals without invoking the LLM."""
-    ctx = _resolve_runtime_context(runtime_context)
-    _assert_active_workspace_config(config)
-    snapshot = ctx.graph.get_state(config)
-    pending_interrupts = [
-        intr
-        for t in (getattr(snapshot, "tasks", ()) or ())
-        for intr in (getattr(t, "interrupts", ()) or ())
-    ]
-    return _extract_interrupt_approvals(pending_interrupts)
+    with _RUNTIME_LIFECYCLE_GATE.shared():
+        ctx = _resolve_runtime_context(runtime_context)
+        _assert_active_workspace_config(config)
+        snapshot = ctx.graph.get_state(config)
+        pending_interrupts = [
+            intr
+            for t in (getattr(snapshot, "tasks", ()) or ())
+            for intr in (getattr(t, "interrupts", ()) or ())
+        ]
+        return _extract_interrupt_approvals(pending_interrupts)
 
 
 def run_turn_service(
@@ -2879,55 +3949,78 @@ def run_turn_service(
     """Invoke a single non-interactive agent turn and return a structured TurnResult."""
     ctx = _resolve_runtime_context(runtime_context)
     _assert_active_workspace_config(config)
-    t_invoke = time.perf_counter()
-    try:
-        result = ctx.graph.invoke(
-            {"messages": [HumanMessage(content=prompt_text)]},
-            config,
-        )
-    except WorkspaceIsolationError:
-        raise
-    except KeyboardInterrupt as exc:
-        _record_runtime_trace_exception(
-            exc,
-            config,
-            stage="invoke",
-            started_at=t_invoke,
-            runtime_context=ctx,
-        )
-        return TurnResult(
-            status="error",
-            messages=(),
-            pending_approvals=(),
-            message_count=_checkpoint_message_count(config, fallback_count, runtime_context=ctx),
-            error="Turn interrupted by user.",
-            error_category="user_interrupt",
-        )
-    except Exception as exc:  # noqa: BLE001 - service turn boundary: record sanitized error and return structured failure.
-        _record_runtime_trace_exception(
-            exc,
-            config,
-            stage="invoke",
-            started_at=t_invoke,
-            runtime_context=ctx,
-        )
-        return TurnResult(
-            status="error",
-            messages=(),
-            pending_approvals=(),
-            message_count=_checkpoint_message_count(config, fallback_count, runtime_context=ctx),
-            error=format_runtime_error(exc),
-            error_category=("persistence_error" if isinstance(exc, PersistenceError) else "runtime_error"),
-        )
+    tid = get_thread_id(config) or ""
+    with (
+        _RUNTIME_LIFECYCLE_GATE.shared(),
+        _THREAD_LOCK_REGISTRY.acquire(ctx.workspace_id, tid),
+    ):
+            ctx = _resolve_runtime_context(runtime_context)
+            _assert_active_workspace_config(config)
+            tid_key = tid or ""
+            LIVE_PROGRESS_STORE.clear(tid_key, workspace_id=ctx.workspace_id or None)
+            _publish_live_progress(
+                config,
+                stage="model_execution",
+                status="active",
+                workspace_id=ctx.workspace_id or None,
+            )
+            t_invoke = time.perf_counter()
+            try:
+                result = ctx.graph.invoke(
+                    {"messages": [HumanMessage(content=prompt_text)]},
+                    config,
+                )
+            except WorkspaceIsolationError:
+                raise
+            except KeyboardInterrupt as exc:
+                _record_runtime_trace_exception(
+                    exc,
+                    config,
+                    stage="invoke",
+                    started_at=t_invoke,
+                    runtime_context=ctx,
+                )
+                err_res = TurnResult(
+                    status="error",
+                    messages=(),
+                    pending_approvals=(),
+                    message_count=_checkpoint_message_count(config, fallback_count, runtime_context=ctx),
+                    error="Turn interrupted by user.",
+                    error_category="user_interrupt",
+                )
+                _publish_terminal_turn_progress(config, err_res, workspace_id=ctx.workspace_id or None)
+                return err_res
+            except Exception as exc:  # noqa: BLE001 - service turn boundary: record sanitized error and return structured failure.
+                _record_runtime_trace_exception(
+                    exc,
+                    config,
+                    stage="invoke",
+                    started_at=t_invoke,
+                    runtime_context=ctx,
+                )
+                err_res = TurnResult(
+                    status="error",
+                    messages=(),
+                    pending_approvals=(),
+                    message_count=_checkpoint_message_count(config, fallback_count, runtime_context=ctx),
+                    error=format_runtime_error(exc),
+                    error_category=(
+                        "persistence_error" if isinstance(exc, PersistenceError) else "runtime_error"
+                    ),
+                )
+                _publish_terminal_turn_progress(config, err_res, workspace_id=ctx.workspace_id or None)
+                return err_res
 
-    return _turn_result_from_graph_output(
-        result,
-        config,
-        stage="invoke",
-        started_at=t_invoke,
-        fallback_count=fallback_count,
-        ctx=ctx,
-    )
+            turn_res = _turn_result_from_graph_output(
+                result,
+                config,
+                stage="invoke",
+                started_at=t_invoke,
+                fallback_count=fallback_count,
+                ctx=ctx,
+            )
+            _publish_terminal_turn_progress(config, turn_res, workspace_id=ctx.workspace_id or None)
+            return turn_res
 
 
 def resume_turn_service(
@@ -2955,54 +4048,131 @@ def resume_turn_service(
             )
         graph_input = Command(resume=decisions)
 
-    t_resume = time.perf_counter()
-    try:
-        result = ctx.graph.invoke(graph_input, config)
-    except WorkspaceIsolationError:
-        raise
-    except KeyboardInterrupt as exc:
-        if record_exception_trace:
-            _record_runtime_trace_exception(
-                exc,
-                config,
-                stage="resume",
-                started_at=t_resume,
-                runtime_context=ctx,
-            )
-        return TurnResult(
-            status="error",
-            messages=(),
-            pending_approvals=(),
-            message_count=_checkpoint_message_count(config, fallback_count, runtime_context=ctx),
-            error="Turn interrupted by user.",
-            error_category="user_interrupt",
-        )
-    except Exception as exc:  # noqa: BLE001 - service resume boundary: record sanitized error and return structured failure.
-        if record_exception_trace:
-            _record_runtime_trace_exception(
-                exc,
-                config,
-                stage="resume",
-                started_at=t_resume,
-                runtime_context=ctx,
-            )
-        return TurnResult(
-            status="error",
-            messages=(),
-            pending_approvals=(),
-            message_count=_checkpoint_message_count(config, fallback_count, runtime_context=ctx),
-            error=format_runtime_error(exc),
-            error_category=("persistence_error" if isinstance(exc, PersistenceError) else "runtime_error"),
-        )
+    tid = get_thread_id(config) or ""
+    with (
+        _RUNTIME_LIFECYCLE_GATE.shared(),
+        _THREAD_LOCK_REGISTRY.acquire(ctx.workspace_id, tid),
+    ):
+            ctx = _resolve_runtime_context(runtime_context)
+            _assert_active_workspace_config(config)
+            t_resume = time.perf_counter()
+            try:
+                snapshot = ctx.graph.get_state(config)
+            except WorkspaceIsolationError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - service resume boundary: record sanitized error and return structured failure.
+                if record_exception_trace:
+                    _record_runtime_trace_exception(
+                        exc,
+                        config,
+                        stage="resume",
+                        started_at=t_resume,
+                        runtime_context=ctx,
+                    )
+                return TurnResult(
+                    status="error",
+                    messages=(),
+                    pending_approvals=(),
+                    message_count=_checkpoint_message_count(config, fallback_count, runtime_context=ctx),
+                    error=format_runtime_error(exc),
+                    error_category=(
+                        "persistence_error" if isinstance(exc, PersistenceError) else "runtime_error"
+                    ),
+                )
 
-    return _turn_result_from_graph_output(
-        result,
-        config,
-        stage="resume",
-        started_at=t_resume,
-        fallback_count=fallback_count,
-        ctx=ctx,
-    )
+            pending_interrupts = [
+                intr
+                for t in (getattr(snapshot, "tasks", ()) or ())
+                for intr in (getattr(t, "interrupts", ()) or ())
+            ]
+            next_nodes = tuple(getattr(snapshot, "next", ()) or ())
+            if resume_interrupted_tools:
+                if pending_interrupts or "tools" not in next_nodes:
+                    return TurnResult(
+                        status="error",
+                        messages=(),
+                        pending_approvals=(),
+                        message_count=_checkpoint_message_count(
+                            config, fallback_count, runtime_context=ctx
+                        ),
+                        error="No interrupted tool execution to resume for this thread.",
+                        error_category="no_interrupted_tools",
+                    )
+            else:
+                if not pending_interrupts:
+                    return TurnResult(
+                        status="error",
+                        messages=(),
+                        pending_approvals=(),
+                        message_count=_checkpoint_message_count(
+                            config, fallback_count, runtime_context=ctx
+                        ),
+                        error="No pending approval interrupt to resume for this thread.",
+                        error_category="no_pending_interrupt",
+                    )
+
+            _publish_live_progress(
+                config,
+                stage="tool_execution",
+                status="active",
+                workspace_id=ctx.workspace_id or None,
+                pending_approval_count=0,
+            )
+            try:
+                result = ctx.graph.invoke(graph_input, config)
+            except WorkspaceIsolationError:
+                raise
+            except KeyboardInterrupt as exc:
+                if record_exception_trace:
+                    _record_runtime_trace_exception(
+                        exc,
+                        config,
+                        stage="resume",
+                        started_at=t_resume,
+                        runtime_context=ctx,
+                    )
+                err_res = TurnResult(
+                    status="error",
+                    messages=(),
+                    pending_approvals=(),
+                    message_count=_checkpoint_message_count(config, fallback_count, runtime_context=ctx),
+                    error="Turn interrupted by user.",
+                    error_category="user_interrupt",
+                )
+                _publish_terminal_turn_progress(config, err_res, workspace_id=ctx.workspace_id or None)
+                return err_res
+            except Exception as exc:  # noqa: BLE001 - service resume boundary: record sanitized error and return structured failure.
+                if record_exception_trace:
+                    _record_runtime_trace_exception(
+                        exc,
+                        config,
+                        stage="resume",
+                        started_at=t_resume,
+                        runtime_context=ctx,
+                    )
+                err_res = TurnResult(
+                    status="error",
+                    messages=(),
+                    pending_approvals=(),
+                    message_count=_checkpoint_message_count(config, fallback_count, runtime_context=ctx),
+                    error=format_runtime_error(exc),
+                    error_category=(
+                        "persistence_error" if isinstance(exc, PersistenceError) else "runtime_error"
+                    ),
+                )
+                _publish_terminal_turn_progress(config, err_res, workspace_id=ctx.workspace_id or None)
+                return err_res
+
+            turn_res = _turn_result_from_graph_output(
+                result,
+                config,
+                stage="resume",
+                started_at=t_resume,
+                fallback_count=fallback_count,
+                ctx=ctx,
+            )
+            _publish_terminal_turn_progress(config, turn_res, workspace_id=ctx.workspace_id or None)
+            return turn_res
 
 
 def _continue_cli_interrupts(
@@ -3014,6 +4184,9 @@ def _continue_cli_interrupts(
 ) -> tuple[dict[str, Any] | None, int]:
     """Drive interactive CLI approval prompts until TurnResult completes or errors."""
     while turn_res.status == "interrupted":
+        console.print(
+            f"[yellow]Awaiting approval for {len(turn_res.pending_approvals)} action(s)...[/]"
+        )
         answer = ask_permission([dict(item) for item in turn_res.pending_approvals])
         with console.status("[cyan]Executing approved actions...[/]", spinner="dots"):
             turn_res = resume_turn_service(
@@ -3227,8 +4400,18 @@ def _run_agent_turn(
     return {"messages": list(turn_res.messages)}, shown
 
 
+@dataclass(frozen=True)
+class CliStartupOptions:
+    """Validated startup CLI options."""
+
+    workdir: Path | None
+    thread_id: str
+    provider: str | None = None
+    model: str | None = None
+
+
 def build_cli_parser() -> argparse.ArgumentParser:
-    """Create the command-line parser for workspace and thread selection."""
+    """Create the command-line parser for workspace, thread, and provider/model selection."""
     parser = argparse.ArgumentParser(
         prog="skyre",
         description="Local AI coding agent scoped strictly to a target workspace directory.",
@@ -3253,13 +4436,25 @@ def build_cli_parser() -> argparse.ArgumentParser:
             "(defaults to a freshly generated safe session ID)."
         ),
     )
+    parser.add_argument(
+        "--provider",
+        dest="provider",
+        metavar="NAME",
+        default=None,
+        help="AI provider to use (gemini, openai, openrouter, anthropic; defaults to gemini).",
+    )
+    parser.add_argument(
+        "--model",
+        dest="model",
+        metavar="MODEL",
+        default=None,
+        help="Model name for the selected provider (defaults to the provider's default model).",
+    )
     return parser
 
 
-def parse_cli_args(
-    argv: Sequence[str] | None = None,
-) -> tuple[Path | None, str]:
-    """Parse and validate CLI arguments before agent startup."""
+def parse_cli_options(argv: Sequence[str] | None = None) -> CliStartupOptions:
+    """Parse and validate all startup CLI options before agent initialization."""
     parser = build_cli_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -3278,7 +4473,26 @@ def parse_cli_args(
     else:
         validated_thread = generate_default_thread_id()
 
-    return validated_workdir, validated_thread
+    if args.provider is not None or args.model is not None:
+        try:
+            resolve_provider_and_model(args.provider, args.model)
+        except (TypeError, ValueError) as exc:
+            parser.error(str(exc))
+
+    return CliStartupOptions(
+        workdir=validated_workdir,
+        thread_id=validated_thread,
+        provider=args.provider,
+        model=args.model,
+    )
+
+
+def parse_cli_args(
+    argv: Sequence[str] | None = None,
+) -> tuple[Path | None, str]:
+    """Parse and validate CLI arguments before agent startup."""
+    opts = parse_cli_options(argv)
+    return opts.workdir, opts.thread_id
 
 
 def chat(
@@ -3298,9 +4512,12 @@ def chat(
 
     console.print(Panel.fit(
         "Welcome to Skyre!\n"
-        f"Workspace: {escape(str(WORKDIR))} | Thread: {escape(active_thread_id)} | Model: {escape(CONFIG.model_name)}\n"
+        f"Provider: {escape(CONFIG.provider)} | Model: {escape(CONFIG.model_name)}\n"
+        f"Workspace: {escape(str(WORKDIR))} | Thread: {escape(active_thread_id)}\n"
         "Languages: English (en), Telugu (te), Hindi (hi)\n"
-        "Type /help for commands, /voice to speak, /exit to quit."))
+        "Type /help for commands, /voice to speak, /exit to quit (Ctrl+C to interrupt).",
+        border_style="cyan",
+    ))
     config = build_run_config(thread_id=active_thread_id, recursion_limit=recursion_limit)
     shown = _inspect_and_recover_session(config, active_thread_id)
     tts_enabled = False
@@ -3322,7 +4539,8 @@ def chat(
                 console.print("[yellow]Goodbye![/]")
                 break
             if cmd == "/help":
-                show_help()
+                help_arg = task[len("/help"):].strip()
+                show_help(help_arg or None)
                 continue
             if cmd == "/plan":
                 show_plan(config)
@@ -3364,6 +4582,14 @@ def chat(
                 clear_conversation(active_thread_id)
                 shown = 0
                 continue
+            if cmd == "/provider":
+                provider_arg = task[len("/provider"):].strip()
+                handle_provider_command(provider_arg, active_thread_id=active_thread_id)
+                continue
+            if cmd == "/model":
+                model_arg = task[len("/model"):].strip()
+                handle_model_command(model_arg, active_thread_id=active_thread_id)
+                continue
             if cmd == "/tts":
                 tts_enabled = not tts_enabled
                 state_label = "enabled" if tts_enabled else "muted"
@@ -3400,8 +4626,10 @@ def chat(
                     continue
                 console.print(f"[bold]You said:[/] {escape(task)}")
             else:
+                close = difflib.get_close_matches(cmd, list(_COMMAND_HELP.keys()), n=1, cutoff=0.55)
+                suggestion = f" Did you mean [bold]{escape(close[0])}[/]?" if close else ""
                 console.print(
-                    f"[yellow]Unknown command:[/] {escape(cmd)}. "
+                    f"[yellow]Unknown command:[/] {escape(cmd)}.{suggestion} "
                     "Type [bold]/help[/] to list supported commands."
                 )
                 continue
@@ -3427,13 +4655,17 @@ def chat(
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Validate CLI flags, configure the target workspace, and launch interactive chat."""
-    validated_workdir, active_thread_id = parse_cli_args(argv)
+    opts = parse_cli_options(argv)
     try:
-        configure_workspace(validated_workdir)
+        configure_workspace(
+            opts.workdir,
+            provider=opts.provider,
+            model_name=opts.model,
+        )
     except (ValueError, PersistenceError) as exc:
-        print(f"Configuration error: {exc}", file=sys.stderr)
+        print(f"Configuration error: {_redact_secret_text(str(exc))}", file=sys.stderr)
         return 1
-    chat(thread_id=active_thread_id)
+    chat(thread_id=opts.thread_id)
     return 0
 
 

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import math
+import threading
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from langchain_core.messages import BaseMessage
 from rich.markup import escape
@@ -29,7 +31,36 @@ MAX_DIAGNOSTIC_RECENT_EVENTS = 12
 MAX_DIAGNOSTIC_OUTPUT_CHARS = 4000
 MAX_DIAGNOSTIC_ERROR_CATEGORIES = 16
 MAX_DIAGNOSTIC_FIELD_CHARS = 240
+MAX_PROGRESS_STAGES = 10
+MAX_LIVE_PROGRESS_THREADS = 128
 DEFAULT_TERMINAL_MODE = "local subprocess (not a security sandbox)"
+
+OperationStage = Literal[
+    "idle",
+    "planning",
+    "model_execution",
+    "awaiting_approval",
+    "tool_execution",
+    "verification",
+    "completed",
+    "interrupted",
+    "failed",
+]
+OperationStatus = Literal[
+    "idle",
+    "active",
+    "waiting",
+    "completed",
+    "interrupted",
+    "failed",
+]
+
+_VERIFICATION_TOOL_NAMES: frozenset[str] = frozenset(
+    {"verify_syntax", "run_pytest", "run_pyright", "run_ruff"}
+)
+_PLANNING_TOOL_NAMES: frozenset[str] = frozenset(
+    {"create_plan", "update_plan_step", "get_plan", "clear_plan"}
+)
 
 
 def _sanitize_diag_text(
@@ -81,6 +112,7 @@ class ProcessDiagnostics:
     web_search_enabled: bool
     voice_configured: bool
     terminal_mode: str = DEFAULT_TERMINAL_MODE
+    provider: str = "gemini"
 
 
 @dataclass(frozen=True)
@@ -139,6 +171,259 @@ class AgentDiagnosticsReport:
     turn: TurnDiagnostics
 
 
+@dataclass(frozen=True)
+class OperationProgress:
+    """Bounded operation-stage summary derived from existing diagnostics and checkpoint state."""
+
+    stage: OperationStage
+    status: OperationStatus
+    last_event_type: str | None = None
+    last_tool_name: str | None = None
+    pending_approval_count: int = 0
+    plan_completed_steps: int = 0
+    plan_total_steps: int = 0
+    llm_call_count: int = 0
+    tool_call_count: int = 0
+    verification_checks_run: int = 0
+    error_summary: str = ""
+    recent_stages: tuple[OperationStage, ...] = ()
+
+
+def _event_to_stage(ev: TraceEvent) -> OperationStage | None:
+    if ev.event_type == "approval_requested":
+        return "awaiting_approval"
+    if ev.event_type in {"llm_error", "turn_runtime_error", "recovery_stopped"} or ev.outcome in {
+        "error",
+        "stopped",
+    }:
+        return "failed"
+    if ev.event_type == "llm_call":
+        return "model_execution"
+    if ev.event_type in {"tool_executed", "approval_decision", "tool_blocked"}:
+        if ev.tool_name in _VERIFICATION_TOOL_NAMES:
+            return "verification"
+        if ev.tool_name in _PLANNING_TOOL_NAMES:
+            return "planning"
+        return "tool_execution"
+    return None
+
+
+def derive_operation_progress(
+    diagnostics: AgentDiagnosticsReport,
+    *,
+    pending_approval_count: int = 0,
+    next_nodes: Sequence[str] = (),
+    last_message_is_final_ai: bool = False,
+    redact_fn: Callable[[str], str] | None = None,
+) -> OperationProgress:
+    """Derive factual operation stage and bounded progress history without fabricating metrics."""
+    th = diagnostics.thread
+    tu = diagnostics.turn
+    events = tu.recent_events
+    last_ev = events[-1] if events else None
+    pending_count = _safe_nonneg_int(pending_approval_count)
+    next_set = {str(n) for n in next_nodes if str(n).strip()}
+    ver_checks = sum(
+        1
+        for ev in events
+        if ev.event_type == "tool_executed" and ev.tool_name in _VERIFICATION_TOOL_NAMES
+    )
+
+    if pending_count > 0 or ("human_review" in next_set or "prepare_review" in next_set):
+        stage: OperationStage = "awaiting_approval"
+        status: OperationStatus = "waiting"
+    elif next_set:
+        stage = "interrupted"
+        status = "interrupted"
+    elif not th.has_checkpoint and tu.turn_event_count == 0 and th.runtime_error_events == 0:
+        stage = "idle"
+        status = "idle"
+    elif (
+        tu.recovery_exhausted
+        or (
+            last_ev is not None
+            and (
+                last_ev.outcome in {"error", "stopped"}
+                or last_ev.event_type in {"turn_runtime_error", "recovery_stopped"}
+            )
+            and not last_message_is_final_ai
+        )
+        or (th.runtime_error_events > 0 and not last_message_is_final_ai and last_ev is None)
+    ):
+        stage = "failed"
+        status = "failed"
+    elif last_message_is_final_ai:
+        stage = "completed"
+        status = "completed"
+    elif last_ev is not None:
+        mapped = _event_to_stage(last_ev)
+        if mapped == "awaiting_approval":
+            stage, status = "awaiting_approval", "waiting"
+        elif mapped == "failed":
+            stage, status = "failed", "failed"
+        elif mapped is not None:
+            stage, status = mapped, "active"
+        else:
+            stage, status = ("completed", "completed") if th.has_checkpoint else ("idle", "idle")
+    elif th.has_checkpoint:
+        stage, status = (
+            ("planning", "active")
+            if (th.has_task_plan and th.plan_completed_steps < th.plan_total_steps and th.message_count == 0)
+            else ("completed", "completed")
+        )
+    else:
+        stage, status = "idle", "idle"
+
+    stages: list[OperationStage] = []
+    for ev in events:
+        ev_stage = _event_to_stage(ev)
+        if ev_stage is not None and (not stages or stages[-1] != ev_stage):
+            stages.append(ev_stage)
+    if stage != "idle" and (not stages or stages[-1] != stage):
+        stages.append(stage)
+    bounded_stages = tuple(stages[-MAX_PROGRESS_STAGES:])
+
+    err_summary = (
+        _sanitize_diag_text(tu.last_error_summary, redact_fn=redact_fn)
+        if tu.last_error_summary
+        else ""
+    )
+    return OperationProgress(
+        stage=stage,
+        status=status,
+        last_event_type=last_ev.event_type if last_ev is not None else None,
+        last_tool_name=last_ev.tool_name if last_ev is not None else None,
+        pending_approval_count=pending_count,
+        plan_completed_steps=th.plan_completed_steps,
+        plan_total_steps=th.plan_total_steps,
+        llm_call_count=tu.llm_call_count,
+        tool_call_count=tu.tool_call_count,
+        verification_checks_run=ver_checks,
+        error_summary=err_summary,
+        recent_stages=bounded_stages,
+    )
+
+
+def format_operation_progress(progress: OperationProgress) -> str:
+    """Format OperationProgress into a concise, secret-free summary line."""
+    parts = [f"stage={progress.stage}", f"status={progress.status}"]
+    if progress.pending_approval_count > 0:
+        parts.append(f"pending_approvals={progress.pending_approval_count}")
+    if progress.plan_total_steps > 0:
+        parts.append(f"plan={progress.plan_completed_steps}/{progress.plan_total_steps}")
+    if progress.last_tool_name:
+        parts.append(f"last_tool={progress.last_tool_name}")
+    return ", ".join(parts)
+
+
+class LiveProgressStore:
+    """Thread-safe, workspace-isolated, bounded store for live OperationProgress snapshots."""
+
+    def __init__(self, max_threads: int = MAX_LIVE_PROGRESS_THREADS) -> None:
+        self._lock = threading.Lock()
+        self._max_threads = max(1, max_threads)
+        self._entries: OrderedDict[tuple[str, str], OperationProgress] = OrderedDict()
+
+    @staticmethod
+    def _key(thread_id: str, workspace_id: str | None) -> tuple[str, str]:
+        return (workspace_id or "", thread_id)
+
+    def get(
+        self,
+        thread_id: str,
+        *,
+        workspace_id: str | None = None,
+    ) -> OperationProgress | None:
+        with self._lock:
+            return self._entries.get(self._key(thread_id, workspace_id))
+
+    def set(
+        self,
+        thread_id: str,
+        progress: OperationProgress,
+        *,
+        workspace_id: str | None = None,
+    ) -> None:
+        key = self._key(thread_id, workspace_id)
+        with self._lock:
+            self._entries[key] = progress
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._max_threads:
+                self._entries.popitem(last=False)
+
+    def record_stage(
+        self,
+        thread_id: str,
+        *,
+        stage: OperationStage,
+        status: OperationStatus,
+        workspace_id: str | None = None,
+        last_event_type: str | None = None,
+        last_tool_name: str | None = None,
+        pending_approval_count: int = 0,
+        plan_completed_steps: int | None = None,
+        plan_total_steps: int | None = None,
+        increment_llm_calls: int = 0,
+        increment_tool_calls: int = 0,
+        increment_verification_checks: int = 0,
+        error_summary: str | None = None,
+        redact_fn: Callable[[str], str] | None = None,
+    ) -> OperationProgress:
+        key = self._key(thread_id, workspace_id)
+        with self._lock:
+            prev = self._entries.get(key)
+            stages = list(prev.recent_stages) if prev is not None else []
+            if stage != "idle" and (not stages or stages[-1] != stage):
+                stages.append(stage)
+            bounded_stages = tuple(stages[-MAX_PROGRESS_STAGES:])
+
+            prev_llm = prev.llm_call_count if prev is not None else 0
+            prev_tool = prev.tool_call_count if prev is not None else 0
+            prev_ver = prev.verification_checks_run if prev is not None else 0
+            prev_plan_done = prev.plan_completed_steps if prev is not None else 0
+            prev_plan_total = prev.plan_total_steps if prev is not None else 0
+            prev_ev = prev.last_event_type if prev is not None else None
+            prev_tool_name = prev.last_tool_name if prev is not None else None
+            prev_err = prev.error_summary if prev is not None else ""
+
+            if error_summary is not None:
+                cleaned_err = _sanitize_diag_text(error_summary, redact_fn=redact_fn) if error_summary else ""
+            else:
+                cleaned_err = prev_err
+
+            updated = OperationProgress(
+                stage=stage,
+                status=status,
+                last_event_type=last_event_type if last_event_type is not None else prev_ev,
+                last_tool_name=last_tool_name if last_tool_name is not None else prev_tool_name,
+                pending_approval_count=max(0, pending_approval_count),
+                plan_completed_steps=(
+                    max(0, plan_completed_steps) if plan_completed_steps is not None else prev_plan_done
+                ),
+                plan_total_steps=(
+                    max(0, plan_total_steps) if plan_total_steps is not None else prev_plan_total
+                ),
+                llm_call_count=max(0, prev_llm + increment_llm_calls),
+                tool_call_count=max(0, prev_tool + increment_tool_calls),
+                verification_checks_run=max(0, prev_ver + increment_verification_checks),
+                error_summary=cleaned_err,
+                recent_stages=bounded_stages,
+            )
+            self._entries[key] = updated
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._max_threads:
+                self._entries.popitem(last=False)
+            return updated
+
+    def clear(self, thread_id: str, *, workspace_id: str | None = None) -> None:
+        with self._lock:
+            self._entries.pop(self._key(thread_id, workspace_id), None)
+
+    def clear_all(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+
 def build_process_diagnostics(
     *,
     model_name: str,
@@ -150,6 +435,7 @@ def build_process_diagnostics(
     web_search_enabled: bool = False,
     voice_configured: bool = False,
     terminal_mode: str = DEFAULT_TERMINAL_MODE,
+    provider: str = "gemini",
     redact_fn: Callable[[str], str] | None = None,
 ) -> ProcessDiagnostics:
     """Build sanitized ProcessDiagnostics shared by /status and /diagnostics."""
@@ -174,6 +460,7 @@ def build_process_diagnostics(
         web_search_enabled=bool(web_search_enabled),
         voice_configured=bool(voice_configured),
         terminal_mode=_sanitize_diag_text(terminal_mode, max_chars=120) or DEFAULT_TERMINAL_MODE,
+        provider=_sanitize_diag_text(provider, max_chars=40, redact_fn=redact_fn) or "gemini",
     )
 
 
@@ -188,6 +475,7 @@ def format_process_status(
     web_state = "enabled" if process.web_search_enabled else "disabled (missing TAVILY_API_KEY)"
     voice_state = "configured" if process.voice_configured else "not configured (missing ASSEMBLYAI_API_KEY)"
     return (
+        f"[bold]Provider:[/] {escape(process.provider)}\n"
         f"[bold]Model:[/] {escape(process.model_name)}\n"
         f"[bold]Workspace:[/] {escape(str(workspace_path))}\n"
         f"[bold]Thread ID:[/] {escape(str(thread_id))}\n"
@@ -392,6 +680,7 @@ def format_agent_diagnostics(
     p = report.process
     th = report.thread
     tu = report.turn
+    progress = derive_operation_progress(report)
 
     plan_summary = (
         f"active ({th.plan_completed_steps}/{th.plan_total_steps} completed, "
@@ -413,6 +702,7 @@ def format_agent_diagnostics(
 
     base_lines = [
         "Process:",
+        f"  Provider: {p.provider}",
         f"  Model: {p.model_name}",
         f"  Workspace: {p.workspace_display_name}",
         f"  Language: {p.language_name} ({p.language_native}) [{p.language_code}]",
@@ -429,6 +719,7 @@ def format_agent_diagnostics(
         f"  Retained trace events: {th.retained_trace_events}",
         f"  Runtime error events: {th.runtime_error_events}",
         "Current Turn:",
+        f"  Progress: {format_operation_progress(progress)}",
         f"  Active turn anchor: {'yes' if tu.has_turn_anchor else 'no'}",
         f"  Failures: {tu.total_failures}/{tu.max_failures} (exhausted={'yes' if tu.recovery_exhausted else 'no'})",
         f"  Tracked signatures: failures={tu.identical_failure_count}, denials={tu.denied_signature_count}",

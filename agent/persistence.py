@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sqlite3
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
@@ -205,6 +206,25 @@ class WorkspaceScopedSqliteSaver(SqliteSaver):
             pass
 
 
+def _harden_state_permissions(db_path: Path) -> None:
+    """Restrict persistent state directory and SQLite files on POSIX without breaking Windows."""
+    if os.name == "nt":
+        return
+    try:
+        if db_path.parent.exists():
+            os.chmod(db_path.parent, 0o700)
+    except OSError:
+        pass
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            target = db_path.with_name(f"{db_path.name}{suffix}")
+            if target.exists():
+                os.chmod(target, 0o600)
+        except OSError:
+            # Never break persistence if the underlying filesystem/ACL disallows chmod.
+            pass
+
+
 def create_sqlite_checkpointer(
     *,
     db_path: Path,
@@ -225,6 +245,7 @@ def create_sqlite_checkpointer(
             active_workspace_fn=active_workspace_fn,
         )
         saver.setup()
+        _harden_state_permissions(db_path)
         return saver
     except Exception as exc:
         if conn is not None:

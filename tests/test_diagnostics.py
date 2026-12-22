@@ -257,10 +257,13 @@ def test_turn2_precommit_llm_failure_and_thread_vs_turn_counts(
                 AIMessage(content="", tool_calls=[{"name": "read_file", "args": {"file_path": "miss.py"}, "id": "m1"}]),
                 AIMessage(content="", tool_calls=[{"name": "read_file", "args": {"file_path": "hello.py"}, "id": "ok1"}]),
                 AIMessage(content="Recovered in Turn 1."),
-                # Turn 2: fails inside llm() before trace_state or failure_state commits
+                # Turn 2: fails inside llm() before trace_state or failure_state commits (exhausts 2 retries)
+                TimeoutError("secret raw timeout exception message"),
+                TimeoutError("secret raw timeout exception message"),
                 TimeoutError("secret raw timeout exception message"),
             ],
         )
+        monkeypatch.setattr(agent, "_llm_sleep", lambda *_a: None)
         cfg = agent.build_run_config(thread_id="diag-turn2-fail")
         res1, _ = agent._run_agent_turn("first prompt", cfg, 0)
         assert res1 is not None
@@ -466,3 +469,130 @@ def test_thread_isolation_clear_and_cli_diagnostics_status_integration(
         assert "tid-1" in status_body and str(workdir) in status_body
     finally:
         os.chdir(orig_cwd)
+
+
+def test_process_diagnostics_provider_compatibility_and_sanitization() -> None:
+    from agent.diagnostics import (
+        ProcessDiagnostics,
+        build_process_diagnostics,
+        format_process_status,
+    )
+
+    # Positional construction without provider preserves default "gemini"
+    legacy_proc = ProcessDiagnostics(
+        "m",
+        "ws",
+        "en",
+        "English",
+        "English",
+        False,
+        25,
+        False,
+        False,
+    )
+    assert legacy_proc.provider == "gemini"
+
+    # build_process_diagnostics sanitizes and propagates provider
+    proc = build_process_diagnostics(
+        model_name="gpt-4o",
+        workdir="repo",
+        provider="openai\nsk-secret",
+        redact_fn=lambda s: s.replace("sk-secret", "[REDACTED]"),
+    )
+    assert "sk-secret" not in proc.provider
+    assert proc.provider.startswith("openai")
+
+    status_text = format_process_status(proc, workspace_path="repo", thread_id="t-1")
+    assert "Provider:" in status_text
+    assert "openai" in status_text
+
+
+def test_phase14_3_derive_operation_progress_transitions_and_bounds() -> None:
+    from langchain_core.messages import HumanMessage
+
+    from agent.diagnostics import (
+        MAX_PROGRESS_STAGES,
+        derive_operation_progress,
+        format_operation_progress,
+    )
+    from agent.recovery import compute_turn_anchor
+    from agent.tracing import TurnTraceState
+
+    proc = build_process_diagnostics(model_name="gemini-3.5-flash-lite", workdir="repo")
+
+    # 1. Idle thread (no checkpoint, no events)
+    idle_rep = collect_agent_diagnostics(process=proc, has_checkpoint=False)
+    p_idle = derive_operation_progress(idle_rep)
+    assert p_idle.stage == "idle"
+    assert p_idle.status == "idle"
+    assert p_idle.recent_stages == ()
+
+    # 2. Awaiting approval
+    p_wait = derive_operation_progress(idle_rep, pending_approval_count=2, next_nodes=("human_review",))
+    assert p_wait.stage == "awaiting_approval"
+    assert p_wait.status == "waiting"
+    assert p_wait.pending_approval_count == 2
+
+    # 3. Interrupted mid-tool execution
+    p_intr = derive_operation_progress(idle_rep, next_nodes=("tools",))
+    assert p_intr.stage == "interrupted"
+    assert p_intr.status == "interrupted"
+
+    # 4. Active verification & bounded recent_stages
+    turn_msgs = [HumanMessage(content="run tests")]
+    anchor = compute_turn_anchor(turn_msgs)
+    ts = TurnTraceState(turn_anchor=anchor)
+    for idx in range(12):
+        ts = ts.append_event(
+            idempotency_key=f"k-llm-{idx}",
+            thread_id="t1",
+            event_type="llm_call",
+            outcome="ok",
+            summary="llm",
+        )
+        ts = ts.append_event(
+            idempotency_key=f"k-tool-{idx}",
+            thread_id="t1",
+            event_type="tool_executed",
+            outcome="ok",
+            tool_name="run_pytest" if idx == 11 else "read_file",
+            summary="tool",
+        )
+    ver_rep = collect_agent_diagnostics(
+        process=proc,
+        has_checkpoint=True,
+        messages=turn_msgs,
+        raw_trace_state=ts.to_dict(),
+    )
+    p_ver = derive_operation_progress(ver_rep)
+    assert p_ver.stage == "verification"
+    assert p_ver.status == "active"
+    assert p_ver.verification_checks_run >= 1
+    assert len(p_ver.recent_stages) <= MAX_PROGRESS_STAGES
+
+    # 5. Failed with secret redaction & formatted diagnostics inclusion
+    ts_err = TurnTraceState(turn_anchor=anchor).append_event(
+        idempotency_key="k-err",
+        thread_id="t1",
+        event_type="turn_runtime_error",
+        outcome="error",
+        error_category="command_failed",
+        summary="Auth failed AIzaSecret12345",
+    )
+    err_rep = collect_agent_diagnostics(
+        process=proc,
+        has_checkpoint=True,
+        messages=turn_msgs,
+        raw_trace_state=ts_err.to_dict(),
+        redact_fn=lambda s: s.replace("AIzaSecret12345", "[REDACTED]"),
+    )
+    p_err = derive_operation_progress(
+        err_rep,
+        redact_fn=lambda s: s.replace("AIzaSecret12345", "[REDACTED]"),
+    )
+    assert p_err.stage == "failed"
+    assert p_err.status == "failed"
+    assert "AIzaSecret12345" not in p_err.error_summary
+    assert "[REDACTED]" in p_err.error_summary
+    assert "stage=failed, status=failed" in format_operation_progress(p_err)
+    assert "Progress: stage=failed, status=failed" in format_agent_diagnostics(err_rep)

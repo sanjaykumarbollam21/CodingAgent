@@ -148,13 +148,20 @@ def test_runtime_error_recovery_and_secret_redaction(
             monkeypatch,
             [
                 ConnectionError("DNS failed with AIzaFakeSecretValue1234567890abcd"),
+                ConnectionError("DNS failed with AIzaFakeSecretValue1234567890abcd"),
+                ConnectionError("DNS failed with AIzaFakeSecretValue1234567890abcd"),
                 TimeoutError("timed out after 30s"),
+                TimeoutError("timed out after 30s"),
+                TimeoutError("timed out after 30s"),
+                RuntimeError("429 ResourceExhausted quota exceeded SECRET_G_999"),
+                RuntimeError("429 ResourceExhausted quota exceeded SECRET_G_999"),
                 RuntimeError("429 ResourceExhausted quota exceeded SECRET_G_999"),
                 ValueError("Invalid model output"),
                 AIMessage(content="Recovered cleanly!"),
             ],
             google_secret="SECRET_G_999",
         )
+        monkeypatch.setattr(agent, "_llm_sleep", lambda *_a: None)
 
         inputs = iter(["t1", "t2", "t3", "t4", "t5", "/exit"])
         monkeypatch.setattr(agent.console, "input", lambda *_a, **_kw: next(inputs))
@@ -163,8 +170,8 @@ def test_runtime_error_recovery_and_secret_redaction(
         agent.chat(thread_id="err-recovery")
         out = capsys.readouterr().out
 
-        # Each turn called once (no automatic retries) and recovered on turn 5
-        assert bound_model.invoke.call_count == 5
+        # Transient errors retry up to MAX_LLM_TRANSIENT_RETRIES (3 calls each); ValueError and success call once
+        assert bound_model.invoke.call_count == 11
         assert "Network connection error" in out
         assert "Request timed out" in out
         assert "API rate limit or quota reached" in out
@@ -577,5 +584,106 @@ def test_confirm_yes_no_renders_bracket_and_validates_inputs(
 
         monkeypatch.setattr("builtins.input", _raise_ki)
         assert agent._confirm_yes_no("Proceed with rollback?") is False
+    finally:
+        os.chdir(orig_cwd)
+
+
+def test_phase14_1_grouped_help_command_topics_and_typo_suggestions(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    orig_cwd = Path.cwd()
+    try:
+        agent, _wd, bound_model = _setup_agent(
+            tmp_path,
+            monkeypatch,
+            [AIMessage(content="Should not be called")],
+        )
+        inputs = iter(
+            [
+                "/help",
+                "/help rollback",
+                "/help /provider",
+                "/help rolback",
+                "/stauts",
+                "/exit",
+            ]
+        )
+        monkeypatch.setattr(agent.console, "input", lambda *_a, **_kw: next(inputs))
+
+        agent.chat(thread_id="cli-14-1")
+        out = capsys.readouterr().out
+
+        assert bound_model.invoke.call_count == 0
+        # Welcome banner includes active provider & model
+        assert "Provider: gemini | Model:" in out
+        # Grouped /help sections
+        assert "Session & Inspection" in out
+        assert "Changes & Rollback" in out
+        assert "Providers & Models" in out
+        assert "Voice & Language" in out
+        # Focused /help <command> output
+        assert "Help: /rollback" in out
+        assert "Help: /provider" in out
+        # Typo suggestions
+        assert "No help entry for rolback" in out
+        assert "Did you mean /rollback?" in out
+        assert "Unknown command: /stauts" in out
+        assert "Did you mean /status?" in out
+    finally:
+        os.chdir(orig_cwd)
+
+
+def test_phase14_1_inspection_isolation_and_startup_secret_redaction(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    orig_cwd = Path.cwd()
+    try:
+        agent, _wd, _ = _setup_agent(
+            tmp_path,
+            monkeypatch,
+            [AIMessage(content="ok")],
+            google_secret="AIzaPhase14SecretKey1234567890",
+        )
+        cfg = agent.build_run_config("t-14-1-iso")
+
+        # Actionable recovery hints in format_runtime_error without leaking secrets
+        auth_msg = agent.format_runtime_error(
+            RuntimeError("401 Unauthorized AIzaPhase14SecretKey1234567890")
+        )
+        assert "/provider" in auth_msg
+        assert "AIzaPhase14SecretKey1234567890" not in auth_msg
+
+        mnf_msg = agent.format_runtime_error(
+            RuntimeError("404 model not found: bad-model AIzaPhase14SecretKey1234567890")
+        )
+        assert "/model" in mnf_msg
+        assert "AIzaPhase14SecretKey1234567890" not in mnf_msg
+
+        # Inspection wrappers handle WorkspaceIsolationError gracefully
+        bad_cfg = {"configurable": {"thread_id": "t-14-1-iso", "workspace_id": "wrong-ws"}}
+        for fn in (
+            agent.show_plan,
+            agent.show_changes,
+            agent.show_report,
+            agent.show_diagnostics,
+            agent.show_trace,
+        ):
+            fn(bad_cfg)
+        out = capsys.readouterr().out
+        assert out.count("WorkspaceIsolationError") >= 5 or "Unexpected error" in out
+
+        # main() redacts secret values from startup configuration errors on stderr
+        def _fail_cfg(*_a, **_kw):
+            raise ValueError("Invalid key AIzaPhase14SecretKey1234567890")
+
+        monkeypatch.setattr(agent, "configure_workspace", _fail_cfg)
+        rc = agent.main(["--workdir", str(tmp_path)])
+        assert rc == 1
+        err = capsys.readouterr().err
+        assert "Configuration error:" in err
+        assert "AIzaPhase14SecretKey1234567890" not in err
+
+        # Cleanup active checkpointer
+        assert cfg["configurable"]["thread_id"] == "t-14-1-iso"
     finally:
         os.chdir(orig_cwd)
