@@ -289,3 +289,81 @@ def test_load_config_byok_conditional_provider_validation(tmp_path: Path, monkey
 
     with pytest.raises(ValueError, match="Unsupported provider"):
         load_config(tmp_path, load_env_file=False, provider="unknown_llm")
+
+
+def test_conftest_allows_collection_without_google_api_key_and_preserves_existing() -> None:
+    import os
+    import subprocess
+    import sys
+
+    root_dir = Path(__file__).resolve().parent.parent
+
+    # 1. Without GOOGLE_API_KEY (and without .env loading), importing tests.conftest
+    #    supplies a placeholder key so importing skyre succeeds without real credentials.
+    env_no_key = os.environ.copy()
+    env_no_key.pop("GOOGLE_API_KEY", None)
+    env_no_key.pop("SKYRE_PROVIDER", None)
+    env_no_key.pop("SKYRE_MODEL", None)
+    proc_import = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import os, dotenv; "
+                "dotenv.load_dotenv = lambda *_a, **_kw: False; "
+                "import tests.conftest; "
+                "assert os.environ.get('GOOGLE_API_KEY') == 'test-ci-placeholder-google-api-key'; "
+                "import skyre; "
+                "assert skyre.CONFIG.provider == 'gemini'"
+            ),
+        ],
+        cwd=str(root_dir),
+        env=env_no_key,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc_import.returncode == 0, proc_import.stderr
+
+    # 2. Existing GOOGLE_API_KEY is preserved by tests.conftest
+    env_with_key = env_no_key.copy()
+    env_with_key["GOOGLE_API_KEY"] = "existing-user-key"
+    proc_keep = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import os, tests.conftest; "
+                "assert os.environ.get('GOOGLE_API_KEY') == 'existing-user-key'"
+            ),
+        ],
+        cwd=str(root_dir),
+        env=env_with_key,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert proc_keep.returncode == 0, proc_keep.stderr
+
+    # 3. Collection of the three skyre-importing test modules succeeds without GOOGLE_API_KEY
+    proc_collect = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "--collect-only",
+            "-q",
+            "tests/test_api.py",
+            "tests/test_e2e_workflows.py",
+            "tests/test_multi_file_changes.py",
+        ],
+        cwd=str(root_dir),
+        env=env_no_key,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc_collect.returncode == 0, proc_collect.stdout + proc_collect.stderr
