@@ -193,6 +193,7 @@ def create_chat_model(
                 base_url=OPENROUTER_BASE_URL,
                 request_timeout=resolved_timeout,
                 max_retries=max_retries,
+                max_tokens=8192,
             )
 
         if canonical == "anthropic":

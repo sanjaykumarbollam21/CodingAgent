@@ -79,6 +79,7 @@ def test_create_chat_model_dispatches_all_providers(monkeypatch) -> None:
             "base_url": OPENROUTER_BASE_URL,
             "request_timeout": 60.0,
             "max_retries": 0,
+            "max_tokens": 8192,
         },
     )
 
@@ -217,6 +218,7 @@ def test_missing_credentials_and_auth_error_redaction(
     monkeypatch.setattr(agent, "init_chat_model", lambda *_a, **_kw: fake_model)
 
     agent.configure_workspace(repo)
+    monkeypatch.setattr(agent, "model", fake_model)
     ctx = agent.CURRENT_RUNTIME_CONTEXT
     assert ctx is not None
     monkeypatch.setattr(
@@ -793,7 +795,7 @@ def test_cli_provider_and_model_commands_switching_prompts_and_preservation(
     monkeypatch.setattr(agent, "init_chat_model", _fake_init)
     monkeypatch.setattr(agent, "CONFIG", None)
     monkeypatch.setattr(agent, "model", None)
-    agent.configure_workspace(repo)
+    agent.configure_workspace(repo, load_env_file=False)
 
     test_console = Console(record=True, width=120)
     monkeypatch.setattr(agent, "console", test_console)
@@ -1004,7 +1006,7 @@ def test_cli_provider_prompt_toctou_fails_closed_on_workspace_or_provider_change
     monkeypatch.setattr(agent, "init_chat_model", _fake_init)
     monkeypatch.setattr(agent, "CONFIG", None)
     monkeypatch.setattr(agent, "model", None)
-    agent.configure_workspace(repo_a)
+    agent.configure_workspace(repo_a, load_env_file=False)
 
     test_console = Console(record=True, width=120)
     monkeypatch.setattr(agent, "console", test_console)

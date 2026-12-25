@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextvars
+import fnmatch
 import hashlib
 import ntpath
 import os
@@ -10,6 +11,7 @@ import tempfile
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
@@ -647,7 +649,29 @@ def _glob_matches(rel_posix: str, pattern: str) -> bool:
     norm_pat = pattern.strip().replace("\\", "/").lstrip("/")
     if not norm_pat:
         return False
-    return PurePosixPath(rel_posix).full_match(norm_pat)
+
+    path_parts = PurePosixPath(rel_posix).parts
+    pattern_parts = PurePosixPath(norm_pat).parts
+
+    @cache
+    def matches(path_index: int, pattern_index: int) -> bool:
+        if pattern_index == len(pattern_parts):
+            return path_index == len(path_parts)
+
+        segment = pattern_parts[pattern_index]
+        if segment == "**":
+            return matches(path_index, pattern_index + 1) or (
+                path_index < len(path_parts)
+                and matches(path_index + 1, pattern_index)
+            )
+
+        return (
+            path_index < len(path_parts)
+            and fnmatch.fnmatchcase(path_parts[path_index], segment)
+            and matches(path_index + 1, pattern_index + 1)
+        )
+
+    return matches(0, 0)
 
 
 def create_filesystem_tools(

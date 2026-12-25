@@ -330,6 +330,29 @@ def test_glob_search_results_and_empty(tmp_path: Path) -> None:
     assert none == "No files found."
 
 
+def test_glob_search_wildcards_respect_path_segments(tmp_path: Path) -> None:
+    workdir = tmp_path / "ws"
+    (workdir / "pkg" / "sub" / "nested").mkdir(parents=True)
+
+    (workdir / "root.py").write_text("", encoding="utf-8")
+    (workdir / "pkg" / "module.py").write_text("", encoding="utf-8")
+    (workdir / "pkg" / "sub" / "deep1.py").write_text("", encoding="utf-8")
+    (workdir / "pkg" / "sub" / "nested" / "deep1.py").write_text("", encoding="utf-8")
+
+    tools = _tool_map(workdir)
+
+    assert tools["glob_search"].invoke({"pattern": "*.py"}) == "root.py"
+
+    assert tools["glob_search"].invoke({"pattern": "pkg/*/deep?.py"}) == (
+        "pkg/sub/deep1.py"
+    )
+
+    assert tools["glob_search"].invoke({"pattern": "pkg/**/deep?.py"}).splitlines() == [
+        "pkg/sub/deep1.py",
+        "pkg/sub/nested/deep1.py",
+    ]
+
+
 def test_grep_search_results_line_numbers_and_modes(tmp_path: Path) -> None:
     workdir = tmp_path / "ws"
     (workdir / "utils").mkdir(parents=True)
